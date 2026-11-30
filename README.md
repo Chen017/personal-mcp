@@ -74,6 +74,7 @@ This repository solves those with two isolated, stateless FastMCP servers behind
 - **Write Safety Preserved**: All 7 GitHub mutating tools are pinned in `always_visible` with `destructiveHint=True` (never hidden behind `call_tool`) and enforced server-side by `GITHUB_ALLOWED_WRITE_OWNERS` (fail-closed if unconfigured).
 - **Server-Side Patching & Overwrite Guardrails**: `gh_patch_files` fetches full existing files server-side and applies strict unique search-and-replace edits in a single atomic commit (preserving CRLF/LF and file modes) without requiring the LLM to output entire large files; `gh_create_or_update_file` and `gh_push_multiple_files` block accidental large-file truncation overwrites unless `allow_large_overwrite=True` and support atomic file deletions via `delete_paths`.
 - **Zero-Credit Local Cache Pagination**: `web_scrape` and `web_scrape_pdf` cache full extracted Markdown in an LRU + TTL memory store (`WEB_CACHE_TTL_SECONDS=1800`). Follow-up `offset` reads and `find_keyword` jumps consume **0 extra Firecrawl credits**, while each read is capped at `MAX_SINGLE_READ_CHARS` (default `32000`).
+- **Multi-Key Firecrawl Sticky Failover**: Configure `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3` (fully backwards-compatible with single `FIRECRAWL_API_KEY`) to automatically fall back across accounts on HTTP `402` (insufficient credits), `401` (invalid key), or `429` (rate/concurrency limit), while keeping async jobs (`crawl_id`, `batch_id`, `scrape_id`) pinned to their originating account and aggregating balances in `web_check_credit_usage`.
 - **Soft Guardrails Without Dead-Ends**: `web_search` is hard-capped at `limit <= 10` without `scrapeOptions` (strictly 2 credits per call, with identical repeat queries cached locally) as a second-opinion fallback behind built-in search; `web_crawl`, `web_batch_scrape`, and `web_extract_structured` pause and return `needs_confirmation=True` above configurable thresholds unless `confirm_large=True` is passed.
 - **Privacy & Log Redaction**: Capability URLs use 64-hex random paths paired with `access_log off` (Nginx) / `log_skip` (Caddy) and `proxy_buffering off`.
 
@@ -93,7 +94,7 @@ The idempotent script installs `uv`, syncs Python dependencies into `/opt/person
 
 1. Edit `/opt/personal-mcp/.env` (see [.env.example](.env.example)):
    - Set `GITHUB_PAT`, `GITHUB_DEFAULT_OWNER`, and `GITHUB_ALLOWED_WRITE_OWNERS`.
-   - Set `FIRECRAWL_API_KEY`.
+   - Set `FIRECRAWL_API_KEY` (or comma-separated `FIRECRAWL_API_KEYS` for automatic multi-account failover).
    - Optionally set `NOTES_RPC_URL`, `NOTES_INTERNAL_TOKEN`, `NOTES_SITE_DOMAIN`, and `BLOG_SITE_DOMAIN` if integrating a SiYuan Share instance.
 2. Restart services:
    ```bash

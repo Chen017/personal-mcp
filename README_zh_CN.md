@@ -74,6 +74,7 @@
 - **写操作原生确认与白名单双保险**：全部 7 个 GitHub 写工具均直出并标记 `destructiveHint=True`（绝不藏进 BM25 代理），且由服务端 `GITHUB_ALLOWED_WRITE_OWNERS` 硬限制（未配置时默认拒绝所有写操作）。
 - **服务端局部补丁与防截断覆盖护栏**：`gh_patch_files` 在服务端内存拉取完整文件并执行严格唯一匹配的局部替换与单次原子提交（保留原文件 CRLF/LF 与权限位），彻底避免大模型整文件输出截断；`gh_create_or_update_file` 与 `gh_push_multiple_files` 默认拦截对大文件的危险缩减/截断覆盖（除非显式传入 `allow_large_overwrite=True`），并支持通过 `delete_paths` 原子删除或重命名文件。
 - **0 额度本地缓存分页续读**：`web_scrape` 与 `web_scrape_pdf` 在抓取一次后将完整 Markdown 缓存在本地 LRU + TTL 内存中（默认 30 分钟）。后续传 `offset` 翻页或 `find_keyword` 页内定位均命中缓存，**消耗 0 额外 Firecrawl 额度**，单次返回上限受 `MAX_SINGLE_READ_CHARS`（默认 `32000`）保护。
+- **Firecrawl 多账号自动切号（Sticky Failover）**：支持通过逗号分隔的 `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3`（完全向后兼容单 `FIRECRAWL_API_KEY`）顺序消耗多个账号，在遇到 HTTP `402`（额度耗尽）、`401`（密钥失效）或 `429`（瞬时限流）时自动无缝切换至下一可用账号；异步任务（`crawl_id`、`batch_id`、`scrape_id`）自动绑定原账号防 404，`web_check_credit_usage` 并发汇总全部账号余额与冷却状态。
 - **软上限护栏而不堵死大任务**：`web_search` 在代码层强制禁止 `scrapeOptions` 且 `limit <= 10`（严格固定 2 credits/次，同查询本地缓存命中 0 消耗），作为内置搜索后的二次核查兜底；`web_crawl`、`web_batch_scrape` 与 `web_extract_structured` 超出默认阈值时先返回 `needs_confirmation=True`，确认后传 `confirm_large=True` 即可放行。
 - **隐私与防探测**：Capability URL 采用 64 位随机十六进制路径，搭配反代 `access_log off`（Nginx）/ `log_skip`（Caddy）和 `proxy_buffering off`。
 
@@ -93,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/de
 
 1. 编辑 `/opt/personal-mcp/.env`（参考 [.env.example](.env.example)）：
    - 填写 `GITHUB_PAT`、`GITHUB_DEFAULT_OWNER` 与 `GITHUB_ALLOWED_WRITE_OWNERS`；
-   - 填写 `FIRECRAWL_API_KEY`；
+   - 填写 `FIRECRAWL_API_KEY`（或使用逗号分隔的 `FIRECRAWL_API_KEYS` 启用多账号自动切号）；
    - 如需接入思源分享后端，填写 `NOTES_RPC_URL`、`NOTES_INTERNAL_TOKEN`、`NOTES_SITE_DOMAIN` 与 `BLOG_SITE_DOMAIN`。
 2. 重启服务生效：
    ```bash

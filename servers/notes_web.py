@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Literal
 from weakref import WeakKeyDictionary
 
@@ -90,9 +92,210 @@ _test_transports: dict[str, httpx.AsyncBaseTransport | None] = {
 _web_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 
 
+def _firecrawl_exhausted_cooldown() -> int:
+    return max(1, int(os.getenv("FIRECRAWL_EXHAUSTED_COOLDOWN_SECONDS", "3600")))
+
+
+def _firecrawl_ratelimit_cooldown() -> int:
+    return max(1, int(os.getenv("FIRECRAWL_RATELIMIT_COOLDOWN_SECONDS", "60")))
+
+
+def _parse_firecrawl_api_keys() -> list[str]:
+    """Parse ordered, deduplicated Firecrawl API keys from FIRECRAWL_API_KEYS and FIRECRAWL_API_KEY."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    raw_multi = os.getenv("FIRECRAWL_API_KEYS", "")
+    if raw_multi.strip():
+        for token in re.split(r"[\s,;]+", raw_multi):
+            cleaned = token.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+
+    single = os.getenv("FIRECRAWL_API_KEY", "").strip()
+    if single and single not in seen:
+        seen.add(single)
+        keys.append(single)
+
+    return keys
+
+
+def _mask_api_key(api_key: str) -> str:
+    if len(api_key) <= 4:
+        return "***"
+    if len(api_key) <= 10:
+        return f"{api_key[:2]}...{api_key[-2:]}"
+    return f"{api_key[:6]}...{api_key[-4:]}"
+
+
+def _parse_retry_after_seconds(resp: httpx.Response, default_sec: int) -> int:
+    raw = resp.headers.get("Retry-After", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return max(1, min(int(parsed), 3600))
+        except ValueError:
+            pass
+    return default_sec
+
+
+@dataclass
+class _FirecrawlKeySlot:
+    api_key: str
+    status: Literal["active", "exhausted", "rate_limited", "invalid"] = "active"
+    cooldown_until: float = 0.0
+    last_error: str = ""
+
+
+class _FirecrawlKeyPool:
+    """Sticky failover pool for Firecrawl API keys with cooldown tracking and job affinity."""
+
+    MAX_JOB_AFFINITY = 256
+
+    def __init__(self) -> None:
+        self._signature: tuple[str, ...] = ()
+        self._slots: list[_FirecrawlKeySlot] = []
+        self.active_index: int = 0
+        self._job_affinity: OrderedDict[tuple[str, str], int] = OrderedDict()
+
+    def reset(self) -> None:
+        self._signature = ()
+        self._slots = []
+        self.active_index = 0
+        self._job_affinity.clear()
+
+    def sync(self) -> list[_FirecrawlKeySlot]:
+        keys = _parse_firecrawl_api_keys()
+        sig = tuple(keys)
+        if sig != self._signature:
+            self._signature = sig
+            self._slots = [_FirecrawlKeySlot(api_key=k) for k in keys]
+            self.active_index = 0
+            self._job_affinity.clear()
+        return self._slots
+
+    def _refresh_cooldowns(self, now: float) -> None:
+        for slot in self._slots:
+            if slot.cooldown_until > 0.0 and now >= slot.cooldown_until:
+                slot.status = "active"
+                slot.cooldown_until = 0.0
+                slot.last_error = ""
+
+    def available_indices(self, now: float | None = None) -> list[int]:
+        slots = self.sync()
+        if not slots:
+            return []
+        ts = time.monotonic() if now is None else now
+        self._refresh_cooldowns(ts)
+        n = len(slots)
+        if self.active_index >= n:
+            self.active_index = 0
+        ordered = [(self.active_index + offset) % n for offset in range(n)]
+        return [idx for idx in ordered if slots[idx].status == "active"]
+
+    def all_indices_from_active(self) -> list[int]:
+        slots = self.sync()
+        n = len(slots)
+        if n == 0:
+            return []
+        if self.active_index >= n:
+            self.active_index = 0
+        return [(self.active_index + offset) % n for offset in range(n)]
+
+    def mark_status(
+        self,
+        index: int,
+        status: Literal["active", "exhausted", "rate_limited", "invalid"],
+        *,
+        cooldown_sec: float = 0.0,
+        error: str = "",
+        now: float | None = None,
+    ) -> None:
+        if not (0 <= index < len(self._slots)):
+            return
+        ts = time.monotonic() if now is None else now
+        slot = self._slots[index]
+        slot.status = status
+        slot.cooldown_until = (ts + cooldown_sec) if cooldown_sec > 0 else 0.0
+        slot.last_error = error
+        if index == self.active_index and status in {"exhausted", "invalid"}:
+            self._advance_active_index(ts)
+
+    def _advance_active_index(self, now: float) -> None:
+        n = len(self._slots)
+        if n <= 1:
+            return
+        self._refresh_cooldowns(now)
+        for offset in range(1, n):
+            cand = (self.active_index + offset) % n
+            if self._slots[cand].status == "active":
+                self.active_index = cand
+                return
+
+    def note_success(self, index: int, now: float | None = None) -> None:
+        if not (0 <= index < len(self._slots)):
+            return
+        slot = self._slots[index]
+        slot.status = "active"
+        slot.cooldown_until = 0.0
+        slot.last_error = ""
+        if 0 <= self.active_index < len(self._slots):
+            active_status = self._slots[self.active_index].status
+            if active_status in {"exhausted", "invalid"}:
+                self.active_index = index
+
+    def bind_job(self, kind: str, job_id: str, index: int | None) -> None:
+        if not job_id or index is None:
+            return
+        key = (kind, job_id)
+        self._job_affinity[key] = index
+        self._job_affinity.move_to_end(key)
+        while len(self._job_affinity) > self.MAX_JOB_AFFINITY:
+            self._job_affinity.popitem(last=False)
+
+    def get_job_slot(self, kind: str, job_id: str) -> int | None:
+        if not job_id:
+            return None
+        slots = self.sync()
+        key = (kind, job_id)
+        idx = self._job_affinity.get(key)
+        if idx is None or not (0 <= idx < len(slots)):
+            return None
+        self._job_affinity.move_to_end(key)
+        return idx
+
+    def unbind_job(self, kind: str, job_id: str) -> None:
+        self._job_affinity.pop((kind, job_id), None)
+
+    def format_unavailable_error(self, now: float | None = None) -> str:
+        ts = time.monotonic() if now is None else now
+        parts: list[str] = []
+        for idx, slot in enumerate(self._slots):
+            rem = max(0, int(slot.cooldown_until - ts)) if slot.cooldown_until > ts else 0
+            detail = f"{slot.status} (cooldown {rem}s)" if rem > 0 else slot.status
+            if slot.last_error:
+                detail = f"{detail}: {slot.last_error}"
+            parts.append(f"slot {idx + 1} ({_mask_api_key(slot.api_key)}): {detail}")
+        return (
+            f"All {len(self._slots)} Firecrawl API keys are unavailable or in cooldown: "
+            + "; ".join(parts)
+            + ". Call web_check_credit_usage to refresh account status or configure additional keys in FIRECRAWL_API_KEYS."
+        )
+
+
+_firecrawl_pool = _FirecrawlKeyPool()
+
+
 def clear_web_cache() -> None:
     """Clear the in-memory Firecrawl markdown cache."""
     _web_cache.clear()
+
+
+def reset_firecrawl_key_pool() -> None:
+    """Reset in-memory Firecrawl key pool state, cooldowns, and job affinity."""
+    _firecrawl_pool.reset()
 
 
 def set_test_transports(
@@ -105,6 +308,7 @@ def set_test_transports(
     _test_transports["firecrawl"] = firecrawl
     _loop_clients.clear()
     clear_web_cache()
+    reset_firecrawl_key_pool()
 
 
 def _default_note_chars() -> int:
@@ -310,15 +514,20 @@ def _get_notes_client() -> tuple[httpx.AsyncClient | None, str | None, str]:
     return client, None, rpc_url
 
 
-def _get_firecrawl_client() -> tuple[httpx.AsyncClient | None, str | None]:
-    api_key = os.getenv("FIRECRAWL_API_KEY", "").strip()
+def _get_firecrawl_client(key_index: int | None = None) -> tuple[httpx.AsyncClient | None, str | None]:
+    slots = _firecrawl_pool.sync()
+    if not slots:
+        return None, "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."
+    idx = _firecrawl_pool.active_index if key_index is None else key_index
+    if not (0 <= idx < len(slots)):
+        return None, f"Invalid Firecrawl key slot index: {idx}."
+    api_key = slots[idx].api_key
     base_url = os.getenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2").strip().rstrip("/")
-    if not api_key:
-        return None, "FIRECRAWL_API_KEY is not configured."
     loop = asyncio.get_running_loop()
     bucket = _loop_clients.setdefault(loop, {})
+    bucket_key = f"firecrawl:{idx}"
     cache_key = f"{base_url}|{api_key}|{id(_test_transports['firecrawl'])}"
-    cached = bucket.get("firecrawl")
+    cached = bucket.get(bucket_key)
     if cached and cached[0] == cache_key and not cached[1].is_closed:
         return cached[1], None
     client = httpx.AsyncClient(
@@ -330,7 +539,7 @@ def _get_firecrawl_client() -> tuple[httpx.AsyncClient | None, str | None]:
         timeout=120.0,
         transport=_test_transports["firecrawl"],
     )
-    bucket["firecrawl"] = (cache_key, client)
+    bucket[bucket_key] = (cache_key, client)
     return client, None
 
 
@@ -362,16 +571,124 @@ async def _call_siyuan_notes(tool_name: str, arguments: dict) -> dict:
     return {"content": result.get("content", [])}
 
 
-async def _fc_request(method: str, path: str, **kwargs) -> dict:
-    client, err = _get_firecrawl_client()
-    if err or client is None:
-        return {"isError": True, "error": err or "Firecrawl client unavailable."}
-    try:
-        resp = await client.request(method, path, **kwargs)
-        resp.raise_for_status()
-        return resp.json() if resp.content else {}
-    except Exception as exc:
-        return {"isError": True, "error": format_http_error("Firecrawl v2", exc)}
+async def _fc_request_with_slot(
+    method: str,
+    path: str,
+    *,
+    pinned_key_index: int | None = None,
+    allow_affinity_recovery: bool = False,
+    **kwargs: Any,
+) -> tuple[dict, int | None]:
+    slots = _firecrawl_pool.sync()
+    if not slots:
+        return {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."}, None
+
+    if pinned_key_index is not None:
+        client, err = _get_firecrawl_client(pinned_key_index)
+        if err or client is None:
+            return {"isError": True, "error": err or "Firecrawl client unavailable."}, None
+        try:
+            resp = await client.request(method, path, **kwargs)
+            resp.raise_for_status()
+            return (resp.json() if resp.content else {}), pinned_key_index
+        except Exception as exc:
+            return {"isError": True, "error": format_http_error("Firecrawl v2", exc)}, None
+
+    if allow_affinity_recovery:
+        last_err: str | None = None
+        for idx in _firecrawl_pool.all_indices_from_active():
+            client, err = _get_firecrawl_client(idx)
+            if err or client is None:
+                last_err = err or "Firecrawl client unavailable."
+                continue
+            try:
+                resp = await client.request(method, path, **kwargs)
+                if resp.status_code in {401, 403, 404}:
+                    last_err = format_http_error(
+                        "Firecrawl v2", httpx.HTTPStatusError("", request=resp.request, response=resp)
+                    )
+                    continue
+                resp.raise_for_status()
+                return (resp.json() if resp.content else {}), idx
+            except Exception as exc:
+                return {"isError": True, "error": format_http_error("Firecrawl v2", exc)}, None
+        return {"isError": True, "error": last_err or "Firecrawl job not found on any configured API key."}, None
+
+    now = time.monotonic()
+    candidates = _firecrawl_pool.available_indices(now)
+    if not candidates:
+        return {"isError": True, "error": _firecrawl_pool.format_unavailable_error(now)}, None
+
+    last_single_error: str | None = None
+    for idx in candidates:
+        client, err = _get_firecrawl_client(idx)
+        if err or client is None:
+            last_single_error = err or "Firecrawl client unavailable."
+            continue
+        try:
+            resp = await client.request(method, path, **kwargs)
+            code = resp.status_code
+            if code in {401, 402, 429}:
+                short_detail = resp.text[:160].strip()
+                attempt_now = time.monotonic()
+                if code == 402:
+                    _firecrawl_pool.mark_status(
+                        idx,
+                        "exhausted",
+                        cooldown_sec=_firecrawl_exhausted_cooldown(),
+                        error=f"HTTP 402 {short_detail}".strip(),
+                        now=attempt_now,
+                    )
+                elif code == 401:
+                    _firecrawl_pool.mark_status(
+                        idx,
+                        "invalid",
+                        cooldown_sec=_firecrawl_exhausted_cooldown(),
+                        error=f"HTTP 401 {short_detail}".strip(),
+                        now=attempt_now,
+                    )
+                else:
+                    retry_after = _parse_retry_after_seconds(resp, _firecrawl_ratelimit_cooldown())
+                    _firecrawl_pool.mark_status(
+                        idx,
+                        "rate_limited",
+                        cooldown_sec=retry_after,
+                        error=f"HTTP 429 {short_detail}".strip(),
+                        now=attempt_now,
+                    )
+                last_single_error = format_http_error(
+                    "Firecrawl v2",
+                    httpx.HTTPStatusError(f"HTTP {code}", request=resp.request, response=resp),
+                )
+                continue
+
+            resp.raise_for_status()
+            _firecrawl_pool.note_success(idx)
+            return (resp.json() if resp.content else {}), idx
+        except Exception as exc:
+            return {"isError": True, "error": format_http_error("Firecrawl v2", exc)}, None
+
+    if len(slots) == 1 and last_single_error:
+        return {"isError": True, "error": last_single_error}, None
+    return {"isError": True, "error": _firecrawl_pool.format_unavailable_error()}, None
+
+
+async def _fc_request(
+    method: str,
+    path: str,
+    *,
+    pinned_key_index: int | None = None,
+    allow_affinity_recovery: bool = False,
+    **kwargs: Any,
+) -> dict:
+    res, _ = await _fc_request_with_slot(
+        method,
+        path,
+        pinned_key_index=pinned_key_index,
+        allow_affinity_recovery=allow_affinity_recovery,
+        **kwargs,
+    )
+    return res
 
 
 def _extract_scrape_id(scrape_resp: dict) -> str:
@@ -643,7 +960,10 @@ async def web_crawl(
         payload["includePaths"] = include_paths
     if exclude_paths:
         payload["excludePaths"] = exclude_paths
-    return await _fc_request("POST", "/crawl", json=payload)
+    res, slot_idx = await _fc_request_with_slot("POST", "/crawl", json=payload)
+    if not res.get("isError") and isinstance(res.get("id"), str) and res["id"]:
+        _firecrawl_pool.bind_job("crawl", res["id"], slot_idx)
+    return res
 
 
 @mcp.tool(annotations={"title": "Get Crawl Job Status & Paginated Pages (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -657,9 +977,17 @@ async def web_crawl_status(
     Also caches each crawled page locally so web_scrape(url, offset=...) can read truncated pages at 0 extra credits.
     Keywords: firecrawl crawl status job progress results pages pagination.
     """
-    res = await _fc_request("GET", f"/crawl/{crawl_id}")
+    pinned = _firecrawl_pool.get_job_slot("crawl", crawl_id)
+    res, slot_idx = await _fc_request_with_slot(
+        "GET",
+        f"/crawl/{crawl_id}",
+        pinned_key_index=pinned,
+        allow_affinity_recovery=(pinned is None),
+    )
     if res.get("isError"):
         return res
+    if pinned is None and slot_idx is not None:
+        _firecrawl_pool.bind_job("crawl", crawl_id, slot_idx)
     out = dict(res)
     raw_pages = out.pop("data", None)
     if isinstance(raw_pages, list):
@@ -691,9 +1019,17 @@ async def web_batch_scrape(
     Keywords: firecrawl batch scrape multiple urls list parallel.
     """
     if batch_id:
-        res = await _fc_request("GET", f"/batch/scrape/{batch_id}")
+        pinned = _firecrawl_pool.get_job_slot("batch", batch_id)
+        res, slot_idx = await _fc_request_with_slot(
+            "GET",
+            f"/batch/scrape/{batch_id}",
+            pinned_key_index=pinned,
+            allow_affinity_recovery=(pinned is None),
+        )
         if res.get("isError"):
             return res
+        if pinned is None and slot_idx is not None:
+            _firecrawl_pool.bind_job("batch", batch_id, slot_idx)
         out = dict(res)
         raw_pages = out.pop("data", None)
         if isinstance(raw_pages, list):
@@ -723,11 +1059,13 @@ async def web_batch_scrape(
             ),
         }
 
-    start = await _fc_request(
+    start, slot_idx = await _fc_request_with_slot(
         "POST",
         "/batch/scrape",
         json={"urls": urls, "formats": ["markdown"], "onlyMainContent": only_main_content},
     )
+    if not start.get("isError") and isinstance(start.get("id"), str) and start["id"]:
+        _firecrawl_pool.bind_job("batch", start["id"], slot_idx)
     if start.get("isError") or not wait:
         return start
 
@@ -737,7 +1075,7 @@ async def web_batch_scrape(
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
-        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}")
+        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx)
         if status_res.get("isError"):
             return status_res
         status = str(status_res.get("status") or "").lower()
@@ -832,7 +1170,11 @@ async def web_extract_structured(
             "metadata": data.get("metadata") or {},
         }
 
-    start = await _fc_request("POST", "/batch/scrape", json={"urls": clean_urls, "formats": [json_format]})
+    start, slot_idx = await _fc_request_with_slot(
+        "POST", "/batch/scrape", json={"urls": clean_urls, "formats": [json_format]}
+    )
+    if not start.get("isError") and isinstance(start.get("id"), str) and start["id"]:
+        _firecrawl_pool.bind_job("batch", start["id"], slot_idx)
     if start.get("isError") or not wait:
         return start
 
@@ -842,7 +1184,7 @@ async def web_extract_structured(
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
-        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}")
+        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx)
         if status_res.get("isError"):
             return status_res
         status = str(status_res.get("status") or "").lower()
@@ -918,10 +1260,12 @@ async def web_interact_start(url: str, max_chars: int | None = None) -> dict:
     Keywords: firecrawl browser interact start session open click login dynamic.
     """
     effective_max = _clamp_single_read_chars(max_chars)
-    res = await _fc_request("POST", "/scrape", json={"url": url, "formats": ["markdown"]})
+    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json={"url": url, "formats": ["markdown"]})
     if res.get("isError"):
         return res
     scrape_id = _extract_scrape_id(res)
+    if scrape_id:
+        _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
     data = res.get("data") or {}
     md = truncate_text(data.get("markdown") or "", max_chars=effective_max)
     return {
@@ -959,9 +1303,18 @@ async def web_interact_action(
     if code.strip():
         payload["code"] = code
         payload["language"] = language
-    res = await _fc_request("POST", f"/scrape/{scrape_id}/interact", json=payload)
+    pinned = _firecrawl_pool.get_job_slot("interact", scrape_id)
+    res, slot_idx = await _fc_request_with_slot(
+        "POST",
+        f"/scrape/{scrape_id}/interact",
+        pinned_key_index=pinned,
+        allow_affinity_recovery=(pinned is None),
+        json=payload,
+    )
     if res.get("isError"):
         return res
+    if pinned is None and slot_idx is not None:
+        _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
     out = dict(res)
     for key in ("output", "markdown", "stdout", "result"):
         if isinstance(out.get(key), str):
@@ -981,15 +1334,159 @@ async def web_interact_stop(scrape_id: str) -> dict:
     """Terminate an active Firecrawl interact browser session and finalize billing.
     Keywords: firecrawl interact stop close browser session end cleanup.
     """
-    return await _fc_request("DELETE", f"/scrape/{scrape_id}/interact")
+    pinned = _firecrawl_pool.get_job_slot("interact", scrape_id)
+    res, _ = await _fc_request_with_slot(
+        "DELETE",
+        f"/scrape/{scrape_id}/interact",
+        pinned_key_index=pinned,
+        allow_affinity_recovery=(pinned is None),
+    )
+    if not res.get("isError"):
+        _firecrawl_pool.unbind_job("interact", scrape_id)
+    return res
 
 
 @mcp.tool(annotations={"title": "Check Firecrawl Credit Usage", **READ_ONLY_ANNOTATIONS})
 async def web_check_credit_usage() -> dict:
-    """Check remaining Firecrawl API credits and billing cycle quota.
-    Keywords: firecrawl credit usage quota balance remaining billing.
+    """Check remaining Firecrawl API credits, billing cycle quota, and pool failover status across all configured API keys.
+    Keywords: firecrawl credit usage quota balance remaining billing pool accounts.
     """
-    return await _fc_request("GET", "/team/credit-usage")
+    slots = _firecrawl_pool.sync()
+    if not slots:
+        return {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."}
+
+    async def _probe_slot(idx: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        slot = slots[idx]
+        client, err = _get_firecrawl_client(idx)
+        now = time.monotonic()
+        if err or client is None:
+            return {
+                "slot": idx + 1,
+                "key_hint": _mask_api_key(slot.api_key),
+                "status": slot.status,
+                "error": err or "Firecrawl client unavailable.",
+            }, None
+
+        try:
+            resp = await client.request("GET", "/team/credit-usage")
+            if resp.status_code == 401:
+                _firecrawl_pool.mark_status(
+                    idx,
+                    "invalid",
+                    cooldown_sec=_firecrawl_exhausted_cooldown(),
+                    error="HTTP 401 Unauthorized",
+                    now=now,
+                )
+            elif resp.status_code == 402:
+                _firecrawl_pool.mark_status(
+                    idx,
+                    "exhausted",
+                    cooldown_sec=_firecrawl_exhausted_cooldown(),
+                    error="HTTP 402 Payment Required",
+                    now=now,
+                )
+            elif resp.status_code == 429:
+                retry_after = _parse_retry_after_seconds(resp, _firecrawl_ratelimit_cooldown())
+                _firecrawl_pool.mark_status(
+                    idx,
+                    "rate_limited",
+                    cooldown_sec=retry_after,
+                    error="HTTP 429 Too Many Requests",
+                    now=now,
+                )
+            resp.raise_for_status()
+            raw = resp.json() if resp.content else {}
+            data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            remaining = data.get("remainingCredits")
+            if remaining is None:
+                remaining = data.get("remaining_credits")
+            if isinstance(remaining, (int, float)):
+                if remaining > 0 and slot.status in {"exhausted", "invalid"}:
+                    _firecrawl_pool.note_success(idx, now=now)
+                elif remaining <= 0 and slot.status == "active":
+                    _firecrawl_pool.mark_status(
+                        idx,
+                        "exhausted",
+                        cooldown_sec=_firecrawl_exhausted_cooldown(),
+                        error="remainingCredits=0",
+                        now=now,
+                    )
+            rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
+            entry: dict[str, Any] = {
+                "slot": idx + 1,
+                "key_hint": _mask_api_key(slot.api_key),
+                "status": slot.status,
+                "cooldown_remaining_sec": rem_cd,
+                "remaining_credits": remaining,
+            }
+            if "planCredits" in data:
+                entry["plan_credits"] = data["planCredits"]
+            if "billingPeriodEnd" in data:
+                entry["billing_period_end"] = data["billingPeriodEnd"]
+            return entry, raw
+        except Exception as exc:
+            rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
+            return {
+                "slot": idx + 1,
+                "key_hint": _mask_api_key(slot.api_key),
+                "status": slot.status,
+                "cooldown_remaining_sec": rem_cd,
+                "error": format_http_error("Firecrawl v2", exc),
+            }, None
+
+    prev_active = _firecrawl_pool.active_index
+    probed = await asyncio.gather(*(_probe_slot(i) for i in range(len(slots))))
+    # Reconcile active_index deterministically after all concurrent probes finish
+    if 0 <= prev_active < len(slots) and slots[prev_active].status == "active":
+        _firecrawl_pool.active_index = prev_active
+    else:
+        for offset in range(len(slots)):
+            cand = (prev_active + offset) % len(slots)
+            if slots[cand].status == "active":
+                _firecrawl_pool.active_index = cand
+                break
+
+    entries: list[dict[str, Any]] = []
+    raw_responses: list[dict[str, Any] | None] = []
+    total_remaining: int | float = 0
+    any_succeeded = False
+
+    for idx, (entry, raw) in enumerate(probed):
+        entry["is_active"] = idx == _firecrawl_pool.active_index
+        entries.append(entry)
+        raw_responses.append(raw)
+        if raw is not None:
+            any_succeeded = True
+            rem = entry.get("remaining_credits")
+            if isinstance(rem, (int, float)):
+                total_remaining += rem
+
+    if len(slots) == 1:
+        if raw_responses[0] is not None:
+            return {
+                **raw_responses[0],
+                "active_slot": 1,
+                "total_accounts": 1,
+                "total_remaining_credits": total_remaining,
+                "accounts": entries,
+            }
+        return {
+            "isError": True,
+            "error": entries[0].get("error", "Failed to query Firecrawl credit usage."),
+            "accounts": entries,
+        }
+
+    out: dict[str, Any] = {
+        "success": any_succeeded,
+        "active_slot": _firecrawl_pool.active_index + 1,
+        "total_accounts": len(slots),
+        "total_remaining_credits": total_remaining,
+        "accounts": entries,
+    }
+    if not any_succeeded:
+        out["isError"] = True
+        out["error"] = "Failed to query credit usage for all configured Firecrawl API keys."
+    return out
 
 
 def create_http_app():
