@@ -350,12 +350,14 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
         async with Client(notes_web.mcp) as client:
             r_shares = _parse_tool_payload(await client.call_tool("notes_list_shares", {}))
             assert r_shares["total_returned"] == 1
+            assert "credit_usage" not in r_shares
             assert recorded_notes[-1]["params"]["name"] == "list_shares"
 
             r_doc = _parse_tool_payload(
                 await client.call_tool("notes_read_document", {"share": "demo-notebook", "doc_id": "d1"})
             )
             assert "smooth manifold" in r_doc["content"]
+            assert "credit_usage" not in r_doc
 
             # 1) web_scrape: first read hits Firecrawl once; paginated reads hit cache (0 extra hits)
             chunks: list[str] = []
@@ -365,6 +367,11 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             assert r1["cached"] is False
             assert r1["truncated"] is True
             assert r1["next_offset"] == 1200
+            assert r1["credit_usage"]["tool"] == "web_scrape"
+            assert r1["credit_usage"]["credits_used"] == 1
+            assert r1["credit_usage"]["precision"] == "estimated"
+            assert r1["credit_usage"]["scope"] == "this_call"
+            assert r1["credit_usage"]["cached"] is False
             chunks.append(r1["markdown"])
 
             assert sum(1 for m, p, _ in recorded_fc if (m, p) == ("POST", "/v2/scrape")) == 1
@@ -378,6 +385,9 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                     )
                 )
                 assert rn["cached"] is True
+                assert rn["credit_usage"]["credits_used"] == 0
+                assert rn["credit_usage"]["precision"] == "cached_zero"
+                assert rn["credit_usage"]["cached"] is True
                 chunks.append(rn["markdown"])
                 offset = rn["next_offset"]
             assert "".join(chunks) == full_blog_md
@@ -432,6 +442,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_crawl_guard["needs_confirmation"] is True
+            assert r_crawl_guard["credit_usage"]["credits_used"] == 0
+            assert r_crawl_guard["credit_usage"]["scope"] == "none"
             assert sum(1 for m, p, _ in recorded_fc if (m, p) == ("POST", "/v2/crawl")) == 0
 
             r_crawl_ok = _parse_tool_payload(
@@ -444,6 +456,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_crawl_ok["id"] == "crawl_999"
+            assert r_crawl_ok["credit_usage"]["scope"] == "pending_finalization"
+            assert r_crawl_ok["credit_usage"]["credits_used"] == 0
 
             r_crawl_p1 = _parse_tool_payload(
                 await client.call_tool(
@@ -457,10 +471,14 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             assert r_crawl_p1["total_pages"] == 4
             assert r_crawl_p1["returned_pages"] == 2
             assert r_crawl_p1["next_page_offset"] == 2
+            assert r_crawl_p1["credit_usage"]["scope"] == "job_total"
+            assert r_crawl_p1["credit_usage"]["job_id"] == "crawl_999"
+            assert r_crawl_p1["credit_usage"]["credits_used"] == 4
 
             r_warm = _parse_tool_payload(await client.call_tool("web_scrape", {"url": "https://example.com/p3"}))
             assert r_warm["cached"] is True
             assert "Crawled page 3" in r_warm["markdown"]
+            assert r_warm["credit_usage"]["credits_used"] == 0
 
             # 4) web_batch_scrape soft guardrail + pagination
             r_batch_guard = _parse_tool_payload(
@@ -473,6 +491,7 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_batch_guard["needs_confirmation"] is True
+            assert r_batch_guard["credit_usage"]["credits_used"] == 0
 
             r_batch_ok = _parse_tool_payload(
                 await client.call_tool(
@@ -491,6 +510,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             assert r_batch_ok["total_pages"] == 4
             assert r_batch_ok["returned_pages"] == 2
             assert r_batch_ok["next_page_offset"] is None
+            assert r_batch_ok["credit_usage"]["scope"] == "job_total"
+            assert r_batch_ok["credit_usage"]["credits_used"] == 4
 
             # 5) web_extract_structured soft guardrail, wildcard guard, single /scrape JSON & batch /batch/scrape JSON
             r_ext_guard = _parse_tool_payload(
@@ -531,6 +552,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             )
             assert r_extract["status"] == "completed"
             assert r_extract["data"]["title"] == "OK"
+            assert r_extract["credit_usage"]["credits_used"] == 5
+            assert r_extract["credit_usage"]["scope"] == "this_call"
             last_scrape_json = [body for m, p, body in recorded_fc if (m, p) == ("POST", "/v2/scrape")][-1]
             assert last_scrape_json["formats"][0]["type"] == "json"
             assert last_scrape_json["formats"][0]["schema"]["properties"]["title"]["type"] == "string"
@@ -550,6 +573,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             assert r_extract_batch["status"] == "completed"
             assert len(r_extract_batch["results"]) == 2
             assert r_extract_batch["results"][0]["data"]["title"] == "Item 0"
+            assert r_extract_batch["credit_usage"]["scope"] == "job_total"
+            assert r_extract_batch["credit_usage"]["credits_used"] == 10
             assert sum(1 for _, p, _ in recorded_fc if p.startswith("/v2/extract")) == 0
 
             # 6) Interact session + credit check
@@ -561,6 +586,7 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             )
             assert r_start["scrape_id"] == "scr_123"
             assert "web_interact_stop" in r_start["reminder"]
+            assert r_start["credit_usage"]["credits_used"] == 1
 
             r_act = _parse_tool_payload(
                 await client.call_tool(
@@ -569,6 +595,7 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_act["output"] == "Clicked button"
+            assert r_act["credit_usage"]["scope"] == "pending_finalization"
 
             r_stop = _parse_tool_payload(
                 await client.call_tool(
@@ -576,11 +603,16 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_stop["creditsBilled"] == 2
+            assert r_stop["credit_usage"]["credits_used"] == 2
+            assert r_stop["credit_usage"]["precision"] == "exact"
+            assert r_stop["credit_usage"]["scope"] == "job_total"
 
             r_credits = _parse_tool_payload(
                 await client.call_tool("call_tool", {"name": "web_check_credit_usage", "arguments": {}})
             )
             assert r_credits["data"]["remainingCredits"] == 4500
+            assert r_credits["credit_usage"]["credits_used"] == 0
+            assert r_credits["credit_usage"]["scope"] == "none"
 
             # 7) web_search: limit clamped <=10, no scrapeOptions, dict+list shapes, repeat cache & refresh
             r_ws1 = _parse_tool_payload(
@@ -592,6 +624,8 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
             assert r_ws1["limit"] == 10
             assert r_ws1["cached"] is False
             assert r_ws1["count"] == 2
+            assert r_ws1["credit_usage"]["credits_used"] == 2
+            assert r_ws1["credit_usage"]["cached"] is False
             assert {item["source"] for item in r_ws1["results"]} == {"web", "news"}
             search_calls = [(m, p, body) for m, p, body in recorded_fc if (m, p) == ("POST", "/v2/search")]
             assert len(search_calls) == 1
@@ -609,6 +643,9 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_ws_cached["cached"] is True
+            assert r_ws_cached["credit_usage"]["credits_used"] == 0
+            assert r_ws_cached["credit_usage"]["precision"] == "cached_zero"
+            assert r_ws_cached["credit_usage"]["cached"] is True
             assert sum(1 for m, p, _ in recorded_fc if (m, p) == ("POST", "/v2/search")) == 1
 
             r_ws_refresh = _parse_tool_payload(
@@ -618,6 +655,7 @@ async def test_notes_web_mock_integration(monkeypatch: pytest.MonkeyPatch) -> No
                 )
             )
             assert r_ws_refresh["cached"] is False
+            assert r_ws_refresh["credit_usage"]["credits_used"] == 2
             assert sum(1 for m, p, _ in recorded_fc if (m, p) == ("POST", "/v2/search")) == 2
 
             r_ws_list = _parse_tool_payload(await client.call_tool("web_search", {"query": "list shape"}))
@@ -1478,3 +1516,164 @@ async def test_stateless_streamable_http_smoke() -> None:
                 else:
                     payload = list_resp.json()
                 assert len(payload["result"]["tools"]) == expected_count
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_credit_usage_precision_and_optional_remaining(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-credit-test-key")
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2")
+    monkeypatch.setenv("FIRECRAWL_INCLUDE_REMAINING_CREDITS", "false")
+
+    credit_probe_calls = 0
+    credit_probe_should_fail = False
+
+    def fc_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal credit_probe_calls
+        payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+
+        if request.method == "GET" and request.url.path == "/v2/team/credit-usage":
+            credit_probe_calls += 1
+            if credit_probe_should_fail:
+                return httpx.Response(503, json={"error": "temporary outage"})
+            return httpx.Response(200, json={"success": True, "data": {"remainingCredits": 4321}})
+
+        if request.method == "POST" and request.url.path == "/v2/map":
+            if payload.get("url") == "https://exact-map.example.com":
+                return httpx.Response(
+                    200,
+                    json={"success": True, "links": ["https://exact-map.example.com/a"], "creditsUsed": 3},
+                )
+            return httpx.Response(200, json={"success": True, "links": ["https://est-map.example.com/a"]})
+
+        if request.method == "POST" and request.url.path == "/v2/scrape":
+            url = payload.get("url", "")
+            if url == "https://meta-credits.example.com":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"markdown": "hello", "metadata": {"creditsUsed": 4, "title": "Meta"}},
+                    },
+                )
+            if url == "https://pdf-pages.example.com/doc.pdf":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"markdown": "pdf pages", "metadata": {"numPages": 4}},
+                    },
+                )
+            if url == "https://pdf-exact.example.com/doc.pdf":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "creditsUsed": 7,
+                        "data": {"markdown": "pdf exact", "metadata": {"numPages": 4}},
+                    },
+                )
+            if url == "https://pdf-unknown.example.com/doc.pdf":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"markdown": "pdf unknown", "metadata": {"title": "Unknown"}},
+                    },
+                )
+
+        if request.method == "POST" and request.url.path == "/v2/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "creditsUsed": 2,
+                    "data": [{"url": "https://example.com", "title": "Exact search"}],
+                },
+            )
+
+        return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 1) Default FIRECRAWL_INCLUDE_REMAINING_CREDITS=false makes 0 /team/credit-usage calls
+            r_map_est = _parse_tool_payload(await client.call_tool("web_map", {"url": "https://est-map.example.com"}))
+            assert r_map_est["credit_usage"]["credits_used"] == 1
+            assert r_map_est["credit_usage"]["precision"] == "estimated"
+            assert "slot_remaining_credits" not in r_map_est["credit_usage"]
+
+            r_map_exact = _parse_tool_payload(
+                await client.call_tool("web_map", {"url": "https://exact-map.example.com"})
+            )
+            assert r_map_exact["credit_usage"]["credits_used"] == 3
+            assert r_map_exact["credit_usage"]["precision"] == "exact"
+
+            r_meta = _parse_tool_payload(
+                await client.call_tool("web_scrape", {"url": "https://meta-credits.example.com"})
+            )
+            assert r_meta["credit_usage"]["credits_used"] == 4
+            assert r_meta["credit_usage"]["precision"] == "exact"
+            assert credit_probe_calls == 0
+
+            # 2) PDF page count estimation vs native creditsUsed vs unknown vs cache hit
+            r_pdf_pages = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_scrape_pdf", "arguments": {"url": "https://pdf-pages.example.com/doc.pdf"}},
+                )
+            )
+            assert r_pdf_pages["credit_usage"]["credits_used"] == 4
+            assert r_pdf_pages["credit_usage"]["precision"] == "estimated"
+
+            r_pdf_cached = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_scrape_pdf", "arguments": {"url": "https://pdf-pages.example.com/doc.pdf"}},
+                )
+            )
+            assert r_pdf_cached["cached"] is True
+            assert r_pdf_cached["credit_usage"]["credits_used"] == 0
+            assert r_pdf_cached["credit_usage"]["precision"] == "cached_zero"
+
+            r_pdf_exact = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_scrape_pdf", "arguments": {"url": "https://pdf-exact.example.com/doc.pdf"}},
+                )
+            )
+            assert r_pdf_exact["credit_usage"]["credits_used"] == 7
+            assert r_pdf_exact["credit_usage"]["precision"] == "exact"
+
+            r_pdf_unknown = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_scrape_pdf", "arguments": {"url": "https://pdf-unknown.example.com/doc.pdf"}},
+                )
+            )
+            assert r_pdf_unknown["credit_usage"]["credits_used"] is None
+            assert r_pdf_unknown["credit_usage"]["precision"] == "unknown"
+
+            # 3) FIRECRAWL_INCLUDE_REMAINING_CREDITS=true probes only on billable calls, not cache hits
+            monkeypatch.setenv("FIRECRAWL_INCLUDE_REMAINING_CREDITS", "true")
+            r_ws = _parse_tool_payload(await client.call_tool("web_search", {"query": "exact credits"}))
+            assert r_ws["credit_usage"]["credits_used"] == 2
+            assert r_ws["credit_usage"]["precision"] == "exact"
+            assert r_ws["credit_usage"]["slot_remaining_credits"] == 4321
+            assert credit_probe_calls == 1
+
+            r_ws_cache = _parse_tool_payload(await client.call_tool("web_search", {"query": "exact credits"}))
+            assert r_ws_cache["credit_usage"]["credits_used"] == 0
+            assert "slot_remaining_credits" not in r_ws_cache["credit_usage"]
+            assert credit_probe_calls == 1
+
+            # 4) Remaining-credits probe failure degrades silently without failing the tool call
+            credit_probe_should_fail = True
+            r_map_degraded = _parse_tool_payload(
+                await client.call_tool("web_map", {"url": "https://est-map.example.com"})
+            )
+            assert r_map_degraded["credit_usage"]["credits_used"] == 1
+            assert "slot_remaining_credits" not in r_map_degraded["credit_usage"]
+            assert credit_probe_calls == 2
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)

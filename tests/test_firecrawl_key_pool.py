@@ -66,6 +66,8 @@ async def test_firecrawl_sticky_failover_on_402_401_and_429(monkeypatch: pytest.
                 await client.call_tool("web_scrape", {"url": "https://example.com/a", "refresh": True})
             )
             assert "scraped by fc-key-gamma-3333" in r1["markdown"]
+            assert r1["credit_usage"]["account_slot"] == 3
+            assert r1["credit_usage"]["credits_used"] == 1
             assert [c[0] for c in calls] == [
                 "fc-key-alpha-1111",
                 "fc-key-beta-2222",
@@ -78,6 +80,7 @@ async def test_firecrawl_sticky_failover_on_402_401_and_429(monkeypatch: pytest.
                 await client.call_tool("web_scrape", {"url": "https://example.com/b", "refresh": True})
             )
             assert "scraped by fc-key-gamma-3333" in r2["markdown"]
+            assert r2["credit_usage"]["account_slot"] == 3
             assert [c[0] for c in calls] == ["fc-key-gamma-3333"]
 
             # 3) If Key 3 returns 401 and all keys are now unavailable -> aggregated error without leaking full keys
@@ -87,6 +90,8 @@ async def test_firecrawl_sticky_failover_on_402_401_and_429(monkeypatch: pytest.
                 await client.call_tool("web_scrape", {"url": "https://example.com/c", "refresh": True})
             )
             assert r3["isError"] is True
+            assert r3["credit_usage"]["credits_used"] == 0
+            assert r3["credit_usage"]["scope"] == "none"
             assert "All 3 Firecrawl API keys" in r3["error"]
             assert "exhausted" in r3["error"]
             assert "rate_limited" in r3["error"]
@@ -264,6 +269,8 @@ async def test_firecrawl_credit_usage_aggregates_and_recovers(monkeypatch: pytes
             assert res["total_accounts"] == 3
             assert res["total_remaining_credits"] == 950
             assert len(res["accounts"]) == 3
+            assert res["credit_usage"]["credits_used"] == 0
+            assert res["credit_usage"]["scope"] == "none"
             # Slot 1 had 0 credits -> marked exhausted; active_slot advanced to slot 2
             assert res["accounts"][0]["status"] == "exhausted"
             assert res["accounts"][1]["status"] == "active"

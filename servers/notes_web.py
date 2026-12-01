@@ -46,6 +46,7 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
    - `web_search` runs lightweight Firecrawl v2 snippet search (titles/URLs/snippets only, no auto-scraping, clamped to <= 10 results = 2 credits, repeat queries cached locally) for second-opinion verification, time-filtered lookups, and finding primary sources before selectively calling `web_scrape`.
    - `web_scrape` and `web_scrape_pdf` cache full Markdown locally in memory (TTL ~30 min) and support `offset` pagination + `find_keyword` jumping at zero extra Firecrawl credits.
    - Multi-page tools (`web_crawl`, `web_batch_scrape`, `web_extract_structured`) use soft confirmation thresholds (`confirm_large=True` to proceed on large batches).
+   - All Firecrawl `web_*` tools return a structured `credit_usage` object (`tool`, `credits_used`, `scope`, `precision`, `cached`) so you can append a brief per-tool credit breakdown at the end of your reply whenever Firecrawl tools were used.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
@@ -98,6 +99,15 @@ def _firecrawl_exhausted_cooldown() -> int:
 
 def _firecrawl_ratelimit_cooldown() -> int:
     return max(1, int(os.getenv("FIRECRAWL_RATELIMIT_COOLDOWN_SECONDS", "60")))
+
+
+def _firecrawl_include_remaining_credits() -> bool:
+    return os.getenv("FIRECRAWL_INCLUDE_REMAINING_CREDITS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _parse_firecrawl_api_keys() -> list[str]:
@@ -581,7 +591,14 @@ async def _fc_request_with_slot(
 ) -> tuple[dict, int | None]:
     slots = _firecrawl_pool.sync()
     if not slots:
-        return {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."}, None
+        return await _attach_credit_usage(
+            {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."},
+            tool="web_check_credit_usage",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Account credit-usage lookup is free (0 credits).",
+        ), None
 
     if pinned_key_index is not None:
         client, err = _get_firecrawl_client(pinned_key_index)
@@ -706,6 +723,182 @@ def _extract_scrape_id(scrape_resp: dict) -> str:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
     return ""
+
+
+def _normalize_credit_number(val: Any) -> int | float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if val < 0:
+        return None
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    return val
+
+
+def _extract_fc_credits(resp_body: dict[str, Any] | None) -> int | float | None:
+    """Extract native Firecrawl credit usage from top-level, data, or data.metadata."""
+    if not isinstance(resp_body, dict):
+        return None
+    data = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else {}
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    for container in (resp_body, data, metadata):
+        for key in ("creditsUsed", "creditsBilled", "credits_used", "credits_billed"):
+            normalized = _normalize_credit_number(container.get(key))
+            if normalized is not None:
+                return normalized
+    return None
+
+
+def _extract_pdf_page_count(metadata: dict[str, Any] | None) -> int | None:
+    if not isinstance(metadata, dict):
+        return None
+    for key in ("numPages", "pageCount", "pdfPages", "pages"):
+        val = metadata.get(key)
+        if not isinstance(val, bool) and isinstance(val, int) and val > 0:
+            return val
+    return None
+
+
+async def _fetch_slot_remaining_credits(slot_idx: int | None) -> int | float | None:
+    """Best-effort lookup of remaining credits for a single Firecrawl slot; fails silently."""
+    if slot_idx is None:
+        return None
+    client, err = _get_firecrawl_client(slot_idx)
+    if err or client is None:
+        return None
+    try:
+        resp = await client.request("GET", "/team/credit-usage", timeout=3.0)
+        resp.raise_for_status()
+        raw = resp.json() if resp.content else {}
+    except Exception:
+        return None
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    rem = data.get("remainingCredits")
+    if rem is None:
+        rem = data.get("remaining_credits")
+    return _normalize_credit_number(rem)
+
+
+def _build_credit_usage(
+    *,
+    tool: str,
+    credits_used: int | float | None,
+    scope: Literal["this_call", "job_total", "pending_finalization", "none"],
+    precision: Literal["exact", "estimated", "cached_zero", "pending", "unknown"],
+    cached: bool = False,
+    slot_idx: int | None = None,
+    job_id: str = "",
+    detail: str = "",
+    slot_remaining_credits: int | float | None = None,
+) -> dict[str, Any]:
+    usage: dict[str, Any] = {
+        "tool": tool,
+        "credits_used": credits_used,
+        "scope": scope,
+        "precision": precision,
+        "cached": cached,
+    }
+    if slot_idx is not None:
+        usage["account_slot"] = slot_idx + 1
+    if job_id:
+        usage["job_id"] = job_id
+    if detail:
+        usage["detail"] = detail
+    if slot_remaining_credits is not None:
+        usage["slot_remaining_credits"] = slot_remaining_credits
+    return usage
+
+
+async def _attach_credit_usage(
+    payload: dict[str, Any],
+    *,
+    tool: str,
+    credits_used: int | float | None,
+    scope: Literal["this_call", "job_total", "pending_finalization", "none"],
+    precision: Literal["exact", "estimated", "cached_zero", "pending", "unknown"],
+    cached: bool = False,
+    slot_idx: int | None = None,
+    job_id: str = "",
+    detail: str = "",
+    fetch_remaining: bool = False,
+) -> dict[str, Any]:
+    remaining: int | float | None = None
+    if fetch_remaining and not cached and slot_idx is not None and _firecrawl_include_remaining_credits():
+        remaining = await _fetch_slot_remaining_credits(slot_idx)
+    out = dict(payload)
+    out["credit_usage"] = _build_credit_usage(
+        tool=tool,
+        credits_used=credits_used,
+        scope=scope,
+        precision=precision,
+        cached=cached,
+        slot_idx=slot_idx,
+        job_id=job_id,
+        detail=detail,
+        slot_remaining_credits=remaining,
+    )
+    return out
+
+
+async def _attach_async_job_credit_usage(
+    payload: dict[str, Any],
+    *,
+    tool: str,
+    raw_resp: dict[str, Any],
+    job_id: str,
+    slot_idx: int | None,
+    completed_estimate: int | None,
+    estimate_detail: str,
+) -> dict[str, Any]:
+    """Attach cumulative job_total or pending credit_usage for crawl/batch responses."""
+    status = str(payload.get("status") or "").lower()
+    exact = _extract_fc_credits(raw_resp)
+    if exact is not None:
+        return await _attach_credit_usage(
+            payload,
+            tool=tool,
+            credits_used=exact,
+            scope="job_total",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail="Cumulative job total reported by Firecrawl (count once per job_id).",
+            fetch_remaining=(status in {"completed", "failed", "cancelled"}),
+        )
+    if status == "completed" and completed_estimate is not None:
+        return await _attach_credit_usage(
+            payload,
+            tool=tool,
+            credits_used=completed_estimate,
+            scope="job_total",
+            precision="estimated",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail=estimate_detail,
+            fetch_remaining=True,
+        )
+    if status in {"failed", "cancelled"}:
+        return await _attach_credit_usage(
+            payload,
+            tool=tool,
+            credits_used=None,
+            scope="job_total",
+            precision="unknown",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail=f"Job ended with status={status} without native creditsUsed.",
+            fetch_remaining=True,
+        )
+    return await _attach_credit_usage(
+        payload,
+        tool=tool,
+        credits_used=None,
+        scope="pending_finalization",
+        precision="pending",
+        slot_idx=slot_idx,
+        job_id=job_id,
+        detail="Async job still in progress; total credits will settle upon completion.",
+    )
 
 
 # ==================== 1. SiYuan Notes Tools (5 total: 3 pinned + 2 hidden) ====================
@@ -837,7 +1030,14 @@ async def web_search(
     """
     clean_query = query.strip()
     if not clean_query:
-        return {"isError": True, "error": "query must be a non-empty string."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "query must be a non-empty string."},
+            tool="web_search",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+        )
 
     clamped_limit = max(1, min(limit, 10))
     clean_country = country.strip().upper()
@@ -847,7 +1047,15 @@ async def web_search(
     if not refresh:
         cached_entry = _get_cached_web("search", clean_query.lower(), variant)
         if cached_entry is not None:
-            return {**cached_entry, "cached": True}
+            return await _attach_credit_usage(
+                {**cached_entry, "cached": True},
+                tool="web_search",
+                credits_used=0,
+                scope="this_call",
+                precision="cached_zero",
+                cached=True,
+                detail="Served from local cache (0 credits).",
+            )
 
     payload: dict[str, Any] = {"query": clean_query, "limit": clamped_limit}
     if tbs:
@@ -855,9 +1063,17 @@ async def web_search(
     if valid_country:
         payload["country"] = valid_country
 
-    res = await _fc_request("POST", "/search", json=payload)
+    res, slot_idx = await _fc_request_with_slot("POST", "/search", json=payload)
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_search",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
 
     results = _normalize_search_results(res.get("data"))
     response_body: dict[str, Any] = {
@@ -872,7 +1088,18 @@ async def web_search(
         "results": results,
     }
     _set_cached_payload("search", clean_query.lower(), variant, dict(response_body))
-    return response_body
+    exact = _extract_fc_credits(res)
+    estimated = ((clamped_limit + 9) // 10) * 2
+    return await _attach_credit_usage(
+        response_body,
+        tool="web_search",
+        credits_used=exact if exact is not None else estimated,
+        scope="this_call",
+        precision="exact" if exact is not None else "estimated",
+        slot_idx=slot_idx,
+        detail=f"Firecrawl /search (limit={clamped_limit}, <=10 results = 2 credits)",
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(annotations={"title": "Scrape Webpage (Firecrawl v2 + Cache Pagination)", **READ_ONLY_ANNOTATIONS})
@@ -897,20 +1124,46 @@ async def web_scrape(
             max_chars=max_chars,
             find_keyword=find_keyword,
         )
-        return {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced}
+        return await _attach_credit_usage(
+            {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced},
+            tool="web_scrape",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Served from local cache (0 credits).",
+        )
 
     payload: dict[str, Any] = {"url": url, "formats": ["markdown"], "onlyMainContent": only_main_content}
     if wait_for_ms > 0:
         payload["waitFor"] = wait_for_ms
-    res = await _fc_request("POST", "/scrape", json=payload)
+    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
     metadata = data.get("metadata") or {}
     _set_cached_web("scrape", url, variant, full_md, metadata)
     sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
-    return {"url": url, "cached": False, "metadata": metadata, **sliced}
+    exact = _extract_fc_credits(res)
+    return await _attach_credit_usage(
+        {"url": url, "cached": False, "metadata": metadata, **sliced},
+        tool="web_scrape",
+        credits_used=exact if exact is not None else 1,
+        scope="this_call",
+        precision="exact" if exact is not None else "estimated",
+        slot_idx=slot_idx,
+        detail="Firecrawl /scrape (markdown)",
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(annotations={"title": "Map Website Sub-links (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -921,7 +1174,28 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
     payload: dict[str, Any] = {"url": url, "limit": max(1, limit)}
     if search:
         payload["search"] = search
-    return await _fc_request("POST", "/map", json=payload)
+    res, slot_idx = await _fc_request_with_slot("POST", "/map", json=payload)
+    if res.get("isError"):
+        return await _attach_credit_usage(
+            res,
+            tool="web_map",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
+    exact = _extract_fc_credits(res)
+    return await _attach_credit_usage(
+        res,
+        tool="web_map",
+        credits_used=exact if exact is not None else 1,
+        scope="this_call",
+        precision="exact" if exact is not None else "estimated",
+        slot_idx=slot_idx,
+        detail="Firecrawl /map",
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(annotations={"title": "Start Multi-Page Crawl (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -940,16 +1214,23 @@ async def web_crawl(
     """
     soft_limit = _crawl_soft_max_pages()
     if limit > soft_limit and not confirm_large:
-        return {
-            "needs_confirmation": True,
-            "requested_limit": limit,
-            "soft_limit": soft_limit,
-            "message": (
-                f"Crawl limit {limit} exceeds soft guardrail ({soft_limit} pages). "
-                f"Ask the user to confirm before calling again with confirm_large=True, "
-                f"or use web_map + selective web_scrape instead."
-            ),
-        }
+        return await _attach_credit_usage(
+            {
+                "needs_confirmation": True,
+                "requested_limit": limit,
+                "soft_limit": soft_limit,
+                "message": (
+                    f"Crawl limit {limit} exceeds soft guardrail ({soft_limit} pages). "
+                    f"Ask the user to confirm before calling again with confirm_large=True, "
+                    f"or use web_map + selective web_scrape instead."
+                ),
+            },
+            tool="web_crawl",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Paused by soft guardrail (not billed).",
+        )
     payload: dict[str, Any] = {
         "url": url,
         "limit": max(1, limit),
@@ -961,9 +1242,42 @@ async def web_crawl(
     if exclude_paths:
         payload["excludePaths"] = exclude_paths
     res, slot_idx = await _fc_request_with_slot("POST", "/crawl", json=payload)
-    if not res.get("isError") and isinstance(res.get("id"), str) and res["id"]:
-        _firecrawl_pool.bind_job("crawl", res["id"], slot_idx)
-    return res
+    if res.get("isError"):
+        return await _attach_credit_usage(
+            res,
+            tool="web_crawl",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
+    job_id = res["id"] if isinstance(res.get("id"), str) and res["id"] else ""
+    if job_id:
+        _firecrawl_pool.bind_job("crawl", job_id, slot_idx)
+    exact = _extract_fc_credits(res)
+    if exact is not None:
+        return await _attach_credit_usage(
+            res,
+            tool="web_crawl",
+            credits_used=exact,
+            scope="job_total",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail="Cumulative crawl job total reported by Firecrawl.",
+            fetch_remaining=True,
+        )
+    return await _attach_credit_usage(
+        res,
+        tool="web_crawl",
+        credits_used=0,
+        scope="pending_finalization",
+        precision="pending",
+        slot_idx=slot_idx,
+        job_id=job_id,
+        detail="Async crawl started; total credits will be reported by web_crawl_status.",
+    )
 
 
 @mcp.tool(annotations={"title": "Get Crawl Job Status & Paginated Pages (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -985,12 +1299,23 @@ async def web_crawl_status(
         allow_affinity_recovery=(pinned is None),
     )
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_crawl_status",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=crawl_id,
+            detail="Upstream error (not billed by this poll).",
+        )
     if pinned is None and slot_idx is not None:
         _firecrawl_pool.bind_job("crawl", crawl_id, slot_idx)
     out = dict(res)
     raw_pages = out.pop("data", None)
+    completed_estimate: int | None = None
     if isinstance(raw_pages, list):
+        completed_estimate = len(raw_pages)
         _cache_crawl_pages(raw_pages)
         paged = _paginate_page_items(
             raw_pages,
@@ -999,7 +1324,15 @@ async def web_crawl_status(
             max_chars_per_page=max_chars_per_page,
         )
         out.update(paged)
-    return out
+    return await _attach_async_job_credit_usage(
+        out,
+        tool="web_crawl_status",
+        raw_resp=res,
+        job_id=crawl_id,
+        slot_idx=slot_idx,
+        completed_estimate=completed_estimate,
+        estimate_detail=f"Estimated from {completed_estimate} crawled pages (count once per job_id).",
+    )
 
 
 @mcp.tool(annotations={"title": "Batch Scrape Multiple URLs (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -1027,12 +1360,23 @@ async def web_batch_scrape(
             allow_affinity_recovery=(pinned is None),
         )
         if res.get("isError"):
-            return res
+            return await _attach_credit_usage(
+                res,
+                tool="web_batch_scrape",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                slot_idx=slot_idx,
+                job_id=batch_id,
+                detail="Upstream error (not billed by this poll).",
+            )
         if pinned is None and slot_idx is not None:
             _firecrawl_pool.bind_job("batch", batch_id, slot_idx)
         out = dict(res)
         raw_pages = out.pop("data", None)
+        completed_estimate: int | None = None
         if isinstance(raw_pages, list):
+            completed_estimate = len(raw_pages)
             _cache_crawl_pages(raw_pages)
             out.update(
                 _paginate_page_items(
@@ -1042,47 +1386,99 @@ async def web_batch_scrape(
                     max_chars_per_page=max_chars_per_page,
                 )
             )
-        return out
+        return await _attach_async_job_credit_usage(
+            out,
+            tool="web_batch_scrape",
+            raw_resp=res,
+            job_id=batch_id,
+            slot_idx=slot_idx,
+            completed_estimate=completed_estimate,
+            estimate_detail=f"Estimated from {completed_estimate} batch pages (count once per job_id).",
+        )
 
     if not urls:
-        return {"isError": True, "error": "Provide either non-empty urls or an existing batch_id."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "Provide either non-empty urls or an existing batch_id."},
+            tool="web_batch_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+        )
 
     soft_limit = _batch_soft_max_urls()
     if len(urls) > soft_limit and not confirm_large:
-        return {
-            "needs_confirmation": True,
-            "requested_urls": len(urls),
-            "soft_limit": soft_limit,
-            "message": (
-                f"Batch scrape has {len(urls)} URLs, exceeding soft guardrail ({soft_limit}). "
-                f"Ask the user to confirm before calling again with confirm_large=True."
-            ),
-        }
+        return await _attach_credit_usage(
+            {
+                "needs_confirmation": True,
+                "requested_urls": len(urls),
+                "soft_limit": soft_limit,
+                "message": (
+                    f"Batch scrape has {len(urls)} URLs, exceeding soft guardrail ({soft_limit}). "
+                    f"Ask the user to confirm before calling again with confirm_large=True."
+                ),
+            },
+            tool="web_batch_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Paused by soft guardrail (not billed).",
+        )
 
     start, slot_idx = await _fc_request_with_slot(
         "POST",
         "/batch/scrape",
         json={"urls": urls, "formats": ["markdown"], "onlyMainContent": only_main_content},
     )
-    if not start.get("isError") and isinstance(start.get("id"), str) and start["id"]:
-        _firecrawl_pool.bind_job("batch", start["id"], slot_idx)
-    if start.get("isError") or not wait:
-        return start
-
-    job_id = start.get("id")
-    if not isinstance(job_id, str) or not job_id:
-        return start
+    if start.get("isError"):
+        return await _attach_credit_usage(
+            start,
+            tool="web_batch_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
+    job_id = start["id"] if isinstance(start.get("id"), str) and start["id"] else ""
+    if job_id:
+        _firecrawl_pool.bind_job("batch", job_id, slot_idx)
+    if not wait or not job_id:
+        return await _attach_credit_usage(
+            start,
+            tool="web_batch_scrape",
+            credits_used=0,
+            scope="pending_finalization",
+            precision="pending",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail="Async batch scrape started; total credits will settle upon completion.",
+        )
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
-        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx)
+        status_res, poll_slot_idx = await _fc_request_with_slot(
+            "GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx
+        )
+        effective_slot = poll_slot_idx if poll_slot_idx is not None else slot_idx
         if status_res.get("isError"):
-            return status_res
+            return await _attach_credit_usage(
+                status_res,
+                tool="web_batch_scrape",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                slot_idx=effective_slot,
+                job_id=job_id,
+                detail="Polling error.",
+            )
         status = str(status_res.get("status") or "").lower()
         if status in {"completed", "failed", "cancelled"}:
             out = dict(status_res)
             raw_pages = out.pop("data", None)
+            completed_estimate = None
             if isinstance(raw_pages, list):
+                completed_estimate = len(raw_pages)
                 _cache_crawl_pages(raw_pages)
                 out.update(
                     _paginate_page_items(
@@ -1092,14 +1488,31 @@ async def web_batch_scrape(
                         max_chars_per_page=max_chars_per_page,
                     )
                 )
-            return out
+            return await _attach_async_job_credit_usage(
+                out,
+                tool="web_batch_scrape",
+                raw_resp=status_res,
+                job_id=job_id,
+                slot_idx=effective_slot,
+                completed_estimate=completed_estimate,
+                estimate_detail=f"Estimated from {completed_estimate} batch pages (count once per job_id).",
+            )
         await asyncio.sleep(max(0.2, poll_interval_sec))
 
-    return {
-        "id": job_id,
-        "status": "polling_timeout",
-        "note": "Batch job is still running; call web_batch_scrape(batch_id=...) to fetch results.",
-    }
+    return await _attach_credit_usage(
+        {
+            "id": job_id,
+            "status": "polling_timeout",
+            "note": "Batch job is still running; call web_batch_scrape(batch_id=...) to fetch results.",
+        },
+        tool="web_batch_scrape",
+        credits_used=None,
+        scope="pending_finalization",
+        precision="pending",
+        slot_idx=slot_idx,
+        job_id=job_id,
+        detail="Polling timed out; check web_batch_scrape(batch_id=...) for final credits.",
+    )
 
 
 @mcp.tool(annotations={"title": "Extract Structured JSON (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -1117,32 +1530,60 @@ async def web_extract_structured(
     """
     clean_urls = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
     if not clean_urls:
-        return {"isError": True, "error": "urls must be a non-empty list."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "urls must be a non-empty list."},
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+        )
     if any("*" in u for u in clean_urls):
-        return {
-            "isError": True,
-            "error": (
-                "Wildcard URLs ('*') are not supported by Firecrawl v2 /scrape and /batch/scrape JSON extraction. "
-                "Call web_map first to resolve concrete URLs, then pass them to web_extract_structured."
-            ),
-        }
+        return await _attach_credit_usage(
+            {
+                "isError": True,
+                "error": (
+                    "Wildcard URLs ('*') are not supported by Firecrawl v2 /scrape and /batch/scrape JSON extraction. "
+                    "Call web_map first to resolve concrete URLs, then pass them to web_extract_structured."
+                ),
+            },
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+        )
 
     soft_limit = _extract_soft_max_urls()
     if len(clean_urls) > soft_limit and not confirm_large:
-        return {
-            "needs_confirmation": True,
-            "requested_urls": len(clean_urls),
-            "soft_limit": soft_limit,
-            "message": (
-                f"Structured extract targets {len(clean_urls)} URLs, exceeding soft guardrail ({soft_limit}). "
-                f"Ask the user to confirm before calling again with confirm_large=True."
-            ),
-        }
+        return await _attach_credit_usage(
+            {
+                "needs_confirmation": True,
+                "requested_urls": len(clean_urls),
+                "soft_limit": soft_limit,
+                "message": (
+                    f"Structured extract targets {len(clean_urls)} URLs, exceeding soft guardrail ({soft_limit}). "
+                    f"Ask the user to confirm before calling again with confirm_large=True."
+                ),
+            },
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Paused by soft guardrail (not billed).",
+        )
 
     clean_prompt = prompt.strip()
     clean_schema = schema_json.strip()
     if not clean_prompt and not clean_schema:
-        return {"isError": True, "error": "Provide prompt and/or schema_json for structured extraction."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "Provide prompt and/or schema_json for structured extraction."},
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+        )
 
     json_format: dict[str, Any] = {"type": "json"}
     if clean_prompt:
@@ -1151,42 +1592,104 @@ async def web_extract_structured(
         try:
             parsed_schema = json.loads(clean_schema)
         except json.JSONDecodeError as exc:
-            return {"isError": True, "error": f"Invalid schema_json: {exc}"}
+            return await _attach_credit_usage(
+                {"isError": True, "error": f"Invalid schema_json: {exc}"},
+                tool="web_extract_structured",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                detail="Validation error (not billed).",
+            )
         if not isinstance(parsed_schema, dict):
-            return {"isError": True, "error": "schema_json must decode to a JSON object."}
+            return await _attach_credit_usage(
+                {"isError": True, "error": "schema_json must decode to a JSON object."},
+                tool="web_extract_structured",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                detail="Validation error (not billed).",
+            )
         json_format["schema"] = parsed_schema
 
     if len(clean_urls) == 1:
-        res = await _fc_request("POST", "/scrape", json={"url": clean_urls[0], "formats": [json_format]})
+        res, slot_idx = await _fc_request_with_slot(
+            "POST", "/scrape", json={"url": clean_urls[0], "formats": [json_format]}
+        )
         if res.get("isError"):
-            return res
+            return await _attach_credit_usage(
+                res,
+                tool="web_extract_structured",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                slot_idx=slot_idx,
+                detail="Upstream error (not billed).",
+            )
         data = res.get("data") or {}
         extracted = data.get("json") if "json" in data else data.get("extract")
-        return {
-            "success": bool(res.get("success", True)),
-            "status": "completed",
-            "url": clean_urls[0],
-            "data": extracted,
-            "metadata": data.get("metadata") or {},
-        }
+        exact = _extract_fc_credits(res)
+        return await _attach_credit_usage(
+            {
+                "success": bool(res.get("success", True)),
+                "status": "completed",
+                "url": clean_urls[0],
+                "data": extracted,
+                "metadata": data.get("metadata") or {},
+            },
+            tool="web_extract_structured",
+            credits_used=exact if exact is not None else 5,
+            scope="this_call",
+            precision="exact" if exact is not None else "estimated",
+            slot_idx=slot_idx,
+            detail="Firecrawl /scrape JSON extraction (1 base + 4 JSON)",
+            fetch_remaining=True,
+        )
 
     start, slot_idx = await _fc_request_with_slot(
         "POST", "/batch/scrape", json={"urls": clean_urls, "formats": [json_format]}
     )
-    if not start.get("isError") and isinstance(start.get("id"), str) and start["id"]:
-        _firecrawl_pool.bind_job("batch", start["id"], slot_idx)
-    if start.get("isError") or not wait:
-        return start
-
-    job_id = start.get("id")
-    if not isinstance(job_id, str) or not job_id:
-        return start
+    if start.get("isError"):
+        return await _attach_credit_usage(
+            start,
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
+    job_id = start["id"] if isinstance(start.get("id"), str) and start["id"] else ""
+    if job_id:
+        _firecrawl_pool.bind_job("batch", job_id, slot_idx)
+    if not wait or not job_id:
+        return await _attach_credit_usage(
+            start,
+            tool="web_extract_structured",
+            credits_used=0,
+            scope="pending_finalization",
+            precision="pending",
+            slot_idx=slot_idx,
+            job_id=job_id,
+            detail="Async batch extraction started; check batch_id for final credits.",
+        )
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
-        status_res = await _fc_request("GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx)
+        status_res, poll_slot_idx = await _fc_request_with_slot(
+            "GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx
+        )
+        effective_slot = poll_slot_idx if poll_slot_idx is not None else slot_idx
         if status_res.get("isError"):
-            return status_res
+            return await _attach_credit_usage(
+                status_res,
+                tool="web_extract_structured",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                slot_idx=effective_slot,
+                job_id=job_id,
+                detail="Polling error.",
+            )
         status = str(status_res.get("status") or "").lower()
         if status in {"completed", "failed", "cancelled"}:
             items = status_res.get("data") or []
@@ -1198,20 +1701,38 @@ async def web_extract_structured(
                 item_url = meta.get("sourceURL") or meta.get("url") or item.get("url") or ""
                 extracted = item.get("json") if "json" in item else item.get("extract")
                 results.append({"url": item_url, "data": extracted, "metadata": meta})
-            return {
+            payload_out = {
                 "id": job_id,
                 "status": status,
                 "total": status_res.get("total", len(clean_urls)),
                 "completed": status_res.get("completed", len(results)),
                 "results": results,
             }
+            return await _attach_async_job_credit_usage(
+                payload_out,
+                tool="web_extract_structured",
+                raw_resp=status_res,
+                job_id=job_id,
+                slot_idx=effective_slot,
+                completed_estimate=len(results) * 5,
+                estimate_detail=f"Estimated from {len(results)} extracted URLs x 5 credits (count once per job_id).",
+            )
         await asyncio.sleep(max(0.2, poll_interval_sec))
 
-    return {
-        "id": job_id,
-        "status": "polling_timeout",
-        "note": f"Batch extraction job is still running on Firecrawl; check batch_id={job_id}.",
-    }
+    return await _attach_credit_usage(
+        {
+            "id": job_id,
+            "status": "polling_timeout",
+            "note": f"Batch extraction job is still running on Firecrawl; check batch_id={job_id}.",
+        },
+        tool="web_extract_structured",
+        credits_used=None,
+        scope="pending_finalization",
+        precision="pending",
+        slot_idx=slot_idx,
+        job_id=job_id,
+        detail="Polling timed out; check batch_id for final credits.",
+    )
 
 
 @mcp.tool(annotations={"title": "Scrape & Parse Remote PDF (Firecrawl v2 + Cache Pagination)", **READ_ONLY_ANNOTATIONS})
@@ -1235,22 +1756,62 @@ async def web_scrape_pdf(
             max_chars=max_chars,
             find_keyword=find_keyword,
         )
-        return {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced}
+        return await _attach_credit_usage(
+            {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced},
+            tool="web_scrape_pdf",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Served from local cache (0 credits).",
+        )
 
     payload = {
         "url": url,
         "formats": ["markdown"],
         "parsers": [{"type": "pdf", "mode": mode}],
     }
-    res = await _fc_request("POST", "/scrape", json=payload)
+    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_scrape_pdf",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
     metadata = data.get("metadata") or {}
     _set_cached_web("pdf", url, variant, full_md, metadata)
     sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
-    return {"url": url, "cached": False, "metadata": metadata, **sliced}
+    exact = _extract_fc_credits(res)
+    if exact is not None:
+        credits_used: int | float | None = exact
+        precision: Literal["exact", "estimated", "cached_zero", "pending", "unknown"] = "exact"
+        detail = "Firecrawl PDF parse"
+    else:
+        pages = _extract_pdf_page_count(metadata)
+        if pages is not None:
+            credits_used = pages
+            precision = "estimated"
+            detail = f"Estimated from {pages} PDF pages (1 credit/page)"
+        else:
+            credits_used = None
+            precision = "unknown"
+            detail = "PDF page count and native creditsUsed unavailable."
+    return await _attach_credit_usage(
+        {"url": url, "cached": False, "metadata": metadata, **sliced},
+        tool="web_scrape_pdf",
+        credits_used=credits_used,
+        scope="this_call",
+        precision=precision,
+        slot_idx=slot_idx,
+        detail=detail,
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(annotations={"title": "Start Interactive Browser Session (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
@@ -1262,19 +1823,38 @@ async def web_interact_start(url: str, max_chars: int | None = None) -> dict:
     effective_max = _clamp_single_read_chars(max_chars)
     res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json={"url": url, "formats": ["markdown"]})
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_interact_start",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            detail="Upstream error (not billed).",
+        )
     scrape_id = _extract_scrape_id(res)
     if scrape_id:
         _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
     data = res.get("data") or {}
     md = truncate_text(data.get("markdown") or "", max_chars=effective_max)
-    return {
-        "url": url,
-        "scrape_id": scrape_id,
-        "metadata": data.get("metadata") or {},
-        "markdown": md,
-        "reminder": "Remember to call web_interact_stop(scrape_id) immediately when done.",
-    }
+    exact = _extract_fc_credits(res)
+    return await _attach_credit_usage(
+        {
+            "url": url,
+            "scrape_id": scrape_id,
+            "metadata": data.get("metadata") or {},
+            "markdown": md,
+            "reminder": "Remember to call web_interact_stop(scrape_id) immediately when done.",
+        },
+        tool="web_interact_start",
+        credits_used=exact if exact is not None else 1,
+        scope="this_call",
+        precision="exact" if exact is not None else "estimated",
+        slot_idx=slot_idx,
+        job_id=scrape_id,
+        detail="Initial /scrape for interact session",
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(
@@ -1295,7 +1875,15 @@ async def web_interact_action(
     Keywords: firecrawl click button interact browser form scroll action.
     """
     if not prompt.strip() and not code.strip():
-        return {"isError": True, "error": "Provide either prompt or code for web_interact_action."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "Provide either prompt or code for web_interact_action."},
+            tool="web_interact_action",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            job_id=scrape_id,
+            detail="Validation error (not billed).",
+        )
     effective_max = _clamp_single_read_chars(max_chars)
     payload: dict[str, Any] = {}
     if prompt.strip():
@@ -1312,7 +1900,16 @@ async def web_interact_action(
         json=payload,
     )
     if res.get("isError"):
-        return res
+        return await _attach_credit_usage(
+            res,
+            tool="web_interact_action",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=scrape_id,
+            detail="Upstream error.",
+        )
     if pinned is None and slot_idx is not None:
         _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
     out = dict(res)
@@ -1320,7 +1917,28 @@ async def web_interact_action(
         if isinstance(out.get(key), str):
             out[key] = truncate_text(out[key], max_chars=effective_max)
     out["reminder"] = "Remember to call web_interact_stop(scrape_id) immediately when done."
-    return out
+    exact = _extract_fc_credits(res)
+    if exact is not None:
+        return await _attach_credit_usage(
+            out,
+            tool="web_interact_action",
+            credits_used=exact,
+            scope="this_call",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=scrape_id,
+            detail="Interact action credits reported by Firecrawl.",
+        )
+    return await _attach_credit_usage(
+        out,
+        tool="web_interact_action",
+        credits_used=None,
+        scope="pending_finalization",
+        precision="pending",
+        slot_idx=slot_idx,
+        job_id=scrape_id,
+        detail="Browser session billed by duration upon web_interact_stop.",
+    )
 
 
 @mcp.tool(
@@ -1335,15 +1953,48 @@ async def web_interact_stop(scrape_id: str) -> dict:
     Keywords: firecrawl interact stop close browser session end cleanup.
     """
     pinned = _firecrawl_pool.get_job_slot("interact", scrape_id)
-    res, _ = await _fc_request_with_slot(
+    res, slot_idx = await _fc_request_with_slot(
         "DELETE",
         f"/scrape/{scrape_id}/interact",
         pinned_key_index=pinned,
         allow_affinity_recovery=(pinned is None),
     )
-    if not res.get("isError"):
-        _firecrawl_pool.unbind_job("interact", scrape_id)
-    return res
+    if res.get("isError"):
+        return await _attach_credit_usage(
+            res,
+            tool="web_interact_stop",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=scrape_id,
+            detail="Upstream error.",
+        )
+    _firecrawl_pool.unbind_job("interact", scrape_id)
+    exact = _extract_fc_credits(res)
+    if exact is not None:
+        return await _attach_credit_usage(
+            res,
+            tool="web_interact_stop",
+            credits_used=exact,
+            scope="job_total",
+            precision="exact",
+            slot_idx=slot_idx,
+            job_id=scrape_id,
+            detail="Finalized interactive session billing.",
+            fetch_remaining=True,
+        )
+    return await _attach_credit_usage(
+        res,
+        tool="web_interact_stop",
+        credits_used=None,
+        scope="job_total",
+        precision="unknown",
+        slot_idx=slot_idx,
+        job_id=scrape_id,
+        detail="Interactive session stopped; native creditsBilled/creditsUsed unavailable.",
+        fetch_remaining=True,
+    )
 
 
 @mcp.tool(annotations={"title": "Check Firecrawl Credit Usage", **READ_ONLY_ANNOTATIONS})
@@ -1353,7 +2004,14 @@ async def web_check_credit_usage() -> dict:
     """
     slots = _firecrawl_pool.sync()
     if not slots:
-        return {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."}
+        return await _attach_credit_usage(
+            {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."},
+            tool="web_check_credit_usage",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Account credit-usage lookup is free (0 credits).",
+        )
 
     async def _probe_slot(idx: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
         slot = slots[idx]
@@ -1463,18 +2121,32 @@ async def web_check_credit_usage() -> dict:
 
     if len(slots) == 1:
         if raw_responses[0] is not None:
-            return {
-                **raw_responses[0],
-                "active_slot": 1,
-                "total_accounts": 1,
-                "total_remaining_credits": total_remaining,
+            return await _attach_credit_usage(
+                {
+                    **raw_responses[0],
+                    "active_slot": 1,
+                    "total_accounts": 1,
+                    "total_remaining_credits": total_remaining,
+                    "accounts": entries,
+                },
+                tool="web_check_credit_usage",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                detail="Account credit-usage lookup is free (0 credits).",
+            )
+        return await _attach_credit_usage(
+            {
+                "isError": True,
+                "error": entries[0].get("error", "Failed to query Firecrawl credit usage."),
                 "accounts": entries,
-            }
-        return {
-            "isError": True,
-            "error": entries[0].get("error", "Failed to query Firecrawl credit usage."),
-            "accounts": entries,
-        }
+            },
+            tool="web_check_credit_usage",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Account credit-usage lookup is free (0 credits).",
+        )
 
     out: dict[str, Any] = {
         "success": any_succeeded,
@@ -1486,7 +2158,14 @@ async def web_check_credit_usage() -> dict:
     if not any_succeeded:
         out["isError"] = True
         out["error"] = "Failed to query credit usage for all configured Firecrawl API keys."
-    return out
+    return await _attach_credit_usage(
+        out,
+        tool="web_check_credit_usage",
+        credits_used=0,
+        scope="none",
+        precision="exact",
+        detail="Account credit-usage lookup is free (0 credits).",
+    )
 
 
 def create_http_app():
