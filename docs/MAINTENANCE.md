@@ -25,7 +25,7 @@ This guide documents repository layout, design boundaries, testing, CI/CD workfl
 │   └── MAINTENANCE.md             # This file
 ├── servers/
 │   ├── notes_web.py               # Server 1: SiYuan Notes RPC wrapper (5) + Firecrawl v2 (12)
-│   └── github_personal.py         # Server 2: GitHub REST API wrapper (25)
+│   └── github_personal.py         # Server 2: GitHub REST API wrapper (26)
 ├── tests/
 │   ├── test_bm25_recall.py        # Tool counts, annotations, BM25 recall, mock integration & ASGI HTTP smoke
 │   └── test_repo_hygiene.py       # Markdown link checks, LF enforcement, and PII/desensitization guard

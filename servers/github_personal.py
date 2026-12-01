@@ -95,7 +95,7 @@ Ask for explicit user confirmation before calling write/mutating tools (all 7 wr
 - Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (single or multi-file atomic commit).
 - Use `gh_push_multiple_files` to create, update, or delete multiple files (`delete_paths`) in a single atomic commit.
 For hidden read-only & download tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-- Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews & inline review comments (`gh_list_pull_requests`, `gh_get_pull_request_detail`), releases (`gh_list_releases`), GitHub Actions workflow runs and failed job logs (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
+- Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), GitHub Actions workflow runs and failed job logs (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
 - Code download & batch reading: generate zip/tarball download URL (`gh_get_archive_download_url`), fetch multiple files in a directory bundle (`gh_fetch_directory_bundle`).
 """.strip()
 
@@ -164,25 +164,67 @@ def _check_write_allowed(owner: str) -> str | None:
     return None
 
 
-async def _gh_request(method: str, path: str, **kwargs) -> dict | list:
+_GH_RETRY_BASE_DELAY = 0.4
+_GH_RETRY_MAX_WAIT = 5.0
+_GH_RETRY_MAX_ATTEMPTS = 2
+_GH_RETRY_STATUS_CODES = {502, 503, 504}
+
+
+def _gh_retry_delay_for_response(resp: httpx.Response, attempt: int) -> float | None:
+    code = resp.status_code
+    if code in _GH_RETRY_STATUS_CODES:
+        return min(_GH_RETRY_MAX_WAIT, _GH_RETRY_BASE_DELAY * (3**attempt))
+    if code in {403, 429}:
+        raw = (resp.headers.get("Retry-After") or "").strip()
+        if raw:
+            try:
+                sec = float(raw)
+                if 0 < sec <= _GH_RETRY_MAX_WAIT:
+                    return sec
+            except ValueError:
+                return None
+    return None
+
+
+async def _gh_send_with_retry(method: str, path: str, **kwargs) -> httpx.Response:
     client, err = _get_gh_client()
     if err or client is None:
         raise RuntimeError(err or "GitHub client unavailable.")
-    resp = await client.request(method, path, **kwargs)
-    resp.raise_for_status()
+    is_read_only = method.upper() == "GET"
+    max_retries = _GH_RETRY_MAX_ATTEMPTS if is_read_only else 0
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await client.request(method, path, **kwargs)
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+            if attempt >= max_retries:
+                raise
+            delay = min(_GH_RETRY_MAX_WAIT, _GH_RETRY_BASE_DELAY * (3**attempt))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+        if is_read_only and attempt < max_retries:
+            delay = _gh_retry_delay_for_response(resp, attempt)
+            if delay is not None:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+        resp.raise_for_status()
+        return resp
+    raise RuntimeError("GitHub request retry loop exhausted.")
+
+
+async def _gh_request(method: str, path: str, **kwargs) -> dict | list:
+    resp = await _gh_send_with_retry(method, path, **kwargs)
     return resp.json() if resp.content else {}
 
 
 async def _gh_raw_bytes(path: str, params: dict | None = None) -> bytes:
-    client, err = _get_gh_client()
-    if err or client is None:
-        raise RuntimeError(err or "GitHub client unavailable.")
-    resp = await client.get(
+    resp = await _gh_send_with_retry(
+        "GET",
         path,
         params=params,
         headers={"Accept": "application/vnd.github.raw+json"},
     )
-    resp.raise_for_status()
     return resp.content
 
 
@@ -201,6 +243,84 @@ def _detect_newline_style(text: str) -> str:
     if "\r\n" not in text:
         return "\n"
     return "mixed"
+
+
+def _diagnose_patch_miss(buf: str, target_old: str, *, max_candidates: int = 2) -> list[dict]:
+    """Find closest matching line windows when gh_patch_files fails with 0 exact matches."""
+    buf_lines = buf.splitlines()
+    target_lines = target_old.splitlines()
+    if not buf_lines or not target_lines:
+        return []
+
+    def _format_window(start_idx: int, end_idx: int, score: float, reason: str) -> dict:
+        snippet = "\n".join(f"{i + 1}: {buf_lines[i]}" for i in range(start_idx, end_idx))
+        return {
+            "start_line": start_idx + 1,
+            "end_line": end_idx,
+            "similarity": round(score, 2),
+            "reason": reason,
+            "snippet": truncate_text(snippet, max_chars=600),
+        }
+
+    # Fast O(n) pass: exact line match after stripping leading/trailing whitespace
+    stripped_target = [ln.strip() for ln in target_lines]
+    if any(stripped_target):
+        win = len(stripped_target)
+        trimmed_hits: list[dict] = []
+        for idx in range(0, len(buf_lines) - win + 1):
+            if [buf_lines[j].strip() for j in range(idx, idx + win)] == stripped_target:
+                trimmed_hits.append(_format_window(idx, idx + win, 0.99, "whitespace_or_indent_mismatch"))
+                if len(trimmed_hits) >= max_candidates:
+                    return trimmed_hits
+        if trimmed_hits:
+            return trimmed_hits
+
+    # Bounded fuzzy pass for small/medium files to avoid blocking the event loop
+    if len(buf_lines) > 3000:
+        return []
+    win = min(len(target_lines), 25)
+    target_sample = "\n".join(target_lines[:win])
+    scored: list[tuple[float, int, int]] = []
+    matcher = difflib.SequenceMatcher(None, target_sample, "")
+    for idx in range(0, max(1, len(buf_lines) - win + 1)):
+        end_idx = min(len(buf_lines), idx + win)
+        cand = "\n".join(buf_lines[idx:end_idx])
+        matcher.set_seq2(cand)
+        if matcher.quick_ratio() < 0.45:
+            continue
+        ratio = matcher.ratio()
+        if ratio >= 0.45:
+            scored.append((ratio, idx, end_idx))
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    selected: list[dict] = []
+    used_ranges: list[tuple[int, int]] = []
+    for ratio, s_idx, e_idx in scored:
+        if any(not (e_idx <= us or s_idx >= ue) for us, ue in used_ranges):
+            continue
+        selected.append(_format_window(s_idx, e_idx, ratio, "closest_fuzzy_match"))
+        used_ranges.append((s_idx, e_idx))
+        if len(selected) >= max_candidates:
+            break
+    return selected
+
+
+def _locate_patch_matches(buf: str, target_old: str, *, max_locations: int = 10) -> list[dict]:
+    """Return 1-based line numbers and compact surrounding context for ambiguous multi-match patches."""
+    buf_lines = buf.splitlines()
+    locations: list[dict] = []
+    pos = 0
+    while len(locations) < max_locations:
+        idx = buf.find(target_old, pos)
+        if idx == -1:
+            break
+        line_no = buf.count("\n", 0, idx) + 1
+        ctx_start = max(0, line_no - 2)
+        ctx_end = min(len(buf_lines), line_no + 1)
+        ctx = "\n".join(f"{i + 1}: {buf_lines[i]}" for i in range(ctx_start, ctx_end))
+        locations.append({"line": line_no, "context": truncate_text(ctx, max_chars=300)})
+        pos = idx + max(1, len(target_old))
+    return locations
 
 
 def _check_large_overwrite_guard(
@@ -689,7 +809,11 @@ async def gh_patch_files(
                     err_msg += " Hint: remove the 'N: ' line-number prefixes copied from gh_get_file_contents."
                 if st["nl_style"] == "mixed":
                     err_msg += " Hint: target file has mixed CRLF/LF line endings."
-                return {"isError": True, "error": err_msg}
+                err_out: dict = {"isError": True, "error": err_msg}
+                closest = _diagnose_patch_miss(buf, target_old)
+                if closest:
+                    err_out["closest_matches"] = closest
+                return err_out
             if count > 1:
                 return {
                     "isError": True,
@@ -697,6 +821,7 @@ async def gh_patch_files(
                         f"Ambiguous patch target in '{clean_path}': matched {count} locations. "
                         "Include more surrounding context lines so old_string matches exactly once."
                     ),
+                    "match_locations": _locate_patch_matches(buf, target_old),
                 }
             st["work_text"] = buf.replace(target_old, target_new, 1)
             st["edits"] += 1
@@ -1176,25 +1301,36 @@ async def gh_list_issues(
     Keywords: github list issues bug tickets open closed.
     """
     try:
-        data = await _gh_request(
-            "GET",
-            f"/repos/{owner}/{repo}/issues",
-            params={"state": state, "per_page": max(1, min(limit, 100))},
-        )
-        issues = [
-            {
-                "number": i["number"],
-                "title": i["title"],
-                "state": i["state"],
-                "author": (i.get("user") or {}).get("login", ""),
-                "labels": [lb["name"] for lb in i.get("labels", [])],
-                "comments": i.get("comments", 0),
-                "updated_at": i.get("updated_at", ""),
-                "html_url": i["html_url"],
-            }
-            for i in data
-            if "pull_request" not in i
-        ][:limit]
+        target_limit = max(1, min(limit, 100))
+        per_page = min(100, max(target_limit * 3, 30))
+        issues: list[dict] = []
+        for page in range(1, 4):
+            data = await _gh_request(
+                "GET",
+                f"/repos/{owner}/{repo}/issues",
+                params={"state": state, "per_page": per_page, "page": page},
+            )
+            if not isinstance(data, list) or not data:
+                break
+            for i in data:
+                if "pull_request" in i:
+                    continue
+                issues.append(
+                    {
+                        "number": i["number"],
+                        "title": i["title"],
+                        "state": i["state"],
+                        "author": (i.get("user") or {}).get("login", ""),
+                        "labels": [lb["name"] for lb in i.get("labels", [])],
+                        "comments": i.get("comments", 0),
+                        "updated_at": i.get("updated_at", ""),
+                        "html_url": i["html_url"],
+                    }
+                )
+                if len(issues) >= target_limit:
+                    break
+            if len(issues) >= target_limit or len(data) < per_page:
+                break
         return {"repo": f"{owner}/{repo}", "count": len(issues), "issues": issues}
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
@@ -1283,13 +1419,16 @@ async def gh_get_pull_request_detail(
     effective_max = max_patch_chars if max_patch_chars is not None else _default_diff_chars()
     try:
         pr = await _gh_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
+        head_sha = (pr.get("head") or {}).get("sha", "")
         out: dict = {
             "number": pr["number"],
             "title": pr["title"],
             "state": pr["state"],
             "merged": bool(pr.get("merged", False)),
             "head": pr["head"]["ref"],
+            "head_sha": head_sha,
             "base": pr["base"]["ref"],
+            "mergeable_state": pr.get("mergeable_state") or "",
             "author": (pr.get("user") or {}).get("login", ""),
             "body": truncate_text(pr.get("body") or "", max_chars=8000),
             "additions": pr.get("additions", 0),
@@ -1297,8 +1436,54 @@ async def gh_get_pull_request_detail(
             "changed_files": pr.get("changed_files", 0),
             "html_url": pr["html_url"],
         }
+
+        async def _fetch_ci_runs_best_effort() -> list[dict]:
+            if not head_sha:
+                return []
+            try:
+                runs_data = await _gh_request(
+                    "GET",
+                    f"/repos/{owner}/{repo}/actions/runs",
+                    params={"head_sha": head_sha, "per_page": 10},
+                )
+                return [
+                    {
+                        "id": run["id"],
+                        "name": run.get("name") or "",
+                        "status": run.get("status") or "",
+                        "conclusion": run.get("conclusion") or "",
+                        "html_url": run.get("html_url") or "",
+                    }
+                    for run in (runs_data.get("workflow_runs") or [])[:10]
+                ]
+            except Exception:
+                return []
+
+        tasks: dict[str, asyncio.Future | object] = {"ci_runs": _fetch_ci_runs_best_effort()}
         if include_files:
-            files = await _gh_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/files", params={"per_page": 100})
+            tasks["files"] = _gh_request(
+                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/files", params={"per_page": 100}
+            )
+        if include_comments:
+            tasks["reviews"] = _gh_request(
+                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews", params={"per_page": 50}
+            )
+            tasks["review_comments"] = _gh_request(
+                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/comments", params={"per_page": 50}
+            )
+            tasks["issue_comments"] = _gh_request(
+                "GET", f"/repos/{owner}/{repo}/issues/{pr_number}/comments", params={"per_page": 50}
+            )
+
+        keys = list(tasks.keys())
+        gathered = await asyncio.gather(*(tasks[k] for k in keys))
+        results_map = dict(zip(keys, gathered, strict=True))
+
+        if results_map.get("ci_runs"):
+            out["ci_runs"] = results_map["ci_runs"]
+
+        if include_files:
+            files = results_map["files"]
             files_out = []
             remaining = effective_max
             for f in files:
@@ -1320,15 +1505,9 @@ async def gh_get_pull_request_detail(
                 )
             out["files"] = files_out
         if include_comments:
-            reviews_raw = await _gh_request(
-                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews", params={"per_page": 50}
-            )
-            review_comments_raw = await _gh_request(
-                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/comments", params={"per_page": 50}
-            )
-            issue_comments_raw = await _gh_request(
-                "GET", f"/repos/{owner}/{repo}/issues/{pr_number}/comments", params={"per_page": 50}
-            )
+            reviews_raw = results_map["reviews"]
+            review_comments_raw = results_map["review_comments"]
+            issue_comments_raw = results_map["issue_comments"]
             out["reviews"] = [
                 {
                     "id": rv["id"],
@@ -1543,6 +1722,67 @@ async def gh_get_archive_download_url(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
+@mcp.tool(annotations={"title": "Search Cross-Repo Issues & Pull Requests", **READ_ANNOTATIONS})
+async def gh_search_my_issues_and_prs(
+    query: str = "",
+    kind: Literal["all", "pr", "issue"] = "all",
+    state: Literal["open", "closed", "all"] = "open",
+    author: str = "",
+    limit: int = 20,
+) -> dict:
+    """Search issues and pull requests across all GitHub repositories (e.g. my open PRs, issues across repos, or author:@me filters).
+    Keywords: github search cross-repo across all repos my open issues pull requests author me global.
+    """
+    try:
+        qualifiers: list[str] = []
+        target_author = author.strip() or _default_owner() or "@me"
+        if target_author:
+            qualifiers.append(f"author:{target_author}")
+        if kind == "pr":
+            qualifiers.append("is:pr")
+        elif kind == "issue":
+            qualifiers.append("is:issue")
+        if state in {"open", "closed"}:
+            qualifiers.append(f"is:{state}")
+        if query.strip():
+            qualifiers.append(query.strip())
+
+        q = " ".join(qualifiers)
+        clamped_limit = max(1, min(limit, 50))
+        data = await _gh_request(
+            "GET",
+            "/search/issues",
+            params={"q": q, "sort": "updated", "order": "desc", "per_page": clamped_limit},
+        )
+        items = []
+        for item in (data.get("items") or [])[:clamped_limit]:
+            repo_url = item.get("repository_url") or ""
+            repo_full_name = repo_url.split("/repos/", 1)[1] if "/repos/" in repo_url else ""
+            items.append(
+                {
+                    "repo": repo_full_name,
+                    "number": item["number"],
+                    "kind": "pr" if "pull_request" in item else "issue",
+                    "title": item["title"],
+                    "state": item["state"],
+                    "draft": bool(item.get("draft", False)),
+                    "author": (item.get("user") or {}).get("login", ""),
+                    "labels": [lb["name"] for lb in item.get("labels", [])],
+                    "comments": item.get("comments", 0),
+                    "updated_at": item.get("updated_at", ""),
+                    "html_url": item["html_url"],
+                }
+            )
+        return {
+            "query": q,
+            "total_count": data.get("total_count", len(items)),
+            "count": len(items),
+            "items": items,
+        }
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
 @mcp.tool(annotations={"title": "Fetch Directory Code Bundle", **READ_ANNOTATIONS})
 async def gh_fetch_directory_bundle(
     owner: str,
@@ -1551,50 +1791,81 @@ async def gh_fetch_directory_bundle(
     ref: str = "",
     max_files: int = 10,
     max_total_chars: int = 18000,
+    paths: list[str] | None = None,
+    extensions: list[str] | None = None,
 ) -> dict:
-    """Batch-fetch multiple text source files inside a repository directory in one call for code review.
-    Keywords: github download folder batch read multiple files bundle directory.
+    """Batch-fetch multiple text source files in parallel (by directory prefix, optional file extensions, or explicit file paths list) in one call for code review.
+    Keywords: github download folder batch read multiple files bundle directory paths extensions.
     """
     try:
         if not ref:
             meta = await _gh_request("GET", f"/repos/{owner}/{repo}")
             ref = meta["default_branch"]
-        tree_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/trees/{ref}", params={"recursive": "1"})
-        prefix = path.strip("/")
 
-        candidates = []
-        for entry in tree_data.get("tree", []):
-            if entry.get("type") != "blob":
-                continue
-            p = entry["path"]
-            parts = p.split("/")
-            if set(parts) & IGNORED_DIRS or parts[-1] in IGNORED_FILES:
-                continue
-            if prefix and p != prefix and not p.startswith(prefix + "/"):
-                continue
-            candidates.append(p)
+        prefix = path.strip("/")
+        norm_exts = {
+            (e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}")
+            for e in (extensions or [])
+            if isinstance(e, str) and e.strip()
+        }
+
+        candidates: list[str] = []
+        if paths:
+            for raw_path in paths:
+                clean_p, path_err = _validate_repo_path(raw_path)
+                if path_err:
+                    return {"isError": True, "error": path_err}
+                if norm_exts and not any(clean_p.lower().endswith(ext) for ext in norm_exts):
+                    continue
+                if clean_p not in candidates:
+                    candidates.append(clean_p)
+        else:
+            tree_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/trees/{ref}", params={"recursive": "1"})
+            for entry in tree_data.get("tree", []):
+                if entry.get("type") != "blob":
+                    continue
+                p_item = entry["path"]
+                parts = p_item.split("/")
+                if set(parts) & IGNORED_DIRS or parts[-1] in IGNORED_FILES:
+                    continue
+                if prefix and p_item != prefix and not p_item.startswith(prefix + "/"):
+                    continue
+                if norm_exts and not any(p_item.lower().endswith(ext) for ext in norm_exts):
+                    continue
+                candidates.append(p_item)
+
+        selected = candidates[: max(1, max_files)]
+        sem = asyncio.Semaphore(6)
+
+        async def _fetch_one(file_path: str) -> tuple[str, bytes | None, str | None]:
+            async with sem:
+                try:
+                    raw = await _gh_raw_bytes(f"/repos/{owner}/{repo}/contents/{file_path}", params={"ref": ref})
+                    return file_path, raw, None
+                except Exception as exc:
+                    return file_path, None, format_http_error("GitHub", exc)
+
+        fetched = await asyncio.gather(*(_fetch_one(fp) for fp in selected))
 
         bundled = []
         skipped = []
         used_chars = 0
-        for file_path in candidates[: max(1, max_files)]:
+        for file_path, raw_bytes, fetch_err in fetched:
+            if fetch_err or raw_bytes is None:
+                skipped.append({"path": file_path, "reason": fetch_err or "fetch_failed"})
+                continue
             if used_chars >= max_total_chars:
                 skipped.append({"path": file_path, "reason": "max_total_chars_reached"})
-                continue
-            try:
-                raw_bytes = await _gh_raw_bytes(f"/repos/{owner}/{repo}/contents/{file_path}", params={"ref": ref})
-            except Exception as exc:
-                skipped.append({"path": file_path, "reason": format_http_error("GitHub", exc)})
                 continue
             if is_binary_bytes(raw_bytes):
                 skipped.append({"path": file_path, "reason": "binary_file"})
                 continue
-            text = raw_bytes.decode("utf-8", errors="replace")
+            text_content = raw_bytes.decode("utf-8", errors="replace")
             budget = max_total_chars - used_chars
-            if len(text) > budget:
-                text = truncate_text(text, max_chars=max(200, budget))
-            used_chars += len(text)
-            bundled.append({"path": file_path, "content": text})
+            if len(text_content) > budget:
+                text_content = truncate_text(text_content, max_chars=max(200, budget))
+            used_chars += len(text_content)
+            bundled.append({"path": file_path, "content": text_content})
 
         return {
             "repo": f"{owner}/{repo}",
