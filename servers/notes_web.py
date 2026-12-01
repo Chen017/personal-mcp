@@ -17,7 +17,7 @@ from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 
-from common.utils import format_http_error, truncate_text
+from common.utils import extract_markdown_outline, format_http_error, normalize_cache_url, truncate_text
 
 load_dotenv()
 
@@ -353,21 +353,32 @@ def _extract_soft_max_urls() -> int:
     return max(1, int(os.getenv("EXTRACT_SOFT_MAX_URLS", "10")))
 
 
-def _get_cached_web(kind: str, url: str, variant: str) -> dict[str, Any] | None:
-    key = (kind, url, variant)
+def _web_cache_key(kind: str, url: str, variant: str) -> tuple[str, str, str]:
+    normalized = normalize_cache_url(url) if kind in {"scrape", "pdf", "map"} else url
+    return (kind, normalized, variant)
+
+
+def _get_cached_web_with_age(kind: str, url: str, variant: str) -> tuple[dict[str, Any] | None, int | None]:
+    key = _web_cache_key(kind, url, variant)
     entry = _web_cache.get(key)
     if entry is None:
-        return None
+        return None, None
     cached_at, payload = entry
-    if (time.monotonic() - cached_at) > _web_cache_ttl():
+    age = time.monotonic() - cached_at
+    if age > _web_cache_ttl():
         _web_cache.pop(key, None)
-        return None
+        return None, None
     _web_cache.move_to_end(key)
+    return payload, max(0, int(age))
+
+
+def _get_cached_web(kind: str, url: str, variant: str) -> dict[str, Any] | None:
+    payload, _ = _get_cached_web_with_age(kind, url, variant)
     return payload
 
 
 def _set_cached_payload(kind: str, url: str, variant: str, payload: dict[str, Any]) -> None:
-    key = (kind, url, variant)
+    key = _web_cache_key(kind, url, variant)
     _web_cache[key] = (time.monotonic(), payload)
     _web_cache.move_to_end(key)
     max_entries = _web_cache_max_entries()
@@ -379,7 +390,8 @@ def _set_cached_web(kind: str, url: str, variant: str, markdown: str, metadata: 
     _set_cached_payload(kind, url, variant, {"markdown": markdown, "metadata": metadata})
 
 
-def _cache_crawl_pages(items: list[dict[str, Any]]) -> None:
+def _cache_crawl_pages(items: list[dict[str, Any]], *, only_main_content: bool = True) -> None:
+    variant = f"main={only_main_content}"
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -393,7 +405,7 @@ def _cache_crawl_pages(items: list[dict[str, Any]]) -> None:
                 page_url = candidate.strip()
                 break
         if page_url:
-            _set_cached_web("scrape", page_url, "main=True", md, meta)
+            _set_cached_web("scrape", page_url, variant, md, meta)
 
 
 def _clamp_single_read_chars(requested: int | None, default_chars: int | None = None) -> int:
@@ -462,6 +474,10 @@ def _slice_cached_markdown(
     }
     if keyword_info is not None:
         out["keyword_search"] = keyword_info
+    if truncated and offset == 0 and not keyword:
+        outline = extract_markdown_outline(full_md, max_headings=30)
+        if outline:
+            out["outline"] = outline
     return out
 
 
@@ -591,14 +607,7 @@ async def _fc_request_with_slot(
 ) -> tuple[dict, int | None]:
     slots = _firecrawl_pool.sync()
     if not slots:
-        return await _attach_credit_usage(
-            {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."},
-            tool="web_check_credit_usage",
-            credits_used=0,
-            scope="none",
-            precision="exact",
-            detail="Account credit-usage lookup is free (0 credits).",
-        ), None
+        return {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."}, None
 
     if pinned_key_index is not None:
         client, err = _get_firecrawl_client(pinned_key_index)
@@ -1045,10 +1054,10 @@ async def web_search(
     variant = f"limit={clamped_limit}|tbs={tbs}|country={valid_country}"
 
     if not refresh:
-        cached_entry = _get_cached_web("search", clean_query.lower(), variant)
+        cached_entry, cache_age_sec = _get_cached_web_with_age("search", clean_query.lower(), variant)
         if cached_entry is not None:
             return await _attach_credit_usage(
-                {**cached_entry, "cached": True},
+                {**cached_entry, "cached": True, "cache_age_sec": cache_age_sec},
                 tool="web_search",
                 credits_used=0,
                 scope="this_call",
@@ -1116,7 +1125,7 @@ async def web_scrape(
     Keywords: firecrawl scrape webpage url read article markdown js render opt_out blog offset cache.
     """
     variant = f"main={only_main_content}"
-    cached_entry = None if refresh else _get_cached_web("scrape", url, variant)
+    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("scrape", url, variant)
     if cached_entry is not None:
         sliced = _slice_cached_markdown(
             cached_entry["markdown"],
@@ -1125,7 +1134,13 @@ async def web_scrape(
             find_keyword=find_keyword,
         )
         return await _attach_credit_usage(
-            {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced},
+            {
+                "url": url,
+                "cached": True,
+                "cache_age_sec": cache_age_sec,
+                "metadata": cached_entry["metadata"],
+                **sliced,
+            },
             tool="web_scrape",
             credits_used=0,
             scope="this_call",
@@ -1171,7 +1186,21 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
     """Discover and enumerate sub-page URLs under any website (blogs, docs, or external sites) before selectively scraping target pages (扫描并列出网站子页面和文章链接列表).
     Keywords: firecrawl map sitemap links directory subpages discover urls.
     """
-    payload: dict[str, Any] = {"url": url, "limit": max(1, limit)}
+    clamped_limit = max(1, min(limit, 200))
+    variant = f"search={search.strip().lower()}|limit={clamped_limit}"
+    cached_entry, cache_age_sec = _get_cached_web_with_age("map", url, variant)
+    if cached_entry is not None:
+        return await _attach_credit_usage(
+            {**cached_entry, "cached": True, "cache_age_sec": cache_age_sec},
+            tool="web_map",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Served from local cache (0 credits).",
+        )
+
+    payload: dict[str, Any] = {"url": url, "limit": clamped_limit}
     if search:
         payload["search"] = search
     res, slot_idx = await _fc_request_with_slot("POST", "/map", json=payload)
@@ -1185,9 +1214,24 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
         )
+    out = dict(res)
+    links = out.get("links")
+    if isinstance(links, list):
+        total_links = len(links)
+        if total_links > clamped_limit:
+            out["links"] = links[:clamped_limit]
+            out["total_links"] = total_links
+            out["returned_links"] = clamped_limit
+            out["truncated"] = True
+        else:
+            out["total_links"] = total_links
+            out["returned_links"] = total_links
+            out["truncated"] = False
+    out["cached"] = False
+    _set_cached_payload("map", url, variant, dict(out))
     exact = _extract_fc_credits(res)
     return await _attach_credit_usage(
-        res,
+        out,
         tool="web_map",
         credits_used=exact if exact is not None else 1,
         scope="this_call",
@@ -1347,8 +1391,10 @@ async def web_batch_scrape(
     max_chars_per_page: int = 6000,
     batch_id: str = "",
     confirm_large: bool = False,
+    refresh: bool = False,
 ) -> dict:
     """Batch scrape multiple URLs in parallel or poll an existing batch_id with page_offset/page_limit pagination.
+    Reuses local cache hits unless refresh=True to speed up repeat reads.
     Keywords: firecrawl batch scrape multiple urls list parallel.
     """
     if batch_id:
@@ -1377,7 +1423,7 @@ async def web_batch_scrape(
         completed_estimate: int | None = None
         if isinstance(raw_pages, list):
             completed_estimate = len(raw_pages)
-            _cache_crawl_pages(raw_pages)
+            _cache_crawl_pages(raw_pages, only_main_content=only_main_content)
             out.update(
                 _paginate_page_items(
                     raw_pages,
@@ -1406,15 +1452,64 @@ async def web_batch_scrape(
             detail="Validation error (not billed).",
         )
 
+    variant = f"main={only_main_content}"
+    cached_by_idx: dict[int, dict[str, Any]] = {}
+    missed_indices: list[int] = []
+    missed_urls: list[str] = []
+    max_cache_age: int | None = None
+
+    if not refresh:
+        for idx, u in enumerate(urls):
+            hit, age = _get_cached_web_with_age("scrape", u, variant)
+            if hit is not None:
+                meta = dict(hit.get("metadata") or {})
+                meta.setdefault("sourceURL", u)
+                cached_by_idx[idx] = {"url": u, "markdown": hit.get("markdown", ""), "metadata": meta, "cached": True}
+                if age is not None:
+                    max_cache_age = age if max_cache_age is None else max(max_cache_age, age)
+            else:
+                missed_indices.append(idx)
+                missed_urls.append(u)
+    else:
+        missed_indices = list(range(len(urls)))
+        missed_urls = list(urls)
+
+    if not missed_urls:
+        all_cached_pages = [cached_by_idx[i] for i in range(len(urls))]
+        paged = _paginate_page_items(
+            all_cached_pages,
+            page_offset=page_offset,
+            page_limit=page_limit,
+            max_chars_per_page=max_chars_per_page,
+        )
+        out: dict[str, Any] = {
+            "status": "completed",
+            "cached": True,
+            "cache_hits": len(all_cached_pages),
+            "cache_age_sec": max_cache_age,
+            **paged,
+        }
+        return await _attach_credit_usage(
+            out,
+            tool="web_batch_scrape",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="All URLs served from local cache (0 credits).",
+        )
+
     soft_limit = _batch_soft_max_urls()
-    if len(urls) > soft_limit and not confirm_large:
+    if len(missed_urls) > soft_limit and not confirm_large:
         return await _attach_credit_usage(
             {
                 "needs_confirmation": True,
-                "requested_urls": len(urls),
+                "requested_urls": len(missed_urls),
+                "total_urls": len(urls),
+                "cache_hits": len(cached_by_idx),
                 "soft_limit": soft_limit,
                 "message": (
-                    f"Batch scrape has {len(urls)} URLs, exceeding soft guardrail ({soft_limit}). "
+                    f"Batch scrape has {len(missed_urls)} uncached URLs, exceeding soft guardrail ({soft_limit}). "
                     f"Ask the user to confirm before calling again with confirm_large=True."
                 ),
             },
@@ -1428,7 +1523,7 @@ async def web_batch_scrape(
     start, slot_idx = await _fc_request_with_slot(
         "POST",
         "/batch/scrape",
-        json={"urls": urls, "formats": ["markdown"], "onlyMainContent": only_main_content},
+        json={"urls": missed_urls, "formats": ["markdown"], "onlyMainContent": only_main_content},
     )
     if start.get("isError"):
         return await _attach_credit_usage(
@@ -1444,8 +1539,11 @@ async def web_batch_scrape(
     if job_id:
         _firecrawl_pool.bind_job("batch", job_id, slot_idx)
     if not wait or not job_id:
+        out_start = dict(start)
+        if cached_by_idx:
+            out_start["cache_hits"] = len(cached_by_idx)
         return await _attach_credit_usage(
-            start,
+            out_start,
             tool="web_batch_scrape",
             credits_used=0,
             scope="pending_finalization",
@@ -1479,10 +1577,37 @@ async def web_batch_scrape(
             completed_estimate = None
             if isinstance(raw_pages, list):
                 completed_estimate = len(raw_pages)
-                _cache_crawl_pages(raw_pages)
+                _cache_crawl_pages(raw_pages, only_main_content=only_main_content)
+                if cached_by_idx:
+                    fresh_by_norm: dict[str, dict[str, Any]] = {}
+                    for item in raw_pages:
+                        if not isinstance(item, dict):
+                            continue
+                        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                        src = str(meta.get("sourceURL") or meta.get("url") or item.get("url") or "").strip()
+                        if src:
+                            fresh_by_norm[normalize_cache_url(src)] = item
+                    merged_pages: list[dict[str, Any]] = []
+                    used_fresh: set[int] = set()
+                    for idx, u in enumerate(urls):
+                        if idx in cached_by_idx:
+                            merged_pages.append(cached_by_idx[idx])
+                        else:
+                            norm = normalize_cache_url(u)
+                            matched_item = fresh_by_norm.get(norm)
+                            if matched_item is not None:
+                                merged_pages.append(matched_item)
+                                used_fresh.add(id(matched_item))
+                    for item in raw_pages:
+                        if isinstance(item, dict) and id(item) not in used_fresh:
+                            merged_pages.append(item)
+                    out["cache_hits"] = len(cached_by_idx)
+                    pages_to_paginate = merged_pages
+                else:
+                    pages_to_paginate = raw_pages
                 out.update(
                     _paginate_page_items(
-                        raw_pages,
+                        pages_to_paginate,
                         page_offset=page_offset,
                         page_limit=page_limit,
                         max_chars_per_page=max_chars_per_page,
@@ -1515,20 +1640,86 @@ async def web_batch_scrape(
     )
 
 
+def _build_extract_batch_payload(
+    status_res: dict[str, Any],
+    *,
+    job_id: str,
+    status: str,
+    total_fallback: int,
+) -> tuple[dict[str, Any], int]:
+    items = status_res.get("data") or []
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        item_url = meta.get("sourceURL") or meta.get("url") or item.get("url") or ""
+        extracted = item.get("json") if "json" in item else item.get("extract")
+        results.append({"url": item_url, "data": extracted, "metadata": meta})
+    payload_out = {
+        "id": job_id,
+        "status": status,
+        "total": status_res.get("total", total_fallback),
+        "completed": status_res.get("completed", len(results)),
+        "results": results,
+    }
+    return payload_out, len(results)
+
+
 @mcp.tool(annotations={"title": "Extract Structured JSON (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
 async def web_extract_structured(
-    urls: list[str],
+    urls: list[str] | None = None,
     prompt: str = "",
     schema_json: str = "",
     wait: bool = True,
     poll_interval_sec: float = 2.0,
     timeout_sec: float = 90.0,
     confirm_large: bool = False,
+    batch_id: str = "",
 ) -> dict:
-    """Extract structured JSON data from one or more concrete URLs using Firecrawl v2 `/scrape` (single URL) or `/batch/scrape` (multiple URLs) JSON format with a prompt and/or JSON Schema.
+    """Extract structured JSON data from one or more concrete URLs using Firecrawl v2 `/scrape` (single URL) or `/batch/scrape` (multiple URLs) JSON format, or poll an existing `batch_id`.
     Keywords: firecrawl extract structured json schema data parse fields.
     """
-    clean_urls = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
+    if batch_id.strip():
+        clean_batch_id = batch_id.strip()
+        pinned = _firecrawl_pool.get_job_slot("batch", clean_batch_id)
+        status_res, slot_idx = await _fc_request_with_slot(
+            "GET",
+            f"/batch/scrape/{clean_batch_id}",
+            pinned_key_index=pinned,
+            allow_affinity_recovery=(pinned is None),
+        )
+        if status_res.get("isError"):
+            return await _attach_credit_usage(
+                status_res,
+                tool="web_extract_structured",
+                credits_used=0,
+                scope="none",
+                precision="exact",
+                slot_idx=slot_idx,
+                job_id=clean_batch_id,
+                detail="Upstream error (not billed by this poll).",
+            )
+        if pinned is None and slot_idx is not None:
+            _firecrawl_pool.bind_job("batch", clean_batch_id, slot_idx)
+        status = str(status_res.get("status") or "").lower()
+        payload_out, result_count = _build_extract_batch_payload(
+            status_res,
+            job_id=clean_batch_id,
+            status=status,
+            total_fallback=0,
+        )
+        return await _attach_async_job_credit_usage(
+            payload_out,
+            tool="web_extract_structured",
+            raw_resp=status_res,
+            job_id=clean_batch_id,
+            slot_idx=slot_idx,
+            completed_estimate=result_count * 5 if status == "completed" else None,
+            estimate_detail=f"Estimated from {result_count} extracted URLs x 5 credits (count once per job_id).",
+        )
+
+    clean_urls = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
     if not clean_urls:
         return await _attach_credit_usage(
             {"isError": True, "error": "urls must be a non-empty list."},
@@ -1692,30 +1883,20 @@ async def web_extract_structured(
             )
         status = str(status_res.get("status") or "").lower()
         if status in {"completed", "failed", "cancelled"}:
-            items = status_res.get("data") or []
-            results = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-                item_url = meta.get("sourceURL") or meta.get("url") or item.get("url") or ""
-                extracted = item.get("json") if "json" in item else item.get("extract")
-                results.append({"url": item_url, "data": extracted, "metadata": meta})
-            payload_out = {
-                "id": job_id,
-                "status": status,
-                "total": status_res.get("total", len(clean_urls)),
-                "completed": status_res.get("completed", len(results)),
-                "results": results,
-            }
+            payload_out, result_count = _build_extract_batch_payload(
+                status_res,
+                job_id=job_id,
+                status=status,
+                total_fallback=len(clean_urls),
+            )
             return await _attach_async_job_credit_usage(
                 payload_out,
                 tool="web_extract_structured",
                 raw_resp=status_res,
                 job_id=job_id,
                 slot_idx=effective_slot,
-                completed_estimate=len(results) * 5,
-                estimate_detail=f"Estimated from {len(results)} extracted URLs x 5 credits (count once per job_id).",
+                completed_estimate=result_count * 5,
+                estimate_detail=f"Estimated from {result_count} extracted URLs x 5 credits (count once per job_id).",
             )
         await asyncio.sleep(max(0.2, poll_interval_sec))
 
@@ -1723,7 +1904,7 @@ async def web_extract_structured(
         {
             "id": job_id,
             "status": "polling_timeout",
-            "note": f"Batch extraction job is still running on Firecrawl; check batch_id={job_id}.",
+            "note": f"Batch extraction job is still running on Firecrawl; call web_extract_structured(batch_id={job_id!r}).",
         },
         tool="web_extract_structured",
         credits_used=None,
@@ -1748,7 +1929,7 @@ async def web_scrape_pdf(
     Keywords: firecrawl parse remote pdf document paper file extract text offset cache.
     """
     variant = f"mode={mode}"
-    cached_entry = None if refresh else _get_cached_web("pdf", url, variant)
+    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("pdf", url, variant)
     if cached_entry is not None:
         sliced = _slice_cached_markdown(
             cached_entry["markdown"],
@@ -1757,7 +1938,13 @@ async def web_scrape_pdf(
             find_keyword=find_keyword,
         )
         return await _attach_credit_usage(
-            {"url": url, "cached": True, "metadata": cached_entry["metadata"], **sliced},
+            {
+                "url": url,
+                "cached": True,
+                "cache_age_sec": cache_age_sec,
+                "metadata": cached_entry["metadata"],
+                **sliced,
+            },
             tool="web_scrape_pdf",
             credits_used=0,
             scope="this_call",

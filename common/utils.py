@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 import httpx
 
 IGNORED_DIRS = {
@@ -24,6 +27,86 @@ IGNORED_FILES = {
     "Cargo.lock",
 }
 
+_TRACKING_QUERY_KEYS = {
+    "fbclid",
+    "gclid",
+    "yclid",
+    "mc_cid",
+    "mc_eid",
+    "spm",
+    "_ga",
+    "_gl",
+}
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def normalize_cache_url(url: str) -> str:
+    """Normalize URL for local cache keys: strip #fragment and tracking params without altering path."""
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parts.scheme or not parts.netloc:
+        return cleaned
+    filtered_query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not (k.lower().startswith("utm_") or k.lower() in _TRACKING_QUERY_KEYS)
+    ]
+    filtered_query.sort()
+    return urlunsplit(
+        (
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path,
+            urlencode(filtered_query, doseq=True),
+            "",
+        )
+    )
+
+
+def extract_markdown_outline(markdown: str, *, max_headings: int = 30) -> list[dict[str, int | str]]:
+    """Extract Markdown ATX headings with exact character offsets while skipping fenced code blocks."""
+    if not markdown or max_headings <= 0:
+        return []
+    headings: list[dict[str, int | str]] = []
+    offset = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in markdown.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped.strip() == marker:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        elif not in_fence:
+            heading_match = _MD_HEADING_RE.match(stripped)
+            if heading_match:
+                level = len(heading_match.group(1))
+                title = heading_match.group(2).strip()
+                if title:
+                    if len(title) > 120:
+                        title = title[:117] + "..."
+                    headings.append({"level": level, "title": title, "offset": offset})
+                    if len(headings) >= max_headings:
+                        break
+        offset += len(line)
+
+    return headings
+
 
 def truncate_text(text: str, max_chars: int = 16000, hint: str = "") -> str:
     """Truncate text to max_chars unless max_chars <= 0."""
@@ -47,19 +130,33 @@ def truncate_tail(text: str, max_chars: int = 12000) -> str:
     return f"[TRUNCATED: showing last {len(tail):,} of {len(text):,} chars]\n{tail}"
 
 
-def search_lines(text: str, keyword: str, *, start_line: int = 1, max_matches: int = 50) -> dict:
-    """Search 1-based lines case-insensitively for keyword and return matching line numbers."""
+def search_lines(
+    text: str,
+    keyword: str,
+    *,
+    start_line: int = 1,
+    max_matches: int = 50,
+    max_previews: int = 15,
+) -> dict:
+    """Search 1-based lines case-insensitively for keyword and return matching line numbers and compact previews."""
     lines = text.splitlines()
     kw_lower = keyword.lower()
     min_line = max(1, start_line)
     all_matches = [idx for idx, line in enumerate(lines, start=1) if kw_lower in line.lower()]
     first_match_line = next((ln for ln in all_matches if ln >= min_line), None)
+    previews: list[str] = []
+    for ln in all_matches[:max_previews]:
+        snippet = lines[ln - 1].strip()
+        if len(snippet) > 120:
+            snippet = snippet[:117] + "..."
+        previews.append(f"{ln}: {snippet}")
     return {
         "keyword": keyword,
         "matched": first_match_line is not None,
         "first_match_line": first_match_line,
         "total_matching_lines": len(all_matches),
         "matching_lines": all_matches[:max_matches],
+        "match_previews": previews,
         "matches_truncated": len(all_matches) > max_matches,
     }
 
