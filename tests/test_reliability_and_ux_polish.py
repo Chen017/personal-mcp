@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastmcp import Client
 
-from common.utils import extract_markdown_outline, normalize_cache_url, search_lines
+from common.utils import (
+    detect_low_quality_scrape,
+    encode_github_path,
+    encode_github_segment,
+    extract_markdown_outline,
+    normalize_cache_url,
+    search_lines,
+)
 from servers import github_personal, notes_web
 
 
@@ -691,3 +701,618 @@ async def test_firecrawl_burst_ledger_accuracy_dedup_and_idle_reset(monkeypatch:
         assert s3["burst_breakdown"] == "web_search: 2"
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
+
+
+@pytest.mark.asyncio
+async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # 1) Utils helpers: GitHub path/segment encoding and low-quality scrape detection
+    assert encode_github_path("/docs/c# intro/file?.md") == "docs/c%23%20intro/file%3F.md"
+    assert encode_github_segment("feat/my-branch") == "feat%2Fmy-branch"
+    assert detect_low_quality_scrape("") is not None
+    assert detect_low_quality_scrape("Just a moment... Checking your browser before accessing") is not None
+    assert detect_low_quality_scrape("# Real Article\n" + ("Detailed content. " * 40)) is None
+
+    # 2) Direct burst ledger tests: started_at slow-call retention, daily accumulation, and file persistence
+    ledger_file = tmp_path / "fc_ledger.json"
+    monkeypatch.setenv("FIRECRAWL_USAGE_LEDGER_PATH", str(ledger_file))
+    monkeypatch.setenv("FIRECRAWL_BURST_GAP_SECONDS", "45")
+    notes_web._firecrawl_burst_ledger.reset()
+
+    b1 = notes_web._firecrawl_burst_ledger.record(
+        tool="web_search",
+        credits_used=2,
+        scope="this_call",
+        precision="exact",
+        cached=False,
+        job_id="",
+        is_error=False,
+        started_at=100.0,
+        now=101.0,
+    )
+    assert b1["burst_seq"] == 1
+    assert b1["today_credits_used"] == 2
+
+    # Slow batch call started 10s later, finished 60s later (>45s gap if using finish time, but inside burst via started_at!)
+    b2 = notes_web._firecrawl_burst_ledger.record(
+        tool="web_batch_scrape",
+        credits_used=4,
+        scope="job_total",
+        precision="exact",
+        cached=False,
+        job_id="batch_slow_1",
+        is_error=False,
+        started_at=111.0,
+        now=161.0,
+    )
+    assert b2["burst_seq"] == 2
+    assert b2["burst_total_credits"] == 6
+    assert b2["today_credits_used"] == 6
+    assert ledger_file.exists()
+
+    # Duplicate poll of same job_id must not double-count daily credits
+    b3 = notes_web._firecrawl_burst_ledger.record(
+        tool="web_batch_scrape",
+        credits_used=4,
+        scope="job_total",
+        precision="exact",
+        cached=False,
+        job_id="batch_slow_1",
+        is_error=False,
+        started_at=162.0,
+        now=163.0,
+    )
+    assert b3["today_credits_used"] == 6
+
+    # Reloading after reset restores today's credits from persisted ledger
+    notes_web._firecrawl_burst_ledger.reset()
+    b4 = notes_web._firecrawl_burst_ledger.record(
+        tool="web_search",
+        credits_used=2,
+        scope="this_call",
+        precision="exact",
+        cached=False,
+        job_id="",
+        is_error=False,
+        started_at=300.0,
+        now=301.0,
+    )
+    assert b4["burst_seq"] == 1
+    assert b4["today_credits_used"] == 8
+
+    # 3) End-to-end notes_web fixes & features with async mock transport
+    monkeypatch.setenv("FIRECRAWL_API_KEYS", "fc-slot-one-1111,fc-slot-two-2222")
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2")
+    monkeypatch.setenv("FIRECRAWL_INCLUDE_REMAINING_CREDITS", "true")
+    monkeypatch.setenv("FIRECRAWL_LOW_CREDIT_THRESHOLD", "50")
+    monkeypatch.setenv("FIRECRAWL_INTERACT_IDLE_TIMEOUT_SECONDS", "0.08")
+
+    fc_calls: list[tuple[str, str, str, Any]] = []
+    map_counter = 0
+    slot1_probe_503 = False
+
+    async def fc_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal map_counter
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        payload = json.loads(request.content.decode("utf-8")) if request.content else None
+        fc_calls.append((token, request.method, request.url.path, payload))
+
+        if request.method == "GET" and request.url.path == "/v2/team/credit-usage":
+            if token == "fc-slot-one-1111" and slot1_probe_503:
+                return httpx.Response(503, json={"error": "temporary outage"})
+            rem = 0 if token == "fc-slot-one-1111" else 30
+            return httpx.Response(200, json={"success": True, "data": {"remainingCredits": rem}})
+
+        if request.method == "POST" and request.url.path == "/v2/scrape":
+            url = (payload or {}).get("url", "")
+            if token == "fc-slot-one-1111" and "trigger-failover" in url:
+                return httpx.Response(402, json={"error": "Insufficient credits"})
+            if "cloudflare-shell" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"markdown": "Just a moment... Checking your browser", "metadata": {}},
+                    },
+                )
+            if "slow-singleflight" in url:
+                await asyncio.sleep(0.05)
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "creditsUsed": 1,
+                        "data": {"markdown": "Single-flight article body", "metadata": {"title": "SF"}},
+                    },
+                )
+            if "interact-reap" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "creditsUsed": 1,
+                        "data": {"markdown": "Interact page", "metadata": {"scrapeId": "scr_reap_1"}},
+                    },
+                )
+            wait_ms = (payload or {}).get("waitFor", 0)
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "creditsUsed": 1,
+                    "data": {
+                        "markdown": f"Content wait={wait_ms}",
+                        "metadata": {"title": "Page"},
+                    },
+                },
+            )
+
+        if request.method == "DELETE" and request.url.path == "/v2/scrape/scr_reap_1/interact":
+            return httpx.Response(200, json={"success": True, "creditsBilled": 2})
+
+        if request.method == "POST" and request.url.path == "/v2/map":
+            map_counter += 1
+            return httpx.Response(
+                200,
+                json={"success": True, "creditsUsed": 1, "links": [f"https://example.com/v{map_counter}"]},
+            )
+
+        if request.method == "POST" and request.url.path == "/v2/crawl":
+            return httpx.Response(200, json={"success": True, "id": "crawl_raw_1"})
+        if request.method == "GET" and request.url.path == "/v2/crawl/crawl_raw_1":
+            # Slot 1 returns 429 -> allow_affinity_recovery must skip 429 and find job on Slot 2!
+            if token == "fc-slot-one-1111":
+                return httpx.Response(429, json={"error": "rate limit"})
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "data": [
+                        {"markdown": "Raw full page body", "metadata": {"sourceURL": "https://example.com/raw-page"}}
+                    ],
+                },
+            )
+
+        if request.method == "POST" and request.url.path == "/v2/batch/scrape":
+            return httpx.Response(200, json={"success": True, "id": "batch_partial_1"})
+
+        return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # A) Slot 1 402 -> auto failover to Slot 2 + low-balance notice surfaced in burst_summary.notices
+            r_fail = _parse_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/trigger-failover"})
+            )
+            assert r_fail["credit_usage"]["account_slot"] == 2
+            notices = r_fail["credit_usage"]["burst_summary"].get("notices", [])
+            assert any("slot 1 (exhausted) to slot 2" in n for n in notices)
+            assert any("Low Firecrawl balance on slot 2: 30" in n for n in notices)
+
+            # B) Anti-bot shell emits quality_warning and is NOT cached
+            r_cf1 = _parse_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/cloudflare-shell"})
+            )
+            assert "quality_warning" in r_cf1
+            r_cf2 = _parse_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/cloudflare-shell"})
+            )
+            assert r_cf2["cached"] is False
+
+            # C) wait_for_ms uses distinct cache variant
+            r_w0 = _parse_payload(await client.call_tool("web_scrape", {"url": "https://example.com/js-page"}))
+            assert "Content wait=0" in r_w0["markdown"]
+            r_w3 = _parse_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/js-page", "wait_for_ms": 3000})
+            )
+            assert r_w3["cached"] is False
+            assert "Content wait=3000" in r_w3["markdown"]
+
+            # D) web_map(refresh=True) bypasses cache
+            m1 = _parse_payload(await client.call_tool("web_map", {"url": "https://example.com"}))
+            m2 = _parse_payload(await client.call_tool("web_map", {"url": "https://example.com"}))
+            m3 = _parse_payload(await client.call_tool("web_map", {"url": "https://example.com", "refresh": True}))
+            assert m1["links"] == ["https://example.com/v1"]
+            assert m2["cached"] is True
+            assert m3["cached"] is False
+            assert m3["links"] == ["https://example.com/v2"]
+
+            # E) Single-flight deduplication on concurrent scrapes with tracking-param normalization
+            fc_calls.clear()
+            sf_res_a, sf_res_b = await asyncio.gather(
+                client.call_tool("web_scrape", {"url": "https://example.com/slow-singleflight?utm_source=x"}),
+                client.call_tool("web_scrape", {"url": "https://example.com/slow-singleflight#sec"}),
+            )
+            p_a, p_b = _parse_payload(sf_res_a), _parse_payload(sf_res_b)
+            scrape_posts = [c for c in fc_calls if c[1] == "POST" and c[2] == "/v2/scrape"]
+            assert len(scrape_posts) == 1
+            assert {p_a["credit_usage"]["credits_used"], p_b["credit_usage"]["credits_used"]} == {0, 1}
+            assert any(p.get("deduped_in_flight") is True for p in (p_a, p_b))
+
+            # F) web_crawl(only_main_content=False) -> web_crawl_status preserves main=False variant + 429 affinity recovery
+            c_start = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "web_crawl",
+                        "arguments": {"url": "https://example.com", "only_main_content": False},
+                    },
+                )
+            )
+            assert c_start["id"] == "crawl_raw_1"
+            # Simulate server restart losing job affinity, while slot 1 returns 429
+            notes_web._firecrawl_pool._job_affinity.clear()
+            notes_web._firecrawl_pool.active_index = 0
+            c_poll = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_crawl_status", "arguments": {"crawl_id": "crawl_raw_1"}},
+                )
+            )
+            assert c_poll["status"] == "completed"
+            # Cached under main=False (does NOT pollute main=True)
+            assert notes_web._get_cached_web("scrape", "https://example.com/raw-page", "main=False") is not None
+            assert notes_web._get_cached_web("scrape", "https://example.com/raw-page", "main=True") is None
+
+            # G) web_batch_scrape deduplicates URLs and preserves cached_pages when wait=False
+            notes_web._set_cached_web("scrape", "https://example.com/cached-one", "main=True", "Cached body", {})
+            b_async = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "web_batch_scrape",
+                        "arguments": {
+                            "urls": [
+                                "https://example.com/cached-one",
+                                "https://example.com/cached-one?utm_medium=email",
+                                "https://example.com/uncached-two",
+                            ],
+                            "wait": False,
+                        },
+                    },
+                )
+            )
+            assert b_async["deduped_urls"] == 1
+            assert b_async["cache_hits"] == 1
+            assert len(b_async["cached_pages"]) == 1
+            assert b_async["cached_pages"][0]["url"] == "https://example.com/cached-one"
+
+            # H) web_check_credit_usage refreshes expired rate_limited cooldown & returns server_diagnostics
+            slot1_probe_503 = True
+            notes_web._firecrawl_pool.mark_status(
+                0, "rate_limited", cooldown_sec=0.01, error="HTTP 429", now=time.monotonic() - 5.0
+            )
+            diag_res = _parse_payload(
+                await client.call_tool("call_tool", {"name": "web_check_credit_usage", "arguments": {}})
+            )
+            assert diag_res["accounts"][0]["status"] == "active"
+            assert diag_res["accounts"][0]["cooldown_remaining_sec"] == 0
+            assert "server_diagnostics" in diag_res
+            assert diag_res["server_diagnostics"]["cache_hits"] >= 1
+            assert diag_res["server_diagnostics"]["today_credits_used"] >= 1
+            slot1_probe_503 = False
+
+            # I) Interact idle auto-cleanup timer fires and surfaces notice on next call
+            fc_calls.clear()
+            i_start = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "web_interact_start", "arguments": {"url": "https://example.com/interact-reap"}},
+                )
+            )
+            assert i_start["scrape_id"] == "scr_reap_1"
+            await asyncio.sleep(0.16)
+            assert any(c[1] == "DELETE" and c[2] == "/v2/scrape/scr_reap_1/interact" for c in fc_calls)
+            after_reap = _parse_payload(await client.call_tool("web_scrape", {"url": "https://example.com/js-page"}))
+            assert any(
+                "Auto-closed idle interact session 'scr_reap_1'" in n
+                for n in after_reap["credit_usage"]["burst_summary"].get("notices", [])
+            )
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)
+
+
+@pytest.mark.asyncio
+async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+    monkeypatch.setenv("GITHUB_API_BASE_URL", "https://api.github.com")
+    monkeypatch.setenv("GITHUB_RATE_LIMIT_WARN_THRESHOLD", "100")
+
+    rate_remaining = "25"
+    seen_raw_paths: list[str] = []
+    search_queries: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii")
+        seen_raw_paths.append(f"{request.method} {raw_path}")
+        headers = {"X-RateLimit-Remaining": rate_remaining, "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": "999999"}
+        path = request.url.path
+
+        if request.method == "GET" and raw_path.startswith("/repos/alice/app/git/trees/feat%2Fmy-branch"):
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={"truncated": False, "tree": [{"path": "docs/c# file.md", "type": "blob", "size": 12}]},
+            )
+        if request.method == "GET" and raw_path.startswith("/repos/alice/app/contents/docs/c%23%20file.md"):
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "path": "docs/c# file.md",
+                    "sha": "sha_hash",
+                    "size": 12,
+                    "encoding": "base64",
+                    "content": "aGVsbG8gd29ybGQ=",
+                    "html_url": "https://github.com/alice/app/blob/main/docs/c%23%20file.md",
+                },
+            )
+        if request.method == "GET" and raw_path.startswith("/repos/alice/app/contents/empty.txt"):
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "path": "empty.txt",
+                    "sha": "sha_empty",
+                    "size": 0,
+                    "encoding": "base64",
+                    "content": "",
+                    "html_url": "https://github.com/alice/app/blob/main/empty.txt",
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/commits":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json=[
+                    {
+                        "sha": "c1",
+                        "commit": {"message": "", "author": {"name": "alice", "date": "2026-12-01T00:00:00Z"}},
+                        "html_url": "https://github.com/alice/app/commit/c1",
+                    }
+                ],
+            )
+        if request.method == "GET" and path == "/repos/alice/app/commits/c1":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "sha": "c1",
+                    "commit": {"message": "test"},
+                    "stats": {"total": 2},
+                    "files": [{"filename": "a.py", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+                },
+            )
+        if request.method == "GET" and raw_path == "/repos/alice/app/compare/main...feat%2Fmy-branch":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "status": "ahead",
+                    "ahead_by": 1,
+                    "behind_by": 0,
+                    "total_commits": 1,
+                    "html_url": "https://github.com/alice/app/compare/main...feat/my-branch",
+                    "files": [{"filename": "a.py", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"}],
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app":
+            return httpx.Response(200, headers=headers, json={"default_branch": "main", "private": False})
+        if request.method == "GET" and path == "/repos/alice/app/zipball/feat/my-branch":
+            return httpx.Response(302, headers={**headers, "Location": "https://codeload.github.com/zip-slash"})
+        if request.method == "GET" and path == "/search/issues":
+            search_queries.append(request.url.params.get("q", ""))
+            return httpx.Response(200, headers=headers, json={"total_count": 0, "items": []})
+        if request.method == "GET" and path == "/repos/alice/app/pulls/9":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "number": 9,
+                    "title": "Long PR",
+                    "state": "open",
+                    "head": {"ref": "feat/my-branch", "sha": "h9"},
+                    "base": {"ref": "main"},
+                    "user": {"login": "alice"},
+                    "html_url": "https://github.com/alice/app/pull/9",
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/pulls/9/files":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json=[{"filename": "x.py", "status": "modified", "patch": "@@ -1 +1 @@\n-x\n+y"}],
+            )
+        if request.method == "GET" and path in {
+            "/repos/alice/app/pulls/9/reviews",
+            "/repos/alice/app/pulls/9/comments",
+        }:
+            return httpx.Response(200, headers=headers, json=[])
+        if request.method == "GET" and path == "/repos/alice/app/issues/9/comments":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json=[
+                    {
+                        "id": idx,
+                        "user": {"login": "alice"},
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "body": f"comment-{idx}",
+                    }
+                    for idx in range(1, 36)
+                ],
+            )
+        if request.method == "GET" and path == "/repos/alice/app/git/ref/heads/feat/my-branch":
+            return httpx.Response(200, headers=headers, json={"object": {"sha": "base_sha_9"}})
+        if request.method == "GET" and path == "/repos/alice/app/git/commits/base_sha_9":
+            return httpx.Response(200, headers=headers, json={"tree": {"sha": "feat/my-branch"}})
+        if request.method == "GET" and path == "/repos/alice/app/contents/a.py":
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={"path": "a.py", "sha": "s_a", "size": 5, "encoding": "base64", "content": "eCA9IDEK"},
+            )
+        if request.method == "PUT" and raw_path.startswith("/repos/alice/app/contents/docs/c%23%20file.md"):
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "content": {"path": "docs/c# file.md", "html_url": "https://github.com/alice/app/blob/main/x"},
+                    "commit": {"sha": "abcdef123456"},
+                },
+            )
+        if request.method == "POST" and path == "/repos/alice/app/issues/9/comments":
+            return httpx.Response(
+                201,
+                headers=headers,
+                json={"id": 888, "html_url": "https://github.com/alice/app/issues/9#issuecomment-888"},
+            )
+        return httpx.Response(404, headers=headers, json={"message": "Not Found"})
+
+    github_personal.set_test_transport(httpx.MockTransport(gh_handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 1) Slash branch & '#' path encoding + low rate_limit_warning
+            tree = _parse_payload(
+                await client.call_tool("gh_get_repo_tree", {"owner": "alice", "repo": "app", "ref": "feat/my-branch"})
+            )
+            assert tree["entries"][0]["path"] == "docs/c# file.md"
+            assert "rate_limit_warning" in tree
+
+            file_hash = _parse_payload(
+                await client.call_tool(
+                    "gh_get_file_contents", {"owner": "alice", "repo": "app", "path": "docs/c# file.md"}
+                )
+            )
+            assert "hello world" in file_hash["content"]
+
+            # 0-byte file uses base64 empty content in 1 GET request without extra raw fetch
+            seen_raw_paths.clear()
+            empty_file = _parse_payload(
+                await client.call_tool("gh_get_file_contents", {"owner": "alice", "repo": "app", "path": "empty.txt"})
+            )
+            assert empty_file["size"] == 0
+            assert len(seen_raw_paths) == 1
+
+            # 2) max_chars=0 / max_patch_chars=0 does NOT exhaust diff budget; empty commit msg does not crash
+            rate_remaining = "4500"
+            commits = _parse_payload(
+                await client.call_tool(
+                    "call_tool", {"name": "gh_list_commits", "arguments": {"owner": "alice", "repo": "app", "limit": 0}}
+                )
+            )
+            assert commits["commits"][0]["message"] == ""
+            assert "rate_limit_warning" not in commits
+
+            diff0 = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_get_commit_diff",
+                        "arguments": {"owner": "alice", "repo": "app", "sha": "c1", "max_chars": 0},
+                    },
+                )
+            )
+            assert "exhausted" not in diff0["files"][0]["patch"]
+
+            cmp0 = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_compare_commits",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "base": "main",
+                            "head": "feat/my-branch",
+                            "max_chars": 0,
+                        },
+                    },
+                )
+            )
+            assert "exhausted" not in cmp0["files"][0]["patch"]
+
+            # PR detail returns latest 30 comments + comments_truncated=True
+            pr9 = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_get_pull_request_detail",
+                        "arguments": {"owner": "alice", "repo": "app", "pr_number": 9, "max_patch_chars": 0},
+                    },
+                )
+            )
+            assert "exhausted" not in pr9["files"][0]["patch"]
+            assert pr9["comments_truncated"] is True
+            assert len(pr9["issue_comments"]) == 30
+            assert pr9["issue_comments"][0]["body"] == "comment-6"
+            assert pr9["issue_comments"][-1]["body"] == "comment-35"
+
+            # 3) Archive download sanitizes '/' in curl -o
+            dl = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_get_archive_download_url",
+                        "arguments": {"owner": "alice", "repo": "app", "ref": "feat/my-branch"},
+                    },
+                )
+            )
+            assert "-o app-feat-my-branch.zip" in dl["curl_cmd"]
+
+            # 4) Cross-repo search respects explicit repo:/involves: without forcing author:
+            await client.call_tool(
+                "call_tool",
+                {"name": "gh_search_my_issues_and_prs", "arguments": {"query": "repo:alice/app involves:bob"}},
+            )
+            assert "author:alice" not in search_queries[-1]
+            assert "repo:alice/app involves:bob" in search_queries[-1]
+
+            # 5) Cancelling patches abort instead of making an empty commit
+            noop_patch = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat/my-branch",
+                        "file_paths": ["a.py", "a.py"],
+                        "old_strings": ["x = 1", "x = 2"],
+                        "new_strings": ["x = 2", "x = 1"],
+                        "message": "cancel out",
+                    },
+                )
+            )
+            assert noop_patch["isError"] is True
+            assert "no net changes" in noop_patch["error"]
+
+            # 6) Write tools return change_receipt
+            put_res = _parse_payload(
+                await client.call_tool(
+                    "gh_create_or_update_file",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "path": "docs/c# file.md",
+                        "content": "updated",
+                        "message": "update doc",
+                        "branch": "feat/my-branch",
+                    },
+                )
+            )
+            assert put_res["change_receipt"]["short_sha"] == "abcdef1"
+            assert "alice/app@feat/my-branch" in put_res["change_receipt"]["summary_line"]
+
+            cmt_res = _parse_payload(
+                await client.call_tool(
+                    "gh_comment_issue_or_pr",
+                    {"owner": "alice", "repo": "app", "issue_number": 9, "body": "LGTM"},
+                )
+            )
+            assert cmt_res["change_receipt"]["action"] == "comment_issue_or_pr"
+            assert cmt_res["change_receipt"]["comment_id"] == 888
+    finally:
+        github_personal.set_test_transport(None)

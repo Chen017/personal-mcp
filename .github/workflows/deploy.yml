@@ -39,7 +39,7 @@ jobs:
                 exit 1
               }
               git merge --ff-only origin/main
-              NON_INTERACTIVE=1 bash deploy/deploy.sh
+              SKIP_GIT_SYNC=1 NON_INTERACTIVE=1 bash deploy/deploy.sh
             else
               NON_INTERACTIVE=1 bash <(curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/deploy/deploy.sh")
             fi

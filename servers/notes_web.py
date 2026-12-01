@@ -4,11 +4,15 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -17,7 +21,13 @@ from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 
-from common.utils import extract_markdown_outline, format_http_error, normalize_cache_url, truncate_text
+from common.utils import (
+    detect_low_quality_scrape,
+    extract_markdown_outline,
+    format_http_error,
+    normalize_cache_url,
+    truncate_text,
+)
 
 load_dotenv()
 
@@ -91,6 +101,29 @@ _test_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "firecrawl": None,
 }
 _web_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_SERVER_START_MONO = time.monotonic()
+_cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "estimated_credits_saved": 0}
+_in_flight_requests: dict[tuple[str, str, str], asyncio.Future[tuple[dict[str, Any], int | None]]] = {}
+_interact_timers: dict[str, tuple[int | None, asyncio.Task[None]]] = {}
+_cached_git_sha: str | None = None
+
+
+def _get_git_short_sha() -> str:
+    global _cached_git_sha
+    if _cached_git_sha is not None:
+        return _cached_git_sha
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+            timeout=1.0,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        _cached_git_sha = out or "unknown"
+    except Exception:
+        _cached_git_sha = "unknown"
+    return _cached_git_sha
 
 
 def _firecrawl_exhausted_cooldown() -> int:
@@ -112,6 +145,18 @@ def _firecrawl_include_remaining_credits() -> bool:
 
 def _firecrawl_burst_gap_seconds() -> float:
     return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "45")))
+
+
+def _firecrawl_low_credit_threshold() -> int:
+    return max(0, int(os.getenv("FIRECRAWL_LOW_CREDIT_THRESHOLD", "50")))
+
+
+def _firecrawl_interact_idle_timeout() -> float:
+    return max(0.0, float(os.getenv("FIRECRAWL_INTERACT_IDLE_TIMEOUT_SECONDS", "300")))
+
+
+def _firecrawl_usage_ledger_path() -> str:
+    return os.getenv("FIRECRAWL_USAGE_LEDGER_PATH", "").strip()
 
 
 def _parse_firecrawl_api_keys() -> list[str]:
@@ -173,12 +218,16 @@ class _FirecrawlKeyPool:
         self._slots: list[_FirecrawlKeySlot] = []
         self.active_index: int = 0
         self._job_affinity: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._job_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pending_notices: list[str] = []
 
     def reset(self) -> None:
         self._signature = ()
         self._slots = []
         self.active_index = 0
         self._job_affinity.clear()
+        self._job_meta.clear()
+        self._pending_notices.clear()
 
     def sync(self) -> list[_FirecrawlKeySlot]:
         keys = _parse_firecrawl_api_keys()
@@ -188,6 +237,7 @@ class _FirecrawlKeyPool:
             self._slots = [_FirecrawlKeySlot(api_key=k) for k in keys]
             self.active_index = 0
             self._job_affinity.clear()
+            self._job_meta.clear()
         return self._slots
 
     def _refresh_cooldowns(self, now: float) -> None:
@@ -196,6 +246,22 @@ class _FirecrawlKeyPool:
                 slot.status = "active"
                 slot.cooldown_until = 0.0
                 slot.last_error = ""
+
+    def refresh_cooldowns(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        self._refresh_cooldowns(ts)
+
+    def add_notice(self, message: str) -> None:
+        clean = message.strip()
+        if clean and clean not in self._pending_notices:
+            self._pending_notices.append(clean)
+
+    def drain_notices(self) -> list[str]:
+        if not self._pending_notices:
+            return []
+        drained = list(self._pending_notices)
+        self._pending_notices.clear()
+        return drained
 
     def available_indices(self, now: float | None = None) -> list[int]:
         slots = self.sync()
@@ -234,8 +300,13 @@ class _FirecrawlKeyPool:
         slot.status = status
         slot.cooldown_until = (ts + cooldown_sec) if cooldown_sec > 0 else 0.0
         slot.last_error = error
-        if index == self.active_index and status in {"exhausted", "invalid"}:
+        prev_active = self.active_index
+        if index == prev_active and status in {"exhausted", "invalid"}:
             self._advance_active_index(ts)
+            if self.active_index != prev_active:
+                self.add_notice(
+                    f"Auto-switched Firecrawl key from slot {prev_active + 1} ({status}) to slot {self.active_index + 1}."
+                )
 
     def _advance_active_index(self, now: float) -> None:
         n = len(self._slots)
@@ -260,14 +331,20 @@ class _FirecrawlKeyPool:
             if active_status in {"exhausted", "invalid"}:
                 self.active_index = index
 
-    def bind_job(self, kind: str, job_id: str, index: int | None) -> None:
-        if not job_id or index is None:
+    def bind_job(self, kind: str, job_id: str, index: int | None, **meta: Any) -> None:
+        if not job_id:
             return
         key = (kind, job_id)
-        self._job_affinity[key] = index
-        self._job_affinity.move_to_end(key)
-        while len(self._job_affinity) > self.MAX_JOB_AFFINITY:
-            self._job_affinity.popitem(last=False)
+        if index is not None:
+            self._job_affinity[key] = index
+            self._job_affinity.move_to_end(key)
+            while len(self._job_affinity) > self.MAX_JOB_AFFINITY:
+                evicted_key, _ = self._job_affinity.popitem(last=False)
+                self._job_meta.pop(evicted_key, None)
+        if meta:
+            existing = self._job_meta.get(key) or {}
+            existing.update(meta)
+            self._job_meta[key] = existing
 
     def get_job_slot(self, kind: str, job_id: str) -> int | None:
         if not job_id:
@@ -280,8 +357,15 @@ class _FirecrawlKeyPool:
         self._job_affinity.move_to_end(key)
         return idx
 
+    def get_job_meta(self, kind: str, job_id: str) -> dict[str, Any]:
+        if not job_id:
+            return {}
+        return dict(self._job_meta.get((kind, job_id)) or {})
+
     def unbind_job(self, kind: str, job_id: str) -> None:
-        self._job_affinity.pop((kind, job_id), None)
+        key = (kind, job_id)
+        self._job_affinity.pop(key, None)
+        self._job_meta.pop(key, None)
 
     def format_unavailable_error(self, now: float | None = None) -> str:
         ts = time.monotonic() if now is None else now
@@ -314,17 +398,92 @@ class _BurstEntry:
 
 
 class _FirecrawlBurstLedger:
-    """In-memory idle-gap burst accumulator so Gemini can copy exact server-counted credit totals."""
+    """In-memory idle-gap burst and daily accumulator so Gemini can copy exact server-counted credit totals."""
 
     def __init__(self) -> None:
         self._last_ts: float | None = None
         self._entries: list[_BurstEntry] = []
         self._seq: int = 0
+        self._notices: list[str] = []
+        self._daily_date: str = ""
+        self._daily_credits: int | float = 0
+        self._daily_job_credits: dict[str, int | float] = {}
+        self._loaded_ledger_path: str = ""
 
     def reset(self) -> None:
         self._last_ts = None
         self._entries = []
         self._seq = 0
+        self._notices = []
+        self._daily_date = ""
+        self._daily_credits = 0
+        self._daily_job_credits.clear()
+        self._loaded_ledger_path = ""
+
+    def _ensure_daily_state(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        ledger_path = _firecrawl_usage_ledger_path()
+        loaded_for_today = False
+        if ledger_path and ledger_path != self._loaded_ledger_path:
+            self._loaded_ledger_path = ledger_path
+            try:
+                p = Path(ledger_path)
+                if p.exists():
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and raw.get("date") == today:
+                        amt = raw.get("today_credits_used")
+                        if isinstance(amt, (int, float)) and not isinstance(amt, bool) and amt >= 0:
+                            self._daily_date = today
+                            self._daily_credits = int(amt) if isinstance(amt, float) and amt.is_integer() else amt
+                            self._daily_job_credits.clear()
+                            loaded_for_today = True
+            except Exception:
+                pass
+        if self._daily_date != today and not loaded_for_today:
+            self._daily_date = today
+            self._daily_credits = 0
+            self._daily_job_credits.clear()
+
+    def _persist_daily_state(self) -> None:
+        ledger_path = _firecrawl_usage_ledger_path()
+        if not ledger_path:
+            return
+        try:
+            p = Path(ledger_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            total_val = (
+                int(self._daily_credits)
+                if isinstance(self._daily_credits, float) and self._daily_credits.is_integer()
+                else self._daily_credits
+            )
+            p.write_text(
+                json.dumps({"date": self._daily_date, "today_credits_used": total_val}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def add_daily_credits(self, amount: int | float, *, job_id: str = "", scope: str = "this_call") -> None:
+        self._ensure_daily_state()
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount <= 0:
+            return
+        delta: int | float = amount
+        if job_id and scope == "job_total":
+            prev = self._daily_job_credits.get(job_id, 0)
+            if amount <= prev:
+                return
+            delta = amount - prev
+            self._daily_job_credits[job_id] = amount
+        self._daily_credits += delta
+        if isinstance(self._daily_credits, float) and self._daily_credits.is_integer():
+            self._daily_credits = int(self._daily_credits)
+        self._persist_daily_state()
+
+    def get_today_credits(self) -> int | float:
+        self._ensure_daily_state()
+        if isinstance(self._daily_credits, float) and self._daily_credits.is_integer():
+            return int(self._daily_credits)
+        return self._daily_credits
 
     def record(
         self,
@@ -336,14 +495,31 @@ class _FirecrawlBurstLedger:
         cached: bool,
         job_id: str,
         is_error: bool,
+        started_at: float | None = None,
         now: float | None = None,
+        notices: list[str] | None = None,
     ) -> dict[str, Any]:
-        ts = time.monotonic() if now is None else now
-        if self._last_ts is not None and (ts - self._last_ts) > _firecrawl_burst_gap_seconds():
+        finish_ts = time.monotonic() if now is None else now
+        gap_ts = started_at if started_at is not None else finish_ts
+        if self._last_ts is not None and (gap_ts - self._last_ts) > _firecrawl_burst_gap_seconds():
             self._entries = []
             self._seq = 0
-        self._last_ts = ts
+            self._notices = []
+        self._last_ts = finish_ts if self._last_ts is None else max(self._last_ts, finish_ts)
         self._seq += 1
+
+        for n in notices or []:
+            clean_n = n.strip()
+            if clean_n and clean_n not in self._notices:
+                self._notices.append(clean_n)
+
+        if (
+            not cached
+            and not is_error
+            and isinstance(credits_used, (int, float))
+            and not isinstance(credits_used, bool)
+        ):
+            self.add_daily_credits(credits_used, job_id=job_id, scope=scope)
 
         entry = _BurstEntry(
             tool=tool,
@@ -422,25 +598,90 @@ class _FirecrawlBurstLedger:
         if isinstance(total, float) and total.is_integer():
             total = int(total)
 
-        return {
+        summary: dict[str, Any] = {
             "burst_seq": self._seq,
             "burst_total_credits": total,
             "burst_estimated": has_estimated,
             "burst_pending_or_unknown": has_pending_or_unknown,
             "burst_breakdown": " + ".join(parts),
+            "today_credits_used": self.get_today_credits(),
         }
+        if self._notices:
+            summary["notices"] = list(self._notices)
+        return summary
 
 
 _firecrawl_burst_ledger = _FirecrawlBurstLedger()
 
 
+def _cancel_interact_timer(scrape_id: str) -> None:
+    entry = _interact_timers.pop(scrape_id, None)
+    if entry is not None:
+        _, task = entry
+        if not task.done():
+            task.cancel()
+
+
+def _cancel_all_interact_timers() -> None:
+    for scrape_id in list(_interact_timers.keys()):
+        _cancel_interact_timer(scrape_id)
+
+
+def _schedule_interact_auto_stop(scrape_id: str, slot_idx: int | None) -> None:
+    _cancel_interact_timer(scrape_id)
+    timeout = _firecrawl_interact_idle_timeout()
+    if not scrape_id or timeout <= 0:
+        return
+
+    async def _reap() -> None:
+        try:
+            await asyncio.sleep(timeout)
+            pinned = slot_idx if slot_idx is not None else _firecrawl_pool.get_job_slot("interact", scrape_id)
+            res, effective_slot = await _fc_request_with_slot(
+                "DELETE",
+                f"/scrape/{quote(scrape_id, safe='')}/interact",
+                pinned_key_index=pinned,
+                allow_affinity_recovery=(pinned is None),
+            )
+            _firecrawl_pool.unbind_job("interact", scrape_id)
+            if not res.get("isError"):
+                exact = _extract_fc_credits(res)
+                if exact is not None and exact > 0:
+                    _firecrawl_burst_ledger.add_daily_credits(exact, job_id=scrape_id, scope="job_total")
+                _firecrawl_pool.add_notice(
+                    f"Auto-closed idle interact session '{scrape_id}' after {timeout:g}s (slot {(effective_slot or 0) + 1})."
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            cur = _interact_timers.get(scrape_id)
+            if cur is not None and cur[1] is asyncio.current_task():
+                _interact_timers.pop(scrape_id, None)
+
+    try:
+        task = asyncio.create_task(_reap())
+        _interact_timers[scrape_id] = (slot_idx, task)
+    except RuntimeError:
+        pass
+
+
 def clear_web_cache() -> None:
-    """Clear the in-memory Firecrawl markdown cache."""
+    """Clear the in-memory Firecrawl markdown cache and cache counters."""
     _web_cache.clear()
+    _cache_stats["hits"] = 0
+    _cache_stats["misses"] = 0
+    _cache_stats["estimated_credits_saved"] = 0
+    for fut in list(_in_flight_requests.values()):
+        if not fut.done():
+            fut.cancel()
+    _in_flight_requests.clear()
 
 
 def reset_firecrawl_key_pool() -> None:
-    """Reset in-memory Firecrawl key pool state, cooldowns, job affinity, and burst ledger."""
+    """Reset in-memory Firecrawl key pool state, cooldowns, job affinity, timers, and burst ledger."""
+    _cancel_all_interact_timers()
     _firecrawl_pool.reset()
     _firecrawl_burst_ledger.reset()
 
@@ -512,6 +753,41 @@ def _get_cached_web_with_age(kind: str, url: str, variant: str) -> tuple[dict[st
 def _get_cached_web(kind: str, url: str, variant: str) -> dict[str, Any] | None:
     payload, _ = _get_cached_web_with_age(kind, url, variant)
     return payload
+
+
+def _record_cache_hit(kind: str) -> None:
+    _cache_stats["hits"] += 1
+    _cache_stats["estimated_credits_saved"] += 2 if kind == "search" else 1
+
+
+def _record_cache_miss() -> None:
+    _cache_stats["misses"] += 1
+
+
+async def _fc_single_flight(
+    flight_key: tuple[str, str, str],
+    coro_factory: Callable[[], Awaitable[tuple[dict[str, Any], int | None]]],
+) -> tuple[dict[str, Any], int | None, bool]:
+    existing = _in_flight_requests.get(flight_key)
+    if existing is not None:
+        res, slot_idx = await existing
+        return res, slot_idx, True
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[tuple[dict[str, Any], int | None]] = loop.create_future()
+    _in_flight_requests[flight_key] = fut
+    try:
+        res, slot_idx = await coro_factory()
+        if not fut.done():
+            fut.set_result((res, slot_idx))
+        return res, slot_idx, False
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if _in_flight_requests.get(flight_key) is fut:
+            _in_flight_requests.pop(flight_key, None)
 
 
 def _set_cached_payload(kind: str, url: str, variant: str, payload: dict[str, Any]) -> None:
@@ -766,7 +1042,7 @@ async def _fc_request_with_slot(
                 continue
             try:
                 resp = await client.request(method, path, **kwargs)
-                if resp.status_code in {401, 403, 404}:
+                if resp.status_code in {401, 402, 403, 404, 429}:
                     last_err = format_http_error(
                         "Firecrawl v2", httpx.HTTPStatusError("", request=resp.request, response=resp)
                     )
@@ -834,24 +1110,6 @@ async def _fc_request_with_slot(
     if len(slots) == 1 and last_single_error:
         return {"isError": True, "error": last_single_error}, None
     return {"isError": True, "error": _firecrawl_pool.format_unavailable_error()}, None
-
-
-async def _fc_request(
-    method: str,
-    path: str,
-    *,
-    pinned_key_index: int | None = None,
-    allow_affinity_recovery: bool = False,
-    **kwargs: Any,
-) -> dict:
-    res, _ = await _fc_request_with_slot(
-        method,
-        path,
-        pinned_key_index=pinned_key_index,
-        allow_affinity_recovery=allow_affinity_recovery,
-        **kwargs,
-    )
-    return res
 
 
 def _extract_scrape_id(scrape_resp: dict) -> str:
@@ -967,10 +1225,14 @@ async def _attach_credit_usage(
     job_id: str = "",
     detail: str = "",
     fetch_remaining: bool = False,
+    started_at: float | None = None,
 ) -> dict[str, Any]:
     remaining: int | float | None = None
     if fetch_remaining and not cached and slot_idx is not None and _firecrawl_include_remaining_credits():
         remaining = await _fetch_slot_remaining_credits(slot_idx)
+        low_thresh = _firecrawl_low_credit_threshold()
+        if remaining is not None and low_thresh > 0 and remaining <= low_thresh:
+            _firecrawl_pool.add_notice(f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining.")
     out = dict(payload)
     usage = _build_credit_usage(
         tool=tool,
@@ -992,6 +1254,8 @@ async def _attach_credit_usage(
             cached=cached,
             job_id=job_id,
             is_error=bool(payload.get("isError")),
+            started_at=started_at,
+            notices=_firecrawl_pool.drain_notices(),
         )
     out["credit_usage"] = usage
     return out
@@ -1006,6 +1270,7 @@ async def _attach_async_job_credit_usage(
     slot_idx: int | None,
     completed_estimate: int | None,
     estimate_detail: str,
+    started_at: float | None = None,
 ) -> dict[str, Any]:
     """Attach cumulative job_total or pending credit_usage for crawl/batch responses."""
     status = str(payload.get("status") or "").lower()
@@ -1021,6 +1286,7 @@ async def _attach_async_job_credit_usage(
             job_id=job_id,
             detail="Cumulative job total reported by Firecrawl (count once per job_id).",
             fetch_remaining=(status in {"completed", "failed", "cancelled"}),
+            started_at=started_at,
         )
     if status == "completed" and completed_estimate is not None:
         return await _attach_credit_usage(
@@ -1033,6 +1299,7 @@ async def _attach_async_job_credit_usage(
             job_id=job_id,
             detail=estimate_detail,
             fetch_remaining=True,
+            started_at=started_at,
         )
     if status in {"failed", "cancelled"}:
         return await _attach_credit_usage(
@@ -1045,6 +1312,7 @@ async def _attach_async_job_credit_usage(
             job_id=job_id,
             detail=f"Job ended with status={status} without native creditsUsed.",
             fetch_remaining=True,
+            started_at=started_at,
         )
     return await _attach_credit_usage(
         payload,
@@ -1055,6 +1323,7 @@ async def _attach_async_job_credit_usage(
         slot_idx=slot_idx,
         job_id=job_id,
         detail="Async job still in progress; total credits will settle upon completion.",
+        started_at=started_at,
     )
 
 
@@ -1182,9 +1451,10 @@ async def web_search(
     country: str = "",
     refresh: bool = False,
 ) -> dict:
-    """Run a lightweight Firecrawl v2 web search returning titles, URLs, and short snippets only (no auto-scraping; clamped to <= 10 results = 2 credits/call; repeat queries cached locally). Use for second-opinion verification, time-filtered queries, or finding primary sources when built-in search is inconclusive, empty, blocked, or before concluding something does not exist. Follow up with web_scrape on only the 1-2 most relevant URLs (轻量网页二次核查搜索，仅返回标题链接摘要，固定 2 credits/次).
+    """Run a lightweight Firecrawl v2 web search returning titles, URLs, and short snippets only (no auto-scraping; clamped to <= 10 results = 2 credits/call; repeat queries cached locally). Use for second-opinion verification, time-filtered queries, or finding primary sources when built-in search is inconclusive, empty, blocked, or before concluding something does not exist. Follow up with web_scrape or web_batch_scrape on the most relevant primary URLs (轻量网页二次核查搜索，仅返回标题链接摘要，固定 2 credits/次).
     Keywords: firecrawl web search snippet verify second opinion recent tbs query.
     """
+    started_at = time.monotonic()
     clean_query = query.strip()
     if not clean_query:
         return await _attach_credit_usage(
@@ -1194,6 +1464,7 @@ async def web_search(
             scope="none",
             precision="exact",
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
 
     clamped_limit = max(1, min(limit, 10))
@@ -1204,6 +1475,7 @@ async def web_search(
     if not refresh:
         cached_entry, cache_age_sec = _get_cached_web_with_age("search", clean_query.lower(), variant)
         if cached_entry is not None:
+            _record_cache_hit("search")
             return await _attach_credit_usage(
                 {**cached_entry, "cached": True, "cache_age_sec": cache_age_sec},
                 tool="web_search",
@@ -1212,8 +1484,10 @@ async def web_search(
                 precision="cached_zero",
                 cached=True,
                 detail="Served from local cache (0 credits).",
+                started_at=started_at,
             )
 
+    _record_cache_miss()
     payload: dict[str, Any] = {"query": clean_query, "limit": clamped_limit}
     if tbs:
         payload["tbs"] = tbs
@@ -1230,6 +1504,7 @@ async def web_search(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
 
     results = _normalize_search_results(res.get("data"))
@@ -1240,22 +1515,34 @@ async def web_search(
         "count": len(results),
         "credits_note": (
             "Snippet search only (no auto-scrape, <=10 results = 2 credits). "
-            "Call web_scrape on only the 1-2 most relevant URLs if full page text is needed."
+            "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
         ),
         "results": results,
     }
     _set_cached_payload("search", clean_query.lower(), variant, dict(response_body))
     exact = _extract_fc_credits(res)
-    estimated = 0 if len(results) == 0 else ((clamped_limit + 9) // 10) * 2
+    if exact is not None:
+        credits_used: int | float = exact
+        precision: Literal["exact", "estimated", "cached_zero", "pending", "unknown"] = "exact"
+        detail = f"Firecrawl /search (limit={clamped_limit}, <=10 results = 2 credits)"
+    elif len(results) == 0:
+        credits_used = 0
+        precision = "exact"
+        detail = "Firecrawl /search returned 0 results (not billed)."
+    else:
+        credits_used = ((clamped_limit + 9) // 10) * 2
+        precision = "estimated"
+        detail = f"Firecrawl /search (limit={clamped_limit}, <=10 results = 2 credits)"
     return await _attach_credit_usage(
         response_body,
         tool="web_search",
-        credits_used=exact if exact is not None else estimated,
+        credits_used=credits_used,
         scope="this_call",
-        precision="exact" if exact is not None else "estimated",
+        precision=precision,
         slot_idx=slot_idx,
-        detail=f"Firecrawl /search (limit={clamped_limit}, <=10 results = 2 credits)",
+        detail=detail,
         fetch_remaining=True,
+        started_at=started_at,
     )
 
 
@@ -1272,9 +1559,23 @@ async def web_scrape(
     """Fetch and read any webpage, blog post, or article (including personal blogs, JS-rendered sites, and any external URL) into clean Markdown, cached locally for zero-credit `offset` pagination and `find_keyword` jumping (抓取并读取任意网页、个人博客或文章正文，支持缓存续读).
     Keywords: firecrawl scrape webpage url read article markdown js render opt_out blog offset cache.
     """
-    variant = f"main={only_main_content}"
-    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("scrape", url, variant)
+    started_at = time.monotonic()
+    clean_url = url.strip()
+    if not clean_url:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "url must be a non-empty string."},
+            tool="web_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+
+    variant = f"main={only_main_content}" if wait_for_ms <= 0 else f"main={only_main_content}|wait={wait_for_ms}"
+    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("scrape", clean_url, variant)
     if cached_entry is not None:
+        _record_cache_hit("scrape")
         sliced = _slice_cached_markdown(
             cached_entry["markdown"],
             offset=offset,
@@ -1283,7 +1584,7 @@ async def web_scrape(
         )
         return await _attach_credit_usage(
             {
-                "url": url,
+                "url": clean_url,
                 "cached": True,
                 "cache_age_sec": cache_age_sec,
                 "metadata": cached_entry["metadata"],
@@ -1295,12 +1596,24 @@ async def web_scrape(
             precision="cached_zero",
             cached=True,
             detail="Served from local cache (0 credits).",
+            started_at=started_at,
         )
 
-    payload: dict[str, Any] = {"url": url, "formats": ["markdown"], "onlyMainContent": only_main_content}
+    _record_cache_miss()
+    payload: dict[str, Any] = {"url": clean_url, "formats": ["markdown"], "onlyMainContent": only_main_content}
     if wait_for_ms > 0:
         payload["waitFor"] = wait_for_ms
-    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
+
+    if refresh:
+        res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
+        joined_in_flight = False
+    else:
+        flight_key = _web_cache_key("scrape", clean_url, variant)
+        res, slot_idx, joined_in_flight = await _fc_single_flight(
+            flight_key,
+            lambda: _fc_request_with_slot("POST", "/scrape", json=payload),
+        )
+
     if res.get("isError"):
         return await _attach_credit_usage(
             res,
@@ -1310,15 +1623,34 @@ async def web_scrape(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
     metadata = data.get("metadata") or {}
-    _set_cached_web("scrape", url, variant, full_md, metadata)
+    quality_warning = detect_low_quality_scrape(full_md)
+    if not joined_in_flight and quality_warning is None:
+        _set_cached_web("scrape", clean_url, variant, full_md, metadata)
     sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
+    out_payload: dict[str, Any] = {"url": clean_url, "cached": joined_in_flight, "metadata": metadata, **sliced}
+    if quality_warning is not None:
+        out_payload["quality_warning"] = quality_warning
+    if joined_in_flight:
+        _record_cache_hit("scrape")
+        out_payload["deduped_in_flight"] = True
+        return await _attach_credit_usage(
+            out_payload,
+            tool="web_scrape",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Deduplicated concurrent in-flight request (0 credits).",
+            started_at=started_at,
+        )
     exact = _extract_fc_credits(res)
     return await _attach_credit_usage(
-        {"url": url, "cached": False, "metadata": metadata, **sliced},
+        out_payload,
         tool="web_scrape",
         credits_used=exact if exact is not None else 1,
         scope="this_call",
@@ -1326,18 +1658,33 @@ async def web_scrape(
         slot_idx=slot_idx,
         detail="Firecrawl /scrape (markdown)",
         fetch_remaining=True,
+        started_at=started_at,
     )
 
 
 @mcp.tool(annotations={"title": "Map Website Sub-links (Firecrawl v2)", **READ_ONLY_ANNOTATIONS})
-async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
+async def web_map(url: str, search: str = "", limit: int = 50, refresh: bool = False) -> dict:
     """Discover and enumerate sub-page URLs under any website (blogs, docs, or external sites) before selectively scraping target pages (扫描并列出网站子页面和文章链接列表).
     Keywords: firecrawl map sitemap links directory subpages discover urls.
     """
+    started_at = time.monotonic()
+    clean_url = url.strip()
+    if not clean_url:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "url must be a non-empty string."},
+            tool="web_map",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+
     clamped_limit = max(1, min(limit, 200))
     variant = f"search={search.strip().lower()}|limit={clamped_limit}"
-    cached_entry, cache_age_sec = _get_cached_web_with_age("map", url, variant)
+    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("map", clean_url, variant)
     if cached_entry is not None:
+        _record_cache_hit("map")
         return await _attach_credit_usage(
             {**cached_entry, "cached": True, "cache_age_sec": cache_age_sec},
             tool="web_map",
@@ -1346,12 +1693,24 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
             precision="cached_zero",
             cached=True,
             detail="Served from local cache (0 credits).",
+            started_at=started_at,
         )
 
-    payload: dict[str, Any] = {"url": url, "limit": clamped_limit}
+    _record_cache_miss()
+    payload: dict[str, Any] = {"url": clean_url, "limit": clamped_limit}
     if search:
         payload["search"] = search
-    res, slot_idx = await _fc_request_with_slot("POST", "/map", json=payload)
+
+    if refresh:
+        res, slot_idx = await _fc_request_with_slot("POST", "/map", json=payload)
+        joined_in_flight = False
+    else:
+        flight_key = _web_cache_key("map", clean_url, variant)
+        res, slot_idx, joined_in_flight = await _fc_single_flight(
+            flight_key,
+            lambda: _fc_request_with_slot("POST", "/map", json=payload),
+        )
+
     if res.get("isError"):
         return await _attach_credit_usage(
             res,
@@ -1361,6 +1720,7 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     out = dict(res)
     links = out.get("links")
@@ -1375,8 +1735,22 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
             out["total_links"] = total_links
             out["returned_links"] = total_links
             out["truncated"] = False
-    out["cached"] = False
-    _set_cached_payload("map", url, variant, dict(out))
+    out["cached"] = joined_in_flight
+    if not joined_in_flight:
+        _set_cached_payload("map", clean_url, variant, dict(out))
+    else:
+        _record_cache_hit("map")
+        out["deduped_in_flight"] = True
+        return await _attach_credit_usage(
+            out,
+            tool="web_map",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Deduplicated concurrent in-flight request (0 credits).",
+            started_at=started_at,
+        )
     exact = _extract_fc_credits(res)
     return await _attach_credit_usage(
         out,
@@ -1387,6 +1761,7 @@ async def web_map(url: str, search: str = "", limit: int = 50) -> dict:
         slot_idx=slot_idx,
         detail="Firecrawl /map",
         fetch_remaining=True,
+        started_at=started_at,
     )
 
 
@@ -1404,6 +1779,18 @@ async def web_crawl(
     If limit exceeds the soft guardrail, returns needs_confirmation=True unless confirm_large=True.
     Keywords: firecrawl crawl multiple subpages spider site recursive.
     """
+    started_at = time.monotonic()
+    clean_url = url.strip()
+    if not clean_url:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "url must be a non-empty string."},
+            tool="web_crawl",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
     soft_limit = _crawl_soft_max_pages()
     if limit > soft_limit and not confirm_large:
         return await _attach_credit_usage(
@@ -1422,9 +1809,10 @@ async def web_crawl(
             scope="none",
             precision="exact",
             detail="Paused by soft guardrail (not billed).",
+            started_at=started_at,
         )
     payload: dict[str, Any] = {
-        "url": url,
+        "url": clean_url,
         "limit": max(1, limit),
         "maxDiscoveryDepth": max(0, max_depth),
         "scrapeOptions": {"formats": ["markdown"], "onlyMainContent": only_main_content},
@@ -1443,10 +1831,11 @@ async def web_crawl(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     job_id = res["id"] if isinstance(res.get("id"), str) and res["id"] else ""
     if job_id:
-        _firecrawl_pool.bind_job("crawl", job_id, slot_idx)
+        _firecrawl_pool.bind_job("crawl", job_id, slot_idx, only_main_content=only_main_content)
     exact = _extract_fc_credits(res)
     if exact is not None:
         return await _attach_credit_usage(
@@ -1459,6 +1848,7 @@ async def web_crawl(
             job_id=job_id,
             detail="Cumulative crawl job total reported by Firecrawl.",
             fetch_remaining=True,
+            started_at=started_at,
         )
     return await _attach_credit_usage(
         res,
@@ -1469,6 +1859,7 @@ async def web_crawl(
         slot_idx=slot_idx,
         job_id=job_id,
         detail="Async crawl started; total credits will be reported by web_crawl_status.",
+        started_at=started_at,
     )
 
 
@@ -1483,10 +1874,22 @@ async def web_crawl_status(
     Also caches each crawled page locally so web_scrape(url, offset=...) can read truncated pages at 0 extra credits.
     Keywords: firecrawl crawl status job progress results pages pagination.
     """
-    pinned = _firecrawl_pool.get_job_slot("crawl", crawl_id)
+    started_at = time.monotonic()
+    clean_crawl_id = crawl_id.strip()
+    if not clean_crawl_id:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "crawl_id must be a non-empty string."},
+            tool="web_crawl_status",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+    pinned = _firecrawl_pool.get_job_slot("crawl", clean_crawl_id)
     res, slot_idx = await _fc_request_with_slot(
         "GET",
-        f"/crawl/{crawl_id}",
+        f"/crawl/{quote(clean_crawl_id, safe='')}",
         pinned_key_index=pinned,
         allow_affinity_recovery=(pinned is None),
     )
@@ -1498,17 +1901,26 @@ async def web_crawl_status(
             scope="none",
             precision="exact",
             slot_idx=slot_idx,
-            job_id=crawl_id,
+            job_id=clean_crawl_id,
             detail="Upstream error (not billed by this poll).",
+            started_at=started_at,
         )
     if pinned is None and slot_idx is not None:
-        _firecrawl_pool.bind_job("crawl", crawl_id, slot_idx)
+        _firecrawl_pool.bind_job("crawl", clean_crawl_id, slot_idx)
+    job_meta = _firecrawl_pool.get_job_meta("crawl", clean_crawl_id)
+    job_only_main = bool(job_meta.get("only_main_content", True))
     out = dict(res)
+    if isinstance(out.get("next"), str) and out["next"].strip():
+        out["has_more_remote_pages"] = True
     raw_pages = out.pop("data", None)
     completed_estimate: int | None = None
     if isinstance(raw_pages, list):
-        completed_estimate = len(raw_pages)
-        _cache_crawl_pages(raw_pages)
+        raw_completed = res.get("completed")
+        if isinstance(raw_completed, int) and not isinstance(raw_completed, bool) and raw_completed > 0:
+            completed_estimate = max(raw_completed, len(raw_pages))
+        else:
+            completed_estimate = len(raw_pages)
+        _cache_crawl_pages(raw_pages, only_main_content=job_only_main)
         paged = _paginate_page_items(
             raw_pages,
             page_offset=page_offset,
@@ -1520,10 +1932,11 @@ async def web_crawl_status(
         out,
         tool="web_crawl_status",
         raw_resp=res,
-        job_id=crawl_id,
+        job_id=clean_crawl_id,
         slot_idx=slot_idx,
         completed_estimate=completed_estimate,
         estimate_detail=f"Estimated from {completed_estimate} crawled pages (count once per job_id).",
+        started_at=started_at,
     )
 
 
@@ -1545,11 +1958,13 @@ async def web_batch_scrape(
     Reuses local cache hits unless refresh=True to speed up repeat reads.
     Keywords: firecrawl batch scrape multiple urls list parallel.
     """
-    if batch_id:
-        pinned = _firecrawl_pool.get_job_slot("batch", batch_id)
+    started_at = time.monotonic()
+    clean_batch_id = batch_id.strip()
+    if clean_batch_id:
+        pinned = _firecrawl_pool.get_job_slot("batch", clean_batch_id)
         res, slot_idx = await _fc_request_with_slot(
             "GET",
-            f"/batch/scrape/{batch_id}",
+            f"/batch/scrape/{quote(clean_batch_id, safe='')}",
             pinned_key_index=pinned,
             allow_affinity_recovery=(pinned is None),
         )
@@ -1561,17 +1976,26 @@ async def web_batch_scrape(
                 scope="none",
                 precision="exact",
                 slot_idx=slot_idx,
-                job_id=batch_id,
+                job_id=clean_batch_id,
                 detail="Upstream error (not billed by this poll).",
+                started_at=started_at,
             )
         if pinned is None and slot_idx is not None:
-            _firecrawl_pool.bind_job("batch", batch_id, slot_idx)
+            _firecrawl_pool.bind_job("batch", clean_batch_id, slot_idx)
+        job_meta = _firecrawl_pool.get_job_meta("batch", clean_batch_id)
+        job_only_main = bool(job_meta.get("only_main_content", only_main_content))
         out = dict(res)
+        if isinstance(out.get("next"), str) and out["next"].strip():
+            out["has_more_remote_pages"] = True
         raw_pages = out.pop("data", None)
         completed_estimate: int | None = None
         if isinstance(raw_pages, list):
-            completed_estimate = len(raw_pages)
-            _cache_crawl_pages(raw_pages, only_main_content=only_main_content)
+            raw_completed = res.get("completed")
+            if isinstance(raw_completed, int) and not isinstance(raw_completed, bool) and raw_completed > 0:
+                completed_estimate = max(raw_completed, len(raw_pages))
+            else:
+                completed_estimate = len(raw_pages)
+            _cache_crawl_pages(raw_pages, only_main_content=job_only_main)
             out.update(
                 _paginate_page_items(
                     raw_pages,
@@ -1584,13 +2008,24 @@ async def web_batch_scrape(
             out,
             tool="web_batch_scrape",
             raw_resp=res,
-            job_id=batch_id,
+            job_id=clean_batch_id,
             slot_idx=slot_idx,
             completed_estimate=completed_estimate,
             estimate_detail=f"Estimated from {completed_estimate} batch pages (count once per job_id).",
+            started_at=started_at,
         )
 
-    if not urls:
+    raw_nonempty = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
+    clean_urls: list[str] = []
+    seen_norms: set[str] = set()
+    for u in raw_nonempty:
+        norm = normalize_cache_url(u)
+        if norm not in seen_norms:
+            seen_norms.add(norm)
+            clean_urls.append(u)
+    deduped_count = len(raw_nonempty) - len(clean_urls)
+
+    if not clean_urls:
         return await _attach_credit_usage(
             {"isError": True, "error": "Provide either non-empty urls or an existing batch_id."},
             tool="web_batch_scrape",
@@ -1598,45 +2033,49 @@ async def web_batch_scrape(
             scope="none",
             precision="exact",
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
 
     variant = f"main={only_main_content}"
     cached_by_idx: dict[int, dict[str, Any]] = {}
-    missed_indices: list[int] = []
     missed_urls: list[str] = []
     max_cache_age: int | None = None
 
     if not refresh:
-        for idx, u in enumerate(urls):
+        for idx, u in enumerate(clean_urls):
             hit, age = _get_cached_web_with_age("scrape", u, variant)
             if hit is not None:
+                _record_cache_hit("scrape")
                 meta = dict(hit.get("metadata") or {})
                 meta.setdefault("sourceURL", u)
                 cached_by_idx[idx] = {"url": u, "markdown": hit.get("markdown", ""), "metadata": meta, "cached": True}
                 if age is not None:
                     max_cache_age = age if max_cache_age is None else max(max_cache_age, age)
             else:
-                missed_indices.append(idx)
+                _record_cache_miss()
                 missed_urls.append(u)
     else:
-        missed_indices = list(range(len(urls)))
-        missed_urls = list(urls)
+        for _ in clean_urls:
+            _record_cache_miss()
+        missed_urls = list(clean_urls)
 
     if not missed_urls:
-        all_cached_pages = [cached_by_idx[i] for i in range(len(urls))]
+        all_cached_pages = [cached_by_idx[i] for i in range(len(clean_urls))]
         paged = _paginate_page_items(
             all_cached_pages,
             page_offset=page_offset,
             page_limit=page_limit,
             max_chars_per_page=max_chars_per_page,
         )
-        out: dict[str, Any] = {
+        out = {
             "status": "completed",
             "cached": True,
             "cache_hits": len(all_cached_pages),
             "cache_age_sec": max_cache_age,
             **paged,
         }
+        if deduped_count > 0:
+            out["deduped_urls"] = deduped_count
         return await _attach_credit_usage(
             out,
             tool="web_batch_scrape",
@@ -1645,27 +2084,32 @@ async def web_batch_scrape(
             precision="cached_zero",
             cached=True,
             detail="All URLs served from local cache (0 credits).",
+            started_at=started_at,
         )
 
     soft_limit = _batch_soft_max_urls()
     if len(missed_urls) > soft_limit and not confirm_large:
+        guard_payload: dict[str, Any] = {
+            "needs_confirmation": True,
+            "requested_urls": len(missed_urls),
+            "total_urls": len(clean_urls),
+            "cache_hits": len(cached_by_idx),
+            "soft_limit": soft_limit,
+            "message": (
+                f"Batch scrape has {len(missed_urls)} uncached URLs, exceeding soft guardrail ({soft_limit}). "
+                f"Ask the user to confirm before calling again with confirm_large=True."
+            ),
+        }
+        if deduped_count > 0:
+            guard_payload["deduped_urls"] = deduped_count
         return await _attach_credit_usage(
-            {
-                "needs_confirmation": True,
-                "requested_urls": len(missed_urls),
-                "total_urls": len(urls),
-                "cache_hits": len(cached_by_idx),
-                "soft_limit": soft_limit,
-                "message": (
-                    f"Batch scrape has {len(missed_urls)} uncached URLs, exceeding soft guardrail ({soft_limit}). "
-                    f"Ask the user to confirm before calling again with confirm_large=True."
-                ),
-            },
+            guard_payload,
             tool="web_batch_scrape",
             credits_used=0,
             scope="none",
             precision="exact",
             detail="Paused by soft guardrail (not billed).",
+            started_at=started_at,
         )
 
     start, slot_idx = await _fc_request_with_slot(
@@ -1682,14 +2126,24 @@ async def web_batch_scrape(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     job_id = start["id"] if isinstance(start.get("id"), str) and start["id"] else ""
     if job_id:
-        _firecrawl_pool.bind_job("batch", job_id, slot_idx)
+        _firecrawl_pool.bind_job("batch", job_id, slot_idx, only_main_content=only_main_content)
     if not wait or not job_id:
         out_start = dict(start)
+        if deduped_count > 0:
+            out_start["deduped_urls"] = deduped_count
         if cached_by_idx:
-            out_start["cache_hits"] = len(cached_by_idx)
+            cached_list = [cached_by_idx[i] for i in sorted(cached_by_idx)]
+            out_start["cache_hits"] = len(cached_list)
+            out_start["cached_pages"] = _paginate_page_items(
+                cached_list,
+                page_offset=0,
+                page_limit=len(cached_list),
+                max_chars_per_page=max_chars_per_page,
+            )["pages"]
         return await _attach_credit_usage(
             out_start,
             tool="web_batch_scrape",
@@ -1699,12 +2153,13 @@ async def web_batch_scrape(
             slot_idx=slot_idx,
             job_id=job_id,
             detail="Async batch scrape started; total credits will settle upon completion.",
+            started_at=started_at,
         )
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
         status_res, poll_slot_idx = await _fc_request_with_slot(
-            "GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx
+            "GET", f"/batch/scrape/{quote(job_id, safe='')}", pinned_key_index=slot_idx
         )
         effective_slot = poll_slot_idx if poll_slot_idx is not None else slot_idx
         if status_res.get("isError"):
@@ -1717,14 +2172,23 @@ async def web_batch_scrape(
                 slot_idx=effective_slot,
                 job_id=job_id,
                 detail="Polling error.",
+                started_at=started_at,
             )
         status = str(status_res.get("status") or "").lower()
         if status in {"completed", "failed", "cancelled"}:
             out = dict(status_res)
+            if isinstance(out.get("next"), str) and out["next"].strip():
+                out["has_more_remote_pages"] = True
+            if deduped_count > 0:
+                out["deduped_urls"] = deduped_count
             raw_pages = out.pop("data", None)
             completed_estimate = None
             if isinstance(raw_pages, list):
-                completed_estimate = len(raw_pages)
+                raw_completed = status_res.get("completed")
+                if isinstance(raw_completed, int) and not isinstance(raw_completed, bool) and raw_completed > 0:
+                    completed_estimate = max(raw_completed, len(raw_pages))
+                else:
+                    completed_estimate = len(raw_pages)
                 _cache_crawl_pages(raw_pages, only_main_content=only_main_content)
                 if cached_by_idx:
                     fresh_by_norm: dict[str, dict[str, Any]] = {}
@@ -1737,7 +2201,7 @@ async def web_batch_scrape(
                             fresh_by_norm[normalize_cache_url(src)] = item
                     merged_pages: list[dict[str, Any]] = []
                     used_fresh: set[int] = set()
-                    for idx, u in enumerate(urls):
+                    for idx, u in enumerate(clean_urls):
                         if idx in cached_by_idx:
                             merged_pages.append(cached_by_idx[idx])
                         else:
@@ -1769,15 +2233,28 @@ async def web_batch_scrape(
                 slot_idx=effective_slot,
                 completed_estimate=completed_estimate,
                 estimate_detail=f"Estimated from {completed_estimate} batch pages (count once per job_id).",
+                started_at=started_at,
             )
         await asyncio.sleep(max(0.2, poll_interval_sec))
 
+    timeout_out: dict[str, Any] = {
+        "id": job_id,
+        "status": "polling_timeout",
+        "note": "Batch job is still running; call web_batch_scrape(batch_id=...) to fetch results.",
+    }
+    if deduped_count > 0:
+        timeout_out["deduped_urls"] = deduped_count
+    if cached_by_idx:
+        cached_list = [cached_by_idx[i] for i in sorted(cached_by_idx)]
+        timeout_out["cache_hits"] = len(cached_list)
+        timeout_out["cached_pages"] = _paginate_page_items(
+            cached_list,
+            page_offset=0,
+            page_limit=len(cached_list),
+            max_chars_per_page=max_chars_per_page,
+        )["pages"]
     return await _attach_credit_usage(
-        {
-            "id": job_id,
-            "status": "polling_timeout",
-            "note": "Batch job is still running; call web_batch_scrape(batch_id=...) to fetch results.",
-        },
+        timeout_out,
         tool="web_batch_scrape",
         credits_used=None,
         scope="pending_finalization",
@@ -1785,6 +2262,7 @@ async def web_batch_scrape(
         slot_idx=slot_idx,
         job_id=job_id,
         detail="Polling timed out; check web_batch_scrape(batch_id=...) for final credits.",
+        started_at=started_at,
     )
 
 
@@ -1828,12 +2306,13 @@ async def web_extract_structured(
     """Extract structured JSON data from one or more concrete URLs using Firecrawl v2 `/scrape` (single URL) or `/batch/scrape` (multiple URLs) JSON format, or poll an existing `batch_id`.
     Keywords: firecrawl extract structured json schema data parse fields.
     """
+    started_at = time.monotonic()
     if batch_id.strip():
         clean_batch_id = batch_id.strip()
         pinned = _firecrawl_pool.get_job_slot("batch", clean_batch_id)
         status_res, slot_idx = await _fc_request_with_slot(
             "GET",
-            f"/batch/scrape/{clean_batch_id}",
+            f"/batch/scrape/{quote(clean_batch_id, safe='')}",
             pinned_key_index=pinned,
             allow_affinity_recovery=(pinned is None),
         )
@@ -1847,6 +2326,7 @@ async def web_extract_structured(
                 slot_idx=slot_idx,
                 job_id=clean_batch_id,
                 detail="Upstream error (not billed by this poll).",
+                started_at=started_at,
             )
         if pinned is None and slot_idx is not None:
             _firecrawl_pool.bind_job("batch", clean_batch_id, slot_idx)
@@ -1865,6 +2345,7 @@ async def web_extract_structured(
             slot_idx=slot_idx,
             completed_estimate=result_count * 5 if status == "completed" else None,
             estimate_detail=f"Estimated from {result_count} extracted URLs x 5 credits (count once per job_id).",
+            started_at=started_at,
         )
 
     clean_urls = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
@@ -1876,6 +2357,7 @@ async def web_extract_structured(
             scope="none",
             precision="exact",
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
     if any("*" in u for u in clean_urls):
         return await _attach_credit_usage(
@@ -1891,6 +2373,7 @@ async def web_extract_structured(
             scope="none",
             precision="exact",
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
 
     soft_limit = _extract_soft_max_urls()
@@ -1910,6 +2393,7 @@ async def web_extract_structured(
             scope="none",
             precision="exact",
             detail="Paused by soft guardrail (not billed).",
+            started_at=started_at,
         )
 
     clean_prompt = prompt.strip()
@@ -1922,6 +2406,7 @@ async def web_extract_structured(
             scope="none",
             precision="exact",
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
 
     json_format: dict[str, Any] = {"type": "json"}
@@ -1938,6 +2423,7 @@ async def web_extract_structured(
                 scope="none",
                 precision="exact",
                 detail="Validation error (not billed).",
+                started_at=started_at,
             )
         if not isinstance(parsed_schema, dict):
             return await _attach_credit_usage(
@@ -1947,6 +2433,7 @@ async def web_extract_structured(
                 scope="none",
                 precision="exact",
                 detail="Validation error (not billed).",
+                started_at=started_at,
             )
         json_format["schema"] = parsed_schema
 
@@ -1963,6 +2450,7 @@ async def web_extract_structured(
                 precision="exact",
                 slot_idx=slot_idx,
                 detail="Upstream error (not billed).",
+                started_at=started_at,
             )
         data = res.get("data") or {}
         extracted = data.get("json") if "json" in data else data.get("extract")
@@ -1982,6 +2470,7 @@ async def web_extract_structured(
             slot_idx=slot_idx,
             detail="Firecrawl /scrape JSON extraction (1 base + 4 JSON)",
             fetch_remaining=True,
+            started_at=started_at,
         )
 
     start, slot_idx = await _fc_request_with_slot(
@@ -1996,6 +2485,7 @@ async def web_extract_structured(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     job_id = start["id"] if isinstance(start.get("id"), str) and start["id"] else ""
     if job_id:
@@ -2010,12 +2500,13 @@ async def web_extract_structured(
             slot_idx=slot_idx,
             job_id=job_id,
             detail="Async batch extraction started; check batch_id for final credits.",
+            started_at=started_at,
         )
 
     deadline = time.monotonic() + max(1.0, timeout_sec)
     while time.monotonic() < deadline:
         status_res, poll_slot_idx = await _fc_request_with_slot(
-            "GET", f"/batch/scrape/{job_id}", pinned_key_index=slot_idx
+            "GET", f"/batch/scrape/{quote(job_id, safe='')}", pinned_key_index=slot_idx
         )
         effective_slot = poll_slot_idx if poll_slot_idx is not None else slot_idx
         if status_res.get("isError"):
@@ -2028,6 +2519,7 @@ async def web_extract_structured(
                 slot_idx=effective_slot,
                 job_id=job_id,
                 detail="Polling error.",
+                started_at=started_at,
             )
         status = str(status_res.get("status") or "").lower()
         if status in {"completed", "failed", "cancelled"}:
@@ -2045,6 +2537,7 @@ async def web_extract_structured(
                 slot_idx=effective_slot,
                 completed_estimate=result_count * 5,
                 estimate_detail=f"Estimated from {result_count} extracted URLs x 5 credits (count once per job_id).",
+                started_at=started_at,
             )
         await asyncio.sleep(max(0.2, poll_interval_sec))
 
@@ -2061,6 +2554,7 @@ async def web_extract_structured(
         slot_idx=slot_idx,
         job_id=job_id,
         detail="Polling timed out; check batch_id for final credits.",
+        started_at=started_at,
     )
 
 
@@ -2076,9 +2570,23 @@ async def web_scrape_pdf(
     """Download and parse a remote PDF document into Markdown, caching full text locally for 0-credit `offset` pagination and `find_keyword` jumping.
     Keywords: firecrawl parse remote pdf document paper file extract text offset cache.
     """
+    started_at = time.monotonic()
+    clean_url = url.strip()
+    if not clean_url:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "url must be a non-empty string."},
+            tool="web_scrape_pdf",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+
     variant = f"mode={mode}"
-    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("pdf", url, variant)
+    cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("pdf", clean_url, variant)
     if cached_entry is not None:
+        _record_cache_hit("pdf")
         sliced = _slice_cached_markdown(
             cached_entry["markdown"],
             offset=offset,
@@ -2087,7 +2595,7 @@ async def web_scrape_pdf(
         )
         return await _attach_credit_usage(
             {
-                "url": url,
+                "url": clean_url,
                 "cached": True,
                 "cache_age_sec": cache_age_sec,
                 "metadata": cached_entry["metadata"],
@@ -2099,14 +2607,25 @@ async def web_scrape_pdf(
             precision="cached_zero",
             cached=True,
             detail="Served from local cache (0 credits).",
+            started_at=started_at,
         )
 
+    _record_cache_miss()
     payload = {
-        "url": url,
+        "url": clean_url,
         "formats": ["markdown"],
         "parsers": [{"type": "pdf", "mode": mode}],
     }
-    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
+    if refresh:
+        res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
+        joined_in_flight = False
+    else:
+        flight_key = _web_cache_key("pdf", clean_url, variant)
+        res, slot_idx, joined_in_flight = await _fc_single_flight(
+            flight_key,
+            lambda: _fc_request_with_slot("POST", "/scrape", json=payload),
+        )
+
     if res.get("isError"):
         return await _attach_credit_usage(
             res,
@@ -2116,12 +2635,30 @@ async def web_scrape_pdf(
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
     metadata = data.get("metadata") or {}
-    _set_cached_web("pdf", url, variant, full_md, metadata)
+    if not joined_in_flight and full_md.strip():
+        _set_cached_web("pdf", clean_url, variant, full_md, metadata)
     sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
+    out_payload: dict[str, Any] = {"url": clean_url, "cached": joined_in_flight, "metadata": metadata, **sliced}
+    if not full_md.strip():
+        out_payload["quality_warning"] = "Empty PDF content returned; try mode='ocr' for scanned PDFs."
+    if joined_in_flight:
+        _record_cache_hit("pdf")
+        out_payload["deduped_in_flight"] = True
+        return await _attach_credit_usage(
+            out_payload,
+            tool="web_scrape_pdf",
+            credits_used=0,
+            scope="this_call",
+            precision="cached_zero",
+            cached=True,
+            detail="Deduplicated concurrent in-flight request (0 credits).",
+            started_at=started_at,
+        )
     exact = _extract_fc_credits(res)
     if exact is not None:
         credits_used: int | float | None = exact
@@ -2138,7 +2675,7 @@ async def web_scrape_pdf(
             precision = "unknown"
             detail = "PDF page count and native creditsUsed unavailable."
     return await _attach_credit_usage(
-        {"url": url, "cached": False, "metadata": metadata, **sliced},
+        out_payload,
         tool="web_scrape_pdf",
         credits_used=credits_used,
         scope="this_call",
@@ -2146,6 +2683,7 @@ async def web_scrape_pdf(
         slot_idx=slot_idx,
         detail=detail,
         fetch_remaining=True,
+        started_at=started_at,
     )
 
 
@@ -2155,8 +2693,20 @@ async def web_interact_start(url: str, max_chars: int | None = None) -> dict:
     Always call web_interact_stop(scrape_id) when finished.
     Keywords: firecrawl browser interact start session open click login dynamic.
     """
+    started_at = time.monotonic()
+    clean_url = url.strip()
+    if not clean_url:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "url must be a non-empty string."},
+            tool="web_interact_start",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
     effective_max = _clamp_single_read_chars(max_chars)
-    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json={"url": url, "formats": ["markdown"]})
+    res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json={"url": clean_url, "formats": ["markdown"]})
     if res.get("isError"):
         return await _attach_credit_usage(
             res,
@@ -2166,16 +2716,18 @@ async def web_interact_start(url: str, max_chars: int | None = None) -> dict:
             precision="exact",
             slot_idx=slot_idx,
             detail="Upstream error (not billed).",
+            started_at=started_at,
         )
     scrape_id = _extract_scrape_id(res)
     if scrape_id:
         _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
+        _schedule_interact_auto_stop(scrape_id, slot_idx)
     data = res.get("data") or {}
     md = truncate_text(data.get("markdown") or "", max_chars=effective_max)
     exact = _extract_fc_credits(res)
     return await _attach_credit_usage(
         {
-            "url": url,
+            "url": clean_url,
             "scrape_id": scrape_id,
             "metadata": data.get("metadata") or {},
             "markdown": md,
@@ -2189,6 +2741,7 @@ async def web_interact_start(url: str, max_chars: int | None = None) -> dict:
         job_id=scrape_id,
         detail="Initial /scrape for interact session",
         fetch_remaining=True,
+        started_at=started_at,
     )
 
 
@@ -2209,6 +2762,18 @@ async def web_interact_action(
     """Execute clicks, form inputs, scrolling, or Playwright code inside an active Firecrawl interact session.
     Keywords: firecrawl click button interact browser form scroll action.
     """
+    started_at = time.monotonic()
+    clean_scrape_id = scrape_id.strip()
+    if not clean_scrape_id:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "scrape_id must be a non-empty string."},
+            tool="web_interact_action",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
     if not prompt.strip() and not code.strip():
         return await _attach_credit_usage(
             {"isError": True, "error": "Provide either prompt or code for web_interact_action."},
@@ -2216,8 +2781,9 @@ async def web_interact_action(
             credits_used=0,
             scope="none",
             precision="exact",
-            job_id=scrape_id,
+            job_id=clean_scrape_id,
             detail="Validation error (not billed).",
+            started_at=started_at,
         )
     effective_max = _clamp_single_read_chars(max_chars)
     payload: dict[str, Any] = {}
@@ -2226,10 +2792,10 @@ async def web_interact_action(
     if code.strip():
         payload["code"] = code
         payload["language"] = language
-    pinned = _firecrawl_pool.get_job_slot("interact", scrape_id)
+    pinned = _firecrawl_pool.get_job_slot("interact", clean_scrape_id)
     res, slot_idx = await _fc_request_with_slot(
         "POST",
-        f"/scrape/{scrape_id}/interact",
+        f"/scrape/{quote(clean_scrape_id, safe='')}/interact",
         pinned_key_index=pinned,
         allow_affinity_recovery=(pinned is None),
         json=payload,
@@ -2242,11 +2808,13 @@ async def web_interact_action(
             scope="none",
             precision="exact",
             slot_idx=slot_idx,
-            job_id=scrape_id,
+            job_id=clean_scrape_id,
             detail="Upstream error.",
+            started_at=started_at,
         )
     if pinned is None and slot_idx is not None:
-        _firecrawl_pool.bind_job("interact", scrape_id, slot_idx)
+        _firecrawl_pool.bind_job("interact", clean_scrape_id, slot_idx)
+    _schedule_interact_auto_stop(clean_scrape_id, slot_idx if slot_idx is not None else pinned)
     out = dict(res)
     for key in ("output", "markdown", "stdout", "result"):
         if isinstance(out.get(key), str):
@@ -2261,8 +2829,9 @@ async def web_interact_action(
             scope="this_call",
             precision="exact",
             slot_idx=slot_idx,
-            job_id=scrape_id,
+            job_id=clean_scrape_id,
             detail="Interact action credits reported by Firecrawl.",
+            started_at=started_at,
         )
     return await _attach_credit_usage(
         out,
@@ -2271,8 +2840,9 @@ async def web_interact_action(
         scope="pending_finalization",
         precision="pending",
         slot_idx=slot_idx,
-        job_id=scrape_id,
+        job_id=clean_scrape_id,
         detail="Browser session billed by duration upon web_interact_stop.",
+        started_at=started_at,
     )
 
 
@@ -2287,10 +2857,23 @@ async def web_interact_stop(scrape_id: str) -> dict:
     """Terminate an active Firecrawl interact browser session and finalize billing.
     Keywords: firecrawl interact stop close browser session end cleanup.
     """
-    pinned = _firecrawl_pool.get_job_slot("interact", scrape_id)
+    started_at = time.monotonic()
+    clean_scrape_id = scrape_id.strip()
+    if not clean_scrape_id:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "scrape_id must be a non-empty string."},
+            tool="web_interact_stop",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+    _cancel_interact_timer(clean_scrape_id)
+    pinned = _firecrawl_pool.get_job_slot("interact", clean_scrape_id)
     res, slot_idx = await _fc_request_with_slot(
         "DELETE",
-        f"/scrape/{scrape_id}/interact",
+        f"/scrape/{quote(clean_scrape_id, safe='')}/interact",
         pinned_key_index=pinned,
         allow_affinity_recovery=(pinned is None),
     )
@@ -2302,10 +2885,11 @@ async def web_interact_stop(scrape_id: str) -> dict:
             scope="none",
             precision="exact",
             slot_idx=slot_idx,
-            job_id=scrape_id,
+            job_id=clean_scrape_id,
             detail="Upstream error.",
+            started_at=started_at,
         )
-    _firecrawl_pool.unbind_job("interact", scrape_id)
+    _firecrawl_pool.unbind_job("interact", clean_scrape_id)
     exact = _extract_fc_credits(res)
     if exact is not None:
         return await _attach_credit_usage(
@@ -2315,9 +2899,10 @@ async def web_interact_stop(scrape_id: str) -> dict:
             scope="job_total",
             precision="exact",
             slot_idx=slot_idx,
-            job_id=scrape_id,
+            job_id=clean_scrape_id,
             detail="Finalized interactive session billing.",
             fetch_remaining=True,
+            started_at=started_at,
         )
     return await _attach_credit_usage(
         res,
@@ -2326,27 +2911,52 @@ async def web_interact_stop(scrape_id: str) -> dict:
         scope="job_total",
         precision="unknown",
         slot_idx=slot_idx,
-        job_id=scrape_id,
+        job_id=clean_scrape_id,
         detail="Interactive session stopped; native creditsBilled/creditsUsed unavailable.",
         fetch_remaining=True,
+        started_at=started_at,
     )
+
+
+def _build_server_diagnostics() -> dict[str, Any]:
+    hits = _cache_stats["hits"]
+    misses = _cache_stats["misses"]
+    total = hits + misses
+    hit_rate = round(hits / total, 3) if total > 0 else 0.0
+    return {
+        "uptime_seconds": max(0, int(time.monotonic() - _SERVER_START_MONO)),
+        "git_commit": _get_git_short_sha(),
+        "today_credits_used": _firecrawl_burst_ledger.get_today_credits(),
+        "active_interact_sessions": len(_interact_timers),
+        "cache_entries": len(_web_cache),
+        "cache_hits": hits,
+        "cache_misses": misses,
+        "cache_hit_rate": hit_rate,
+        "estimated_credits_saved": _cache_stats["estimated_credits_saved"],
+    }
 
 
 @mcp.tool(annotations={"title": "Check Firecrawl Credit Usage", **READ_ONLY_ANNOTATIONS})
 async def web_check_credit_usage() -> dict:
-    """Check remaining Firecrawl API credits, billing cycle quota, and pool failover status across all configured API keys.
-    Keywords: firecrawl credit usage quota balance remaining billing pool accounts.
+    """Check remaining Firecrawl API credits, billing cycle quota, pool failover status, and server cache/health diagnostics.
+    Keywords: firecrawl credit usage quota balance remaining billing pool accounts diagnostics cache status.
     """
     slots = _firecrawl_pool.sync()
     if not slots:
         return await _attach_credit_usage(
-            {"isError": True, "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured."},
+            {
+                "isError": True,
+                "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured.",
+                "server_diagnostics": _build_server_diagnostics(),
+            },
             tool="web_check_credit_usage",
             credits_used=0,
             scope="none",
             precision="exact",
             detail="Account credit-usage lookup is free (0 credits).",
         )
+
+    _firecrawl_pool.refresh_cooldowns(time.monotonic())
 
     async def _probe_slot(idx: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
         slot = slots[idx]
@@ -2454,6 +3064,7 @@ async def web_check_credit_usage() -> dict:
             if isinstance(rem, (int, float)):
                 total_remaining += rem
 
+    diagnostics = _build_server_diagnostics()
     if len(slots) == 1:
         if raw_responses[0] is not None:
             return await _attach_credit_usage(
@@ -2463,6 +3074,7 @@ async def web_check_credit_usage() -> dict:
                     "total_accounts": 1,
                     "total_remaining_credits": total_remaining,
                     "accounts": entries,
+                    "server_diagnostics": diagnostics,
                 },
                 tool="web_check_credit_usage",
                 credits_used=0,
@@ -2475,6 +3087,7 @@ async def web_check_credit_usage() -> dict:
                 "isError": True,
                 "error": entries[0].get("error", "Failed to query Firecrawl credit usage."),
                 "accounts": entries,
+                "server_diagnostics": diagnostics,
             },
             tool="web_check_credit_usage",
             credits_used=0,
@@ -2489,6 +3102,7 @@ async def web_check_credit_usage() -> dict:
         "total_accounts": len(slots),
         "total_remaining_credits": total_remaining,
         "accounts": entries,
+        "server_diagnostics": diagnostics,
     }
     if not any_succeeded:
         out["isError"] = True

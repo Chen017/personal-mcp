@@ -49,7 +49,9 @@ echo "==> [2/6] Syncing repository into ${INSTALL_DIR} (user: ${RUN_USER})..."
 $SUDO mkdir -p "$INSTALL_DIR"
 $SUDO chown -R "$RUN_USER:$RUN_USER" "$INSTALL_DIR"
 
-if [ -d "${INSTALL_DIR}/.git" ]; then
+if [ "${SKIP_GIT_SYNC:-0}" = "1" ] && [ -d "${INSTALL_DIR}/.git" ]; then
+    echo "    SKIP_GIT_SYNC=1 set; using existing checkout at ${INSTALL_DIR}."
+elif [ -d "${INSTALL_DIR}/.git" ]; then
     run_as_user git -C "$INSTALL_DIR" fetch origin "$BRANCH"
     run_as_user git -C "$INSTALL_DIR" checkout "$BRANCH"
     run_as_user git -C "$INSTALL_DIR" pull --ff-only origin "$BRANCH"
@@ -89,22 +91,29 @@ if [ ! -f "$ENV_FILE" ]; then
     sed -i "s|replace_with_64_hex_chars_1|${SECRET_NOTES}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_2|${SECRET_GITHUB}|g" "$ENV_FILE"
 
+    escape_sed_repl() {
+        printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+    }
+
     if [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -r /dev/tty ]; then
         printf "Enter your GitHub username (GITHUB_DEFAULT_OWNER, leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_OWNER < /dev/tty || true
         if [ -n "${INPUT_OWNER:-}" ]; then
-            sed -i "s|^GITHUB_DEFAULT_OWNER=.*|GITHUB_DEFAULT_OWNER=${INPUT_OWNER}|" "$ENV_FILE"
-            sed -i "s|^GITHUB_ALLOWED_WRITE_OWNERS=.*|GITHUB_ALLOWED_WRITE_OWNERS=${INPUT_OWNER}|" "$ENV_FILE"
+            ESC_OWNER="$(escape_sed_repl "$INPUT_OWNER")"
+            sed -i "s|^GITHUB_DEFAULT_OWNER=.*|GITHUB_DEFAULT_OWNER=${ESC_OWNER}|" "$ENV_FILE"
+            sed -i "s|^GITHUB_ALLOWED_WRITE_OWNERS=.*|GITHUB_ALLOWED_WRITE_OWNERS=${ESC_OWNER}|" "$ENV_FILE"
         fi
         printf "Enter FIRECRAWL_API_KEY (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_FC < /dev/tty || true
         if [ -n "${INPUT_FC:-}" ]; then
-            sed -i "s|^FIRECRAWL_API_KEY=.*|FIRECRAWL_API_KEY=${INPUT_FC}|" "$ENV_FILE"
+            ESC_FC="$(escape_sed_repl "$INPUT_FC")"
+            sed -i "s|^FIRECRAWL_API_KEY=.*|FIRECRAWL_API_KEY=${ESC_FC}|" "$ENV_FILE"
         fi
         printf "Enter GITHUB_PAT (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_GH < /dev/tty || true
         if [ -n "${INPUT_GH:-}" ]; then
-            sed -i "s|^GITHUB_PAT=.*|GITHUB_PAT=${INPUT_GH}|" "$ENV_FILE"
+            ESC_GH="$(escape_sed_repl "$INPUT_GH")"
+            sed -i "s|^GITHUB_PAT=.*|GITHUB_PAT=${ESC_GH}|" "$ENV_FILE"
         fi
     fi
     chmod 600 "$ENV_FILE"
@@ -163,6 +172,7 @@ SECRET_NOTES_VAL="$(get_env_val SECRET_PATH_NOTES)"
 SECRET_GITHUB_VAL="$(get_env_val SECRET_PATH_GITHUB)"
 INTERNAL_TOKEN_VAL="$(get_env_val NOTES_INTERNAL_TOKEN)"
 FC_VAL="$(get_env_val FIRECRAWL_API_KEY)"
+FC_MULTI_VAL="$(get_env_val FIRECRAWL_API_KEYS)"
 GH_VAL="$(get_env_val GITHUB_PAT)"
 OWNER_VAL="$(get_env_val GITHUB_DEFAULT_OWNER)"
 
@@ -173,7 +183,11 @@ echo "======================================================================"
 echo "1) Service status:"
 echo "   sudo systemctl status mcp-notes-web mcp-github"
 echo ""
-if [[ "$FC_VAL" == *"xxxx"* || "$GH_VAL" == *"xxxx"* || "$OWNER_VAL" == "your-github-username" ]]; then
+NEEDS_FC=0
+if [ -z "$FC_MULTI_VAL" ] && [[ "$FC_VAL" == *"xxxx"* || -z "$FC_VAL" ]]; then
+    NEEDS_FC=1
+fi
+if [ "$NEEDS_FC" = "1" ] || [[ "$GH_VAL" == *"xxxx"* || "$OWNER_VAL" == "your-github-username" ]]; then
     echo "2) IMPORTANT - Fill remaining placeholders in ${ENV_FILE}, then restart:"
     echo "   nano ${ENV_FILE}"
     echo "   sudo systemctl restart mcp-notes-web mcp-github"

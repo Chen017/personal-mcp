@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -39,6 +39,36 @@ _TRACKING_QUERY_KEYS = {
 }
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_LOW_QUALITY_SCRAPE_RE = re.compile(
+    r"(?:cloudflare|just a moment|attention required|checking your browser|"
+    r"verify you are human|enable javascript|javascript is required|"
+    r"please enable cookies|access denied|403 forbidden|captcha|"
+    r"bot protection|perimeterx|ddos-guard)",
+    re.IGNORECASE,
+)
+
+
+def encode_github_path(path: str) -> str:
+    """Percent-encode a GitHub repo file path while keeping '/' directory separators."""
+    return quote(path.strip().lstrip("/"), safe="/")
+
+
+def encode_github_segment(value: str) -> str:
+    """Percent-encode a single GitHub REST path segment (including '/' -> '%2F')."""
+    return quote(value.strip(), safe="")
+
+
+def detect_low_quality_scrape(markdown: str) -> str | None:
+    """Return a quality warning if scraped markdown is empty or looks like an anti-bot/JS shell."""
+    stripped = (markdown or "").strip()
+    if not stripped:
+        return "Empty page content returned; page may require JavaScript rendering (try wait_for_ms) or be blocked."
+    if len(stripped) < 400 and _LOW_QUALITY_SCRAPE_RE.search(stripped):
+        return (
+            "Scraped content looks like an anti-bot challenge, login wall, or JS placeholder; "
+            "not cached locally. Try retrying with wait_for_ms=3000 or check access."
+        )
+    return None
 
 
 def normalize_cache_url(url: str) -> str:
