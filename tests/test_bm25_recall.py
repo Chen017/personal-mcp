@@ -1670,7 +1670,7 @@ async def test_firecrawl_credit_usage_precision_and_optional_remaining(monkeypat
             # 4) Remaining-credits probe failure degrades silently without failing the tool call
             credit_probe_should_fail = True
             r_map_degraded = _parse_tool_payload(
-                await client.call_tool("web_map", {"url": "https://est-map.example.com"})
+                await client.call_tool("web_map", {"url": "https://degraded-map.example.com"})
             )
             assert r_map_degraded["credit_usage"]["credits_used"] == 1
             assert "slot_remaining_credits" not in r_map_degraded["credit_usage"]
