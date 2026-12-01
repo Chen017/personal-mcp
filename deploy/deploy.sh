@@ -179,27 +179,39 @@ if [[ "$FC_VAL" == *"xxxx"* || "$GH_VAL" == *"xxxx"* || "$OWNER_VAL" == "your-gi
     echo "   sudo systemctl restart mcp-notes-web mcp-github"
     echo ""
 fi
-echo "3) Optional SiYuan Share php-site/config.php (add inside return [...]; and restart container):"
-echo "   'mcp_internal_token' => '${INTERNAL_TOKEN_VAL}',"
-echo "   'mcp_internal_user_id' => 1,"
-echo ""
-echo "4) Gemini Custom Apps URLs (replace mcp.example.com with your domain):"
-echo "   - Personal Notes Web: https://mcp.example.com/${SECRET_NOTES_VAL}/mcp"
-echo "   - GitHub Personal:    https://mcp.example.com/${SECRET_GITHUB_VAL}/mcp"
-echo ""
-if command -v caddy >/dev/null 2>&1; then
-    echo "5) Detected Caddy — ready-to-use Caddyfile snippet:"
-    echo "----------------------------------------------------------------------"
-    sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
-        -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
-        "${INSTALL_DIR}/deploy/caddy/Caddyfile.example"
-elif command -v nginx >/dev/null 2>&1; then
-    echo "5) Detected Nginx — ready-to-use server block:"
-    echo "----------------------------------------------------------------------"
-    sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
-        -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
-        "${INSTALL_DIR}/deploy/nginx/mcp.example.com.conf"
+SHOW_SECRETS=0
+if [ "${PRINT_SECRETS:-0}" = "1" ] && [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -z "${CI:-}" ]; then
+    SHOW_SECRETS=1
+elif [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -z "${CI:-}" ] && [ -t 1 ]; then
+    SHOW_SECRETS=1
+fi
+
+if [ "$SHOW_SECRETS" = "1" ]; then
+    echo "3) Optional SiYuan Share php-site/config.php (add inside return [...]; and restart container):"
+    echo "   'mcp_internal_token' => '${INTERNAL_TOKEN_VAL}',"
+    echo "   'mcp_internal_user_id' => 1,"
+    echo ""
+    echo "4) Gemini Custom Apps URLs (replace mcp.example.com with your domain):"
+    echo "   - Personal Notes Web: https://mcp.example.com/${SECRET_NOTES_VAL}/mcp"
+    echo "   - GitHub Personal:    https://mcp.example.com/${SECRET_GITHUB_VAL}/mcp"
+    echo ""
+    if command -v caddy >/dev/null 2>&1; then
+        echo "5) Detected Caddy — ready-to-use Caddyfile snippet:"
+        echo "----------------------------------------------------------------------"
+        sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
+            -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            "${INSTALL_DIR}/deploy/caddy/Caddyfile.example"
+    elif command -v nginx >/dev/null 2>&1; then
+        echo "5) Detected Nginx — ready-to-use server block:"
+        echo "----------------------------------------------------------------------"
+        sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
+            -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            "${INSTALL_DIR}/deploy/nginx/mcp.example.com.conf"
+    else
+        echo "5) Reverse proxy templates are located under ${INSTALL_DIR}/deploy/{nginx,caddy}/"
+    fi
 else
-    echo "5) Reverse proxy templates are located under ${INSTALL_DIR}/deploy/{nginx,caddy}/"
+    echo "3) Secrets & capability URLs are stored in ${ENV_FILE} (redacted in non-interactive/CI output)."
+    echo "4) Reverse proxy templates are located under ${INSTALL_DIR}/deploy/{nginx,caddy}/"
 fi
 echo "======================================================================"
