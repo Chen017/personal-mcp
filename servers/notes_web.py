@@ -46,7 +46,7 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
    - `web_search` runs lightweight Firecrawl v2 snippet search (titles/URLs/snippets only, no auto-scraping, clamped to <= 10 results = 2 credits, repeat queries cached locally) for second-opinion verification, time-filtered lookups, and finding primary sources before selectively calling `web_scrape`.
    - `web_scrape` and `web_scrape_pdf` cache full Markdown locally in memory (TTL ~30 min) and support `offset` pagination + `find_keyword` jumping at zero extra Firecrawl credits.
    - Multi-page tools (`web_crawl`, `web_batch_scrape`, `web_extract_structured`) use soft confirmation thresholds (`confirm_large=True` to proceed on large batches).
-   - All Firecrawl `web_*` tools return a structured `credit_usage` object (`tool`, `credits_used`, `scope`, `precision`, `cached`) so you can append a brief per-tool credit breakdown at the end of your reply whenever Firecrawl tools were used.
+   - All Firecrawl `web_*` tools return a structured `credit_usage` object (`tool`, `credits_used`, `scope`, `precision`, `cached`, plus a server-computed `burst_summary` with `burst_seq`, `burst_total_credits`, and `burst_breakdown`) so you can report the exact server-counted credit total from the highest `burst_seq` call at the end of your reply.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
@@ -108,6 +108,10 @@ def _firecrawl_include_remaining_credits() -> bool:
         "yes",
         "on",
     }
+
+
+def _firecrawl_burst_gap_seconds() -> float:
+    return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "45")))
 
 
 def _parse_firecrawl_api_keys() -> list[str]:
@@ -298,14 +302,147 @@ class _FirecrawlKeyPool:
 _firecrawl_pool = _FirecrawlKeyPool()
 
 
+@dataclass
+class _BurstEntry:
+    tool: str
+    credits_used: int | float | None
+    scope: str
+    precision: str
+    cached: bool
+    job_id: str
+    is_error: bool
+
+
+class _FirecrawlBurstLedger:
+    """In-memory idle-gap burst accumulator so Gemini can copy exact server-counted credit totals."""
+
+    def __init__(self) -> None:
+        self._last_ts: float | None = None
+        self._entries: list[_BurstEntry] = []
+        self._seq: int = 0
+
+    def reset(self) -> None:
+        self._last_ts = None
+        self._entries = []
+        self._seq = 0
+
+    def record(
+        self,
+        *,
+        tool: str,
+        credits_used: int | float | None,
+        scope: str,
+        precision: str,
+        cached: bool,
+        job_id: str,
+        is_error: bool,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else now
+        if self._last_ts is not None and (ts - self._last_ts) > _firecrawl_burst_gap_seconds():
+            self._entries = []
+            self._seq = 0
+        self._last_ts = ts
+        self._seq += 1
+
+        entry = _BurstEntry(
+            tool=tool,
+            credits_used=credits_used,
+            scope=scope,
+            precision=precision,
+            cached=cached,
+            job_id=job_id,
+            is_error=is_error,
+        )
+        updated_existing = False
+        if job_id and scope in {"job_total", "pending_finalization"}:
+            for i, prev in enumerate(self._entries):
+                if prev.job_id == job_id and prev.scope in {"job_total", "pending_finalization"}:
+                    self._entries[i] = entry
+                    updated_existing = True
+                    break
+        if not updated_existing:
+            self._entries.append(entry)
+
+        total: int | float = 0
+        has_estimated = False
+        has_pending_or_unknown = False
+        buckets: OrderedDict[str, list[Any]] = OrderedDict()
+
+        for e in self._entries:
+            if e.precision == "estimated":
+                has_estimated = True
+            if e.precision in {"pending", "unknown"}:
+                has_pending_or_unknown = True
+
+            if e.cached:
+                label = f"{e.tool} [cached]"
+                known = True
+                amt: int | float = 0
+            elif e.is_error:
+                label = f"{e.tool} [error/unbilled]"
+                known = True
+                amt = 0
+            elif e.precision == "pending":
+                label = f"{e.tool} [pending]"
+                known = False
+                amt = 0
+            elif e.precision == "unknown":
+                label = f"{e.tool} [unknown]"
+                known = False
+                amt = 0
+            elif e.credits_used == 0:
+                label = f"{e.tool} [0/unbilled]"
+                known = True
+                amt = 0
+            else:
+                label = e.tool
+                known = e.credits_used is not None
+                amt = e.credits_used if isinstance(e.credits_used, (int, float)) else 0
+
+            if known:
+                total += amt
+            if label not in buckets:
+                buckets[label] = [0, 0, known]
+            buckets[label][0] += 1
+            buckets[label][1] += amt
+
+        parts: list[str] = []
+        for label, (count, subtotal, known) in buckets.items():
+            if isinstance(subtotal, float) and subtotal.is_integer():
+                subtotal = int(subtotal)
+            if known:
+                if count > 1:
+                    parts.append(f"{label} ×{count}: {subtotal}")
+                else:
+                    parts.append(f"{label}: {subtotal}")
+            else:
+                parts.append(f"{label} ×{count}" if count > 1 else label)
+
+        if isinstance(total, float) and total.is_integer():
+            total = int(total)
+
+        return {
+            "burst_seq": self._seq,
+            "burst_total_credits": total,
+            "burst_estimated": has_estimated,
+            "burst_pending_or_unknown": has_pending_or_unknown,
+            "burst_breakdown": " + ".join(parts),
+        }
+
+
+_firecrawl_burst_ledger = _FirecrawlBurstLedger()
+
+
 def clear_web_cache() -> None:
     """Clear the in-memory Firecrawl markdown cache."""
     _web_cache.clear()
 
 
 def reset_firecrawl_key_pool() -> None:
-    """Reset in-memory Firecrawl key pool state, cooldowns, and job affinity."""
+    """Reset in-memory Firecrawl key pool state, cooldowns, job affinity, and burst ledger."""
     _firecrawl_pool.reset()
+    _firecrawl_burst_ledger.reset()
 
 
 def set_test_transports(
@@ -835,7 +972,7 @@ async def _attach_credit_usage(
     if fetch_remaining and not cached and slot_idx is not None and _firecrawl_include_remaining_credits():
         remaining = await _fetch_slot_remaining_credits(slot_idx)
     out = dict(payload)
-    out["credit_usage"] = _build_credit_usage(
+    usage = _build_credit_usage(
         tool=tool,
         credits_used=credits_used,
         scope=scope,
@@ -846,6 +983,17 @@ async def _attach_credit_usage(
         detail=detail,
         slot_remaining_credits=remaining,
     )
+    if tool != "web_check_credit_usage":
+        usage["burst_summary"] = _firecrawl_burst_ledger.record(
+            tool=tool,
+            credits_used=credits_used,
+            scope=scope,
+            precision=precision,
+            cached=cached,
+            job_id=job_id,
+            is_error=bool(payload.get("isError")),
+        )
+    out["credit_usage"] = usage
     return out
 
 
@@ -1098,7 +1246,7 @@ async def web_search(
     }
     _set_cached_payload("search", clean_query.lower(), variant, dict(response_body))
     exact = _extract_fc_credits(res)
-    estimated = ((clamped_limit + 9) // 10) * 2
+    estimated = 0 if len(results) == 0 else ((clamped_limit + 9) // 10) * 2
     return await _attach_credit_usage(
         response_body,
         tool="web_search",

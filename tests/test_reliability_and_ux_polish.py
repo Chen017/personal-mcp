@@ -596,3 +596,98 @@ async def test_github_reliability_ux_and_cross_repo_search(monkeypatch: pytest.M
             assert "gh_search_my_issues_and_prs" in bm25_cross[:3]
     finally:
         github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_burst_ledger_accuracy_dedup_and_idle_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-burst-test-key")
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2")
+    monkeypatch.setenv("FIRECRAWL_BURST_GAP_SECONDS", "45")
+
+    def fc_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if request.method == "POST" and request.url.path == "/v2/search":
+            q = payload.get("query", "")
+            if q == "empty-query":
+                return httpx.Response(200, json={"success": True, "data": []})
+            return httpx.Response(
+                200,
+                json={"success": True, "creditsUsed": 2, "data": [{"url": f"https://example.com/{q}", "title": q}]},
+            )
+        if request.method == "POST" and request.url.path == "/v2/scrape":
+            return httpx.Response(403, text="blocked")
+        if request.method == "GET" and request.url.path == "/v2/team/credit-usage":
+            return httpx.Response(200, json={"success": True, "data": {"remainingCredits": 999}})
+        return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 5 billable searches + 1 empty search (0 credits) + 1 cached search + 1 blocked scrape
+            for i in range(1, 6):
+                await client.call_tool("web_search", {"query": f"q{i}"})
+            empty_res = _parse_payload(await client.call_tool("web_search", {"query": "empty-query"}))
+            assert empty_res["credit_usage"]["credits_used"] == 0
+            await client.call_tool("web_search", {"query": "q1"})  # cache hit
+            last_res = _parse_payload(await client.call_tool("web_scrape", {"url": "https://blocked.example.com"}))
+
+            bs = last_res["credit_usage"]["burst_summary"]
+            assert bs["burst_seq"] == 8
+            assert bs["burst_total_credits"] == 10
+            assert "web_search ×5: 10" in bs["burst_breakdown"]
+            assert "web_search [0/unbilled]: 0" in bs["burst_breakdown"]
+            assert "web_search [cached]: 0" in bs["burst_breakdown"]
+            assert "web_scrape [error/unbilled]: 0" in bs["burst_breakdown"]
+
+            # web_check_credit_usage must not attach or mutate burst_summary
+            chk = _parse_payload(
+                await client.call_tool("call_tool", {"name": "web_check_credit_usage", "arguments": {}})
+            )
+            assert "burst_summary" not in chk["credit_usage"]
+
+        # Direct ledger tests: job_id deduplication and idle-gap reset
+        notes_web._firecrawl_burst_ledger.reset()
+        s1 = notes_web._firecrawl_burst_ledger.record(
+            tool="web_crawl_status",
+            credits_used=None,
+            scope="pending_finalization",
+            precision="pending",
+            cached=False,
+            job_id="job_9",
+            is_error=False,
+            now=100.0,
+        )
+        assert s1["burst_seq"] == 1
+        assert s1["burst_pending_or_unknown"] is True
+
+        s2 = notes_web._firecrawl_burst_ledger.record(
+            tool="web_crawl_status",
+            credits_used=6,
+            scope="job_total",
+            precision="exact",
+            cached=False,
+            job_id="job_9",
+            is_error=False,
+            now=110.0,
+        )
+        assert s2["burst_seq"] == 2
+        assert s2["burst_total_credits"] == 6
+        assert s2["burst_pending_or_unknown"] is False
+
+        # Idle gap > 45s resets the burst
+        s3 = notes_web._firecrawl_burst_ledger.record(
+            tool="web_search",
+            credits_used=2,
+            scope="this_call",
+            precision="exact",
+            cached=False,
+            job_id="",
+            is_error=False,
+            now=200.0,
+        )
+        assert s3["burst_seq"] == 1
+        assert s3["burst_total_credits"] == 2
+        assert s3["burst_breakdown"] == "web_search: 2"
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)
