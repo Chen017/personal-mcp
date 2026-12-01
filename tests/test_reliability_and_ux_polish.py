@@ -1022,13 +1022,25 @@ async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.Monkey
     monkeypatch.setenv("GITHUB_RATE_LIMIT_WARN_THRESHOLD", "100")
 
     rate_remaining = "25"
+    search_remaining = "27"
     seen_raw_paths: list[str] = []
     search_queries: list[str] = []
 
     def gh_handler(request: httpx.Request) -> httpx.Response:
         raw_path = request.url.raw_path.decode("ascii")
         seen_raw_paths.append(f"{request.method} {raw_path}")
-        headers = {"X-RateLimit-Remaining": rate_remaining, "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": "999999"}
+        headers = {
+            "X-RateLimit-Remaining": rate_remaining,
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Resource": "core",
+            "X-RateLimit-Reset": "999999",
+        }
+        search_headers = {
+            "X-RateLimit-Remaining": search_remaining,
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Resource": "search",
+            "X-RateLimit-Reset": "999999",
+        }
         path = request.url.path
 
         if request.method == "GET" and raw_path.startswith("/repos/alice/app/git/trees/feat%2Fmy-branch"):
@@ -1105,7 +1117,7 @@ async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.Monkey
             return httpx.Response(302, headers={**headers, "Location": "https://codeload.github.com/zip-slash"})
         if request.method == "GET" and path == "/search/issues":
             search_queries.append(request.url.params.get("q", ""))
-            return httpx.Response(200, headers=headers, json={"total_count": 0, "items": []})
+            return httpx.Response(200, headers=search_headers, json={"total_count": 0, "items": []})
         if request.method == "GET" and path == "/repos/alice/app/pulls/9":
             return httpx.Response(
                 200,
@@ -1205,6 +1217,7 @@ async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.Monkey
                 )
             )
             assert commits["commits"][0]["message"] == ""
+            assert commits["commits"][0]["short_sha"] == "c1"
             assert "rate_limit_warning" not in commits
 
             diff0 = _parse_payload(
@@ -1263,13 +1276,36 @@ async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.Monkey
             )
             assert "-o app-feat-my-branch.zip" in dl["curl_cmd"]
 
-            # 4) Cross-repo search respects explicit repo:/involves: without forcing author:
-            await client.call_tool(
-                "call_tool",
-                {"name": "gh_search_my_issues_and_prs", "arguments": {"query": "repo:alice/app involves:bob"}},
+            # 4) Cross-repo search respects explicit repo:/involves: and scales rate_limit_warning per bucket
+            search_res_ok = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_search_my_issues_and_prs", "arguments": {"query": "repo:alice/app involves:bob"}},
+                )
             )
             assert "author:alice" not in search_queries[-1]
             assert "repo:alice/app involves:bob" in search_queries[-1]
+            assert "rate_limit_warning" not in search_res_ok
+
+            search_remaining = "5"
+            search_res_low = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_search_my_issues_and_prs", "arguments": {"query": "repo:alice/app involves:bob"}},
+                )
+            )
+            assert "rate_limit_warning" in search_res_low
+            assert "(search)" in search_res_low["rate_limit_warning"]
+            assert "5/30" in search_res_low["rate_limit_warning"]
+
+            # Core bucket must stay unaffected after a low search bucket response
+            core_after_search = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_list_commits", "arguments": {"owner": "alice", "repo": "app", "limit": 1}},
+                )
+            )
+            assert "rate_limit_warning" not in core_after_search
 
             # 5) Cancelling patches abort instead of making an empty commit
             noop_patch = _parse_payload(

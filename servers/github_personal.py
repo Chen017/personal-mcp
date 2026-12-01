@@ -6,6 +6,7 @@ import difflib
 import os
 import re
 import shlex
+from contextvars import ContextVar
 from typing import Literal
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
@@ -126,7 +127,11 @@ mcp = FastMCP(
 
 _loop_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, httpx.AsyncClient]] = WeakKeyDictionary()
 _test_transport: httpx.AsyncBaseTransport | None = None
-_last_rate_limit: dict[str, int | None] = {"remaining": None, "limit": None, "reset": None}
+_last_rate_limit_by_resource: dict[str, dict[str, int | str | None]] = {}
+_request_rate_limit: ContextVar[dict[str, int | str | None] | None] = ContextVar(
+    "_request_rate_limit",
+    default=None,
+)
 
 
 def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
@@ -134,13 +139,22 @@ def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     global _test_transport
     _test_transport = transport
     _loop_clients.clear()
-    _last_rate_limit["remaining"] = None
-    _last_rate_limit["limit"] = None
-    _last_rate_limit["reset"] = None
+    _last_rate_limit_by_resource.clear()
+    _request_rate_limit.set(None)
 
 
 def _gh_rate_limit_warn_threshold() -> int:
     return max(0, int(os.getenv("GITHUB_RATE_LIMIT_WARN_THRESHOLD", "100")))
+
+
+def _effective_rate_limit_threshold(limit: int | None) -> int:
+    """Scale warning threshold to the API bucket size (e.g. 100/5000 for core, <=6/30 for search)."""
+    thresh = _gh_rate_limit_warn_threshold()
+    if thresh <= 0:
+        return 0
+    if limit is not None and limit > 0:
+        return min(thresh, max(1, limit // 5))
+    return thresh
 
 
 def _encode_ref_path(ref: str) -> str:
@@ -153,24 +167,40 @@ def _record_rate_limit_headers(resp: httpx.Response) -> None:
     rst = resp.headers.get("X-RateLimit-Reset")
     if rem is None:
         return
+    raw_res = (resp.headers.get("X-RateLimit-Resource") or "").strip().lower()
+    if not raw_res:
+        is_search = resp.request is not None and resp.request.url.path.startswith("/search/")
+        raw_res = "search" if is_search else "core"
     try:
-        _last_rate_limit["remaining"] = int(rem)
-        _last_rate_limit["limit"] = int(lim) if lim is not None else None
-        _last_rate_limit["reset"] = int(rst) if rst is not None else None
+        snap: dict[str, int | str | None] = {
+            "remaining": int(rem),
+            "limit": int(lim) if lim is not None else None,
+            "reset": int(rst) if rst is not None else None,
+            "resource": raw_res,
+        }
+        _request_rate_limit.set(snap)
+        _last_rate_limit_by_resource[raw_res] = snap
     except ValueError:
         pass
 
 
-def _with_rate_limit_warning(out: dict) -> dict:
-    rem = _last_rate_limit.get("remaining")
-    thresh = _gh_rate_limit_warn_threshold()
-    if rem is not None and thresh > 0 and rem <= thresh:
-        lim = _last_rate_limit.get("limit")
-        rst = _last_rate_limit.get("reset")
+def _with_rate_limit_warning(out: dict, *, resource: str = "core") -> dict:
+    snap = _request_rate_limit.get()
+    if snap is None or snap.get("resource") != resource:
+        snap = _last_rate_limit_by_resource.get(resource)
+    if not snap:
+        return out
+    rem = snap.get("remaining")
+    lim = snap.get("limit")
+    eff_thresh = _effective_rate_limit_threshold(lim if isinstance(lim, int) else None)
+    if isinstance(rem, int) and eff_thresh > 0 and rem <= eff_thresh:
+        rst = snap.get("reset")
         cap = f"/{lim}" if lim is not None else ""
         rst_part = f", reset={rst}" if rst is not None else ""
+        bucket = str(snap.get("resource") or resource or "core")
+        bucket_part = f" ({bucket})" if bucket != "core" else ""
         res = dict(out)
-        res["rate_limit_warning"] = f"GitHub API rate limit low: {rem}{cap} remaining{rst_part}."
+        res["rate_limit_warning"] = f"GitHub API{bucket_part} rate limit low: {rem}{cap} remaining{rst_part}."
         return res
     return out
 
@@ -773,7 +803,8 @@ async def gh_search_code(query: str, repo: str = "", limit: int = 15) -> dict:
                 }
             )
         return _with_rate_limit_warning(
-            {"query": q, "total_count": data.get("total_count", len(items)), "items": items}
+            {"query": q, "total_count": data.get("total_count", len(items)), "items": items},
+            resource="search",
         )
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
@@ -1478,6 +1509,7 @@ async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", 
         commits = [
             {
                 "sha": c["sha"],
+                "short_sha": c["sha"][:7],
                 "message": ((c["commit"].get("message") or "").splitlines() or [""])[0],
                 "author": (c["commit"].get("author") or {}).get("name", ""),
                 "date": (c["commit"].get("author") or {}).get("date", ""),
@@ -1492,7 +1524,7 @@ async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", 
 
 @mcp.tool(annotations={"title": "Get Commit Diff", **READ_ANNOTATIONS})
 async def gh_get_commit_diff(owner: str, repo: str, sha: str, max_chars: int | None = None) -> dict:
-    """Get changed files and truncated patches for a specific commit SHA.
+    """Get changed files and truncated patches for a specific commit SHA or ref (accepts full/short SHA, branch name such as 'main', or 'HEAD').
     Keywords: github commit diff patch changes inspect.
     """
     try:
@@ -2030,7 +2062,8 @@ async def gh_search_my_issues_and_prs(
                 "total_count": data.get("total_count", len(items)),
                 "count": len(items),
                 "items": items,
-            }
+            },
+            resource="search",
         )
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
