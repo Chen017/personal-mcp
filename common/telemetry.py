@@ -121,15 +121,13 @@ def _percentile(sorted_vals: list[float], p: float) -> float:
 
 
 class TelemetryStore:
-    """SQLite WAL backed telemetry, security audit, and control state store."""
+    """SQLite WAL backed telemetry and activity log store."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._write_count = 0
-        self._kill_cache_value: bool | None = None
-        self._kill_cache_expires: float = 0.0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -172,30 +170,8 @@ class TelemetryStore:
                 CREATE INDEX IF NOT EXISTS idx_events_status_ts ON events(status, ts);
                 CREATE INDEX IF NOT EXISTS idx_events_tool_ts ON events(tool_name, ts);
 
-                CREATE TABLE IF NOT EXISTS alerts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ts REAL NOT NULL,
-                    event_id INTEGER,
-                    service TEXT NOT NULL,
-                    alert_type TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    detail TEXT NOT NULL,
-                    client_ip TEXT NOT NULL DEFAULT '',
-                    client_info TEXT NOT NULL DEFAULT '',
-                    delivery_status TEXT NOT NULL DEFAULT 'pending',
-                    delivery_provider TEXT NOT NULL DEFAULT '',
-                    delivery_error TEXT NOT NULL DEFAULT ''
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts);
-                CREATE INDEX IF NOT EXISTS idx_alerts_type_ts ON alerts(service, alert_type, ts);
-
-                CREATE TABLE IF NOT EXISTS control_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                );
+                DROP TABLE IF EXISTS alerts;
+                DROP TABLE IF EXISTS control_state;
                 """
             )
             self._conn.commit()
@@ -210,7 +186,6 @@ class TelemetryStore:
         cutoff = time.time() - days * 86400
         with self._lock:
             self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
-            self._conn.execute("DELETE FROM alerts WHERE ts < ?", (cutoff,))
             row = self._conn.execute("SELECT COUNT(*) AS cnt FROM events").fetchone()
             total = int(row["cnt"]) if row else 0
             if total > cap:
@@ -289,142 +264,6 @@ class TelemetryStore:
                 self.prune()
             return event_id
 
-    def mark_event_alert(self, event_id: int) -> None:
-        if event_id <= 0:
-            return
-        with self._lock:
-            self._conn.execute("UPDATE events SET status = 'alert' WHERE id = ? AND status = 'ok'", (event_id,))
-            self._conn.commit()
-
-    def record_alert(
-        self,
-        *,
-        event_id: int | None = None,
-        service: str,
-        alert_type: str,
-        severity: str = "warning",
-        title: str,
-        detail: str,
-        client_ip: str = "",
-        client_info: str = "",
-        delivery_status: str = "pending",
-        delivery_provider: str = "",
-        delivery_error: str = "",
-        ts: float | None = None,
-    ) -> int:
-        now = time.time() if ts is None else ts
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                INSERT INTO alerts (
-                    ts, event_id, service, alert_type, severity, title, detail,
-                    client_ip, client_info, delivery_status, delivery_provider, delivery_error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    now,
-                    event_id,
-                    service,
-                    alert_type,
-                    severity,
-                    title[:200],
-                    detail[:1000],
-                    client_ip[:128],
-                    client_info[:256],
-                    delivery_status,
-                    delivery_provider,
-                    delivery_error[:500],
-                ),
-            )
-            if event_id:
-                self._conn.execute("UPDATE events SET status = 'alert' WHERE id = ? AND status = 'ok'", (event_id,))
-            self._conn.commit()
-            return int(cur.lastrowid or 0)
-
-    def update_alert_delivery(
-        self,
-        alert_id: int,
-        *,
-        delivery_status: str,
-        delivery_provider: str = "",
-        delivery_error: str = "",
-    ) -> None:
-        if alert_id <= 0:
-            return
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE alerts
-                SET delivery_status = ?, delivery_provider = ?, delivery_error = ?
-                WHERE id = ?
-                """,
-                (delivery_status, delivery_provider, delivery_error[:500], alert_id),
-            )
-            self._conn.commit()
-
-    def get_last_alert_time(self, service: str, alert_type: str) -> float | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT ts FROM alerts WHERE service = ? AND alert_type = ? ORDER BY ts DESC LIMIT 1",
-                (service, alert_type),
-            ).fetchone()
-            return float(row["ts"]) if row else None
-
-    def count_recent_requests(self, service: str, window_sec: float = 60.0, now: float | None = None) -> int:
-        cutoff = (time.time() if now is None else now) - window_sec
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM events WHERE service = ? AND ts >= ?",
-                (service, cutoff),
-            ).fetchone()
-            return int(row["cnt"]) if row else 0
-
-    def get_kill_switch(self) -> dict[str, Any]:
-        with self._lock:
-            row = self._conn.execute("SELECT value, updated_at FROM control_state WHERE key = 'kill_switch'").fetchone()
-            if not row:
-                return {"active": False, "reason": "", "updated_at": None}
-            try:
-                payload = json.loads(row["value"])
-                return {
-                    "active": bool(payload.get("active", False)),
-                    "reason": str(payload.get("reason", "")),
-                    "updated_at": float(row["updated_at"]),
-                }
-            except Exception:
-                return {
-                    "active": row["value"] == "1",
-                    "reason": "",
-                    "updated_at": float(row["updated_at"]),
-                }
-
-    def set_kill_switch(self, active: bool, reason: str = "") -> dict[str, Any]:
-        now = time.time()
-        payload = json.dumps({"active": bool(active), "reason": reason.strip()}, ensure_ascii=False)
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO control_state (key, value, updated_at)
-                VALUES ('kill_switch', ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (payload, now),
-            )
-            self._conn.commit()
-            self._kill_cache_value = bool(active)
-            self._kill_cache_expires = time.monotonic() + 1.0
-        return {"active": bool(active), "reason": reason.strip(), "updated_at": now}
-
-    def is_kill_switch_active(self, cache_ttl_sec: float = 1.0) -> bool:
-        mono = time.monotonic()
-        if self._kill_cache_value is not None and mono < self._kill_cache_expires:
-            return self._kill_cache_value
-        state = self.get_kill_switch()
-        active = bool(state.get("active", False))
-        self._kill_cache_value = active
-        self._kill_cache_expires = mono + max(0.05, cache_ttl_sec)
-        return active
-
     def get_overview(self, range_key: str = "24h", service: str = "all", now: float | None = None) -> dict[str, Any]:
         if range_key not in _RANGE_CONFIG:
             range_key = "24h"
@@ -433,18 +272,12 @@ class TelemetryStore:
         start_ts = end_ts - window_sec
         bucket_sec = window_sec / bucket_count
 
-        where_clauses = ["ts >= ?", "ts <= ?"]
+        where_clauses = ["ts >= ?", "ts <= ?", "service IN ('notes_web', 'github')"]
         params: list[Any] = [start_ts, end_ts]
         if service in {"notes_web", "github"}:
             where_clauses.append("service = ?")
             params.append(service)
         where_sql = " AND ".join(where_clauses)
-
-        alert_where = ["ts >= ?", "ts <= ?"]
-        alert_params: list[Any] = [start_ts, end_ts]
-        if service in {"notes_web", "github"}:
-            alert_where.append("service = ?")
-            alert_params.append(service)
 
         with self._lock:
             rows = self._conn.execute(
@@ -459,21 +292,14 @@ class TelemetryStore:
                 params,
             ).fetchall()
 
-            alert_row = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM alerts WHERE {' AND '.join(alert_where)}",
-                alert_params,
-            ).fetchone()
-            recent_alert = self._conn.execute(
-                f"SELECT title, alert_type, ts FROM alerts WHERE {' AND '.join(alert_where)} ORDER BY ts DESC LIMIT 1",
-                alert_params,
-            ).fetchone()
-
         bucket_calls = [0] * bucket_count
         bucket_tokens = [0] * bucket_count
         bucket_credits = [0.0] * bucket_count
         labels: list[str] = []
+        timestamps: list[float] = []
         for idx in range(bucket_count):
             b_ts = start_ts + (idx + 1) * bucket_sec
+            timestamps.append(round(b_ts, 3))
             labels.append(datetime.fromtimestamp(b_ts).strftime(label_fmt))
 
         tool_calls = 0
@@ -552,6 +378,7 @@ class TelemetryStore:
         success_rate = round((ok_requests / total_requests) * 100, 1) if total_requests > 0 else 100.0
         rpm = round(tool_calls / max(1.0, window_sec / 60.0), 2)
         bm25_share = round((bm25_calls / tool_calls) * 100, 1) if tool_calls > 0 else 0.0
+        cache_rate = round((cache_hits / tool_calls) * 100, 1) if tool_calls > 0 else 0.0
 
         dom_weight_total = sum(domain_tokens.values()) or sum(domain_calls.values())
         dom_source = domain_tokens if sum(domain_tokens.values()) > 0 else domain_calls
@@ -590,17 +417,17 @@ class TelemetryStore:
                 "p95_ms": round(_percentile(latencies, 0.95), 1),
                 "credits_used": credits_clean,
                 "cache_hits": cache_hits,
+                "cache_rate": cache_rate,
                 "est_credits_saved": est_credits_saved,
                 "est_input_tokens": est_in_tokens,
                 "est_output_tokens": est_out_tokens,
                 "est_total_tokens": total_tok,
                 "avg_tokens_per_call": round(total_tok / tool_calls) if tool_calls > 0 else 0,
-                "alert_count": int(alert_row["cnt"]) if alert_row else 0,
-                "last_alert_title": str(recent_alert["title"]) if recent_alert else "",
                 "bm25_share": bm25_share,
             },
             "series": {
                 "labels": labels,
+                "timestamps": timestamps,
                 "calls": bucket_calls,
                 "tokens": bucket_tokens,
                 "credits": [int(c) if float(c).is_integer() else round(c, 2) for c in bucket_credits],
@@ -626,7 +453,7 @@ class TelemetryStore:
         query: str = "",
     ) -> dict[str, Any]:
         clamped_limit = max(1, min(int(limit), 100))
-        where_clauses: list[str] = []
+        where_clauses: list[str] = ["e.service IN ('notes_web', 'github')"]
         params: list[Any] = []
 
         if service in {"notes_web", "github"}:
@@ -635,10 +462,8 @@ class TelemetryStore:
 
         if filter_kind == "call":
             where_clauses.append("e.rpc_method = 'tools/call'")
-        elif filter_kind == "alert":
-            where_clauses.append("(e.status = 'alert' OR EXISTS (SELECT 1 FROM alerts a WHERE a.event_id = e.id))")
         elif filter_kind == "error":
-            where_clauses.append("e.status IN ('error', 'blocked')")
+            where_clauses.append("e.status NOT IN ('ok', 'alert')")
 
         clean_q = query.strip()
         if clean_q:
@@ -649,7 +474,7 @@ class TelemetryStore:
             )
             params.extend([like, like, like, like, like, like])
 
-        base_where = " AND ".join(where_clauses) if where_clauses else "1=1"
+        base_where = " AND ".join(where_clauses)
         page_clauses = list(where_clauses)
         page_params = list(params)
 
@@ -660,14 +485,12 @@ class TelemetryStore:
             page_clauses.append("e.id < ?")
             page_params.append(int(before_id))
 
-        page_where = " AND ".join(page_clauses) if page_clauses else "1=1"
+        page_where = " AND ".join(page_clauses)
 
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT e.*,
-                       (SELECT a.alert_type FROM alerts a WHERE a.event_id = e.id ORDER BY a.id DESC LIMIT 1) AS alert_type,
-                       (SELECT a.delivery_status FROM alerts a WHERE a.event_id = e.id ORDER BY a.id DESC LIMIT 1) AS alert_delivery
+                SELECT e.*
                 FROM events e
                 WHERE {page_where}
                 ORDER BY e.id DESC
@@ -680,13 +503,17 @@ class TelemetryStore:
                 f"SELECT COUNT(*) AS cnt FROM events e WHERE {base_where}",
                 params,
             ).fetchone()
-            latest_row = self._conn.execute("SELECT MAX(id) AS max_id FROM events").fetchone()
+            latest_row = self._conn.execute(
+                "SELECT MAX(id) AS max_id FROM events WHERE service IN ('notes_web', 'github')"
+            ).fetchone()
 
         has_more = len(rows) > clamped_limit
         trimmed = rows[:clamped_limit]
 
         items: list[dict[str, Any]] = []
         for r in trimmed:
+            raw_status = str(r["status"])
+            normalized_status = "ok" if raw_status == "alert" else raw_status
             items.append(
                 {
                     "id": int(r["id"]),
@@ -697,7 +524,7 @@ class TelemetryStore:
                     "rpc_method": str(r["rpc_method"]),
                     "tool_name": str(r["tool_name"]),
                     "is_bm25": bool(r["is_bm25"]),
-                    "status": str(r["status"]),
+                    "status": normalized_status,
                     "http_status": int(r["http_status"]),
                     "latency_ms": float(r["latency_ms"]),
                     "est_input_tokens": int(r["est_input_tokens"]),
@@ -711,8 +538,6 @@ class TelemetryStore:
                     "client_version": str(r["client_version"]),
                     "args_preview": str(r["args_preview"]),
                     "error_summary": str(r["error_summary"]),
-                    "alert_type": str(r["alert_type"] or ""),
-                    "alert_delivery": str(r["alert_delivery"] or ""),
                 }
             )
 

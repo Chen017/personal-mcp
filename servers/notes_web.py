@@ -112,6 +112,7 @@ _in_flight_requests: dict[tuple[str, str, str], asyncio.Future[tuple[dict[str, A
 _interact_timers: dict[str, tuple[int | None, asyncio.Task[None]]] = {}
 _cached_git_sha: str | None = None
 _fc_quota_cache: tuple[float, dict[str, Any]] | None = None
+_siyuan_probe_cache: tuple[float, dict[str, Any]] | None = None
 
 
 def _get_git_short_sha() -> str:
@@ -700,6 +701,8 @@ def set_test_transports(
     firecrawl: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Test hook to inject mock transports without opening real sockets."""
+    global _siyuan_probe_cache
+    _siyuan_probe_cache = None
     _test_transports["notes"] = notes
     _test_transports["firecrawl"] = firecrawl
     _loop_clients.clear()
@@ -3177,40 +3180,50 @@ async def web_check_credit_usage() -> dict:
     )
 
 
-async def _probe_siyuan_backend() -> dict[str, Any]:
+async def _probe_siyuan_backend(refresh: bool = False) -> dict[str, Any]:
+    global _siyuan_probe_cache
     token = os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
     if not token:
         return {"configured": False, "ok": False, "share_count": 0, "latency_ms": None}
+    now_mono = time.monotonic()
+    if not refresh and _siyuan_probe_cache is not None:
+        cached_at, cached_val = _siyuan_probe_cache
+        if (now_mono - cached_at) < 60.0:
+            return cached_val
     started = time.monotonic()
     res = await _call_siyuan_notes("list_shares", {})
     latency_ms = round((time.monotonic() - started) * 1000.0, 1)
     if res.get("isError"):
-        return {
+        out = {
             "configured": True,
             "ok": False,
             "share_count": 0,
             "latency_ms": latency_ms,
             "error": str(res.get("error") or "SiYuan probe failed."),
         }
+        _siyuan_probe_cache = (now_mono, out)
+        return out
     shares = res.get("shares") if isinstance(res.get("shares"), list) else []
     if not shares and isinstance(res.get("items"), list):
         shares = res["items"]
     count = len(shares)
     if count == 0 and isinstance(res.get("total_returned"), int):
         count = res["total_returned"]
-    return {
+    out = {
         "configured": True,
         "ok": True,
         "share_count": count,
         "latency_ms": latency_ms,
     }
+    _siyuan_probe_cache = (now_mono, out)
+    return out
 
 
 @mcp.custom_route("/internal/status", methods=["GET"])
 async def internal_status(request: Request) -> JSONResponse:
     refresh = request.query_params.get("refresh", "") in {"1", "true", "yes"}
     pool_task = _get_cached_firecrawl_pool_status(refresh=refresh)
-    siyuan_task = _probe_siyuan_backend()
+    siyuan_task = _probe_siyuan_backend(refresh=refresh)
     pool_status, siyuan_status = await asyncio.gather(pool_task, siyuan_task)
     return JSONResponse(
         {

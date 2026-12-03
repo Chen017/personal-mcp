@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import time
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 import uvicorn
@@ -16,7 +16,6 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from common.mailer import format_alert_email, get_mailer_status, send_alert_email
 from common.telemetry import get_telemetry_store
 
 load_dotenv()
@@ -25,7 +24,9 @@ _test_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "notes_web": None,
     "github": None,
 }
-_BG_MAIL_TASKS: set[asyncio.Task[Any]] = set()
+_probe_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[int, httpx.AsyncClient]]] = (
+    WeakKeyDictionary()
+)
 
 
 def set_test_probe_transports(
@@ -36,6 +37,7 @@ def set_test_probe_transports(
     """Test hook to inject mock transports for internal service probes."""
     _test_probe_transports["notes_web"] = notes_web
     _test_probe_transports["github"] = github
+    _probe_clients.clear()
 
 
 def _notes_status_url() -> str:
@@ -46,19 +48,31 @@ def _github_status_url() -> str:
     return os.getenv("GITHUB_INTERNAL_STATUS_URL", "http://127.0.0.1:8102/internal/status").strip()
 
 
+def _get_probe_client(name: str) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    bucket = _probe_clients.setdefault(loop, {})
+    transport = _test_probe_transports.get(name)
+    tid = id(transport)
+    cached = bucket.get(name)
+    if cached and cached[0] == tid and not cached[1].is_closed:
+        return cached[1]
+    client = httpx.AsyncClient(timeout=2.5, transport=transport)
+    bucket[name] = (tid, client)
+    return client
+
+
 async def _probe_service(name: str, url: str, *, refresh: bool = False) -> dict[str, Any]:
     started = time.monotonic()
-    transport = _test_probe_transports.get(name)
+    client = _get_probe_client(name)
     target = f"{url}?refresh=1" if refresh else url
     try:
-        async with httpx.AsyncClient(timeout=2.5, transport=transport) as client:
-            resp = await client.get(target)
-            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-            resp.raise_for_status()
-            data = resp.json() if resp.content else {}
-            data["online"] = True
-            data["latency_ms"] = latency_ms
-            return data
+        resp = await client.get(target)
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        data["online"] = True
+        data["latency_ms"] = latency_ms
+        return data
     except Exception as exc:
         latency_ms = round((time.monotonic() - started) * 1000.0, 1)
         return {
@@ -92,8 +106,6 @@ async def api_overview(request: Request) -> JSONResponse:
 
     store = get_telemetry_store()
     overview = store.get_overview(range_key=range_key, service=service)
-    kill_switch = store.get_kill_switch()
-    mailer = get_mailer_status()
 
     notes_probe, gh_probe = await asyncio.gather(
         _probe_service("notes_web", _notes_status_url(), refresh=refresh_quota),
@@ -114,8 +126,6 @@ async def api_overview(request: Request) -> JSONResponse:
             "ok": True,
             "host": request.headers.get("host", "localhost"),
             "overview": overview,
-            "kill_switch": kill_switch,
-            "mailer": mailer,
             "probes": {
                 "notes_web": {
                     "online": bool(notes_probe.get("online")),
@@ -165,107 +175,6 @@ async def api_logs(request: Request) -> JSONResponse:
         query=query,
     )
     return JSONResponse({"ok": True, **data})
-
-
-async def api_kill_switch(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
-
-    if not isinstance(body, dict) or "active" not in body:
-        return JSONResponse({"ok": False, "error": "Missing boolean field 'active'."}, status_code=400)
-
-    active = bool(body["active"])
-    reason = str(body.get("reason") or ("Triggered from dashboard" if active else "Resumed from dashboard")).strip()
-
-    store = get_telemetry_store()
-    state = store.set_kill_switch(active, reason=reason)
-
-    title = "已开启 MCP 紧急熔断 (Kill Switch)" if active else "已解除 MCP 紧急熔断，恢复服务"
-    detail = (
-        f"通过看板触发一键紧急熔断：所有外部 /mcp 入口现已返回 HTTP 404。原因：{reason}"
-        if active
-        else f"通过看板恢复放行：双 MCP 服务的外部 /mcp 入口已恢复正常响应。备注：{reason}"
-    )
-    event_id = store.record_event(
-        service="dashboard",
-        rpc_method="control/kill-switch",
-        tool_name="kill_switch",
-        status="alert" if active else "ok",
-        http_status=200,
-        args_preview=json.dumps({"active": active, "reason": reason}, ensure_ascii=False),
-    )
-    alert_id = store.record_alert(
-        event_id=event_id,
-        service="dashboard",
-        alert_type="kill_switch",
-        severity="critical" if active else "warning",
-        title=title,
-        detail=detail,
-        delivery_status="pending",
-    )
-
-    subject, text, html = format_alert_email(
-        alert_type="kill_switch",
-        severity="critical" if active else "warning",
-        service="dashboard",
-        title=title,
-        detail=detail,
-        rpc_method="control/kill-switch",
-    )
-
-    async def _notify() -> None:
-        res = await send_alert_email(subject=subject, text=text, html=html)
-        store.update_alert_delivery(
-            alert_id,
-            delivery_status="sent" if res["ok"] else "failed",
-            delivery_provider=str(res.get("provider") or ""),
-            delivery_error=str(res.get("error") or ""),
-        )
-
-    task = asyncio.create_task(_notify())
-    _BG_MAIL_TASKS.add(task)
-    task.add_done_callback(_BG_MAIL_TASKS.discard)
-
-    return JSONResponse({"ok": True, "kill_switch": state})
-
-
-async def api_test_alert(_request: Request) -> JSONResponse:
-    store = get_telemetry_store()
-    title = "探针看板测试告警邮件"
-    detail = "这是一封来自 Personal MCP Probe & Analytics 看板的连通性测试邮件，说明邮件通知通道配置正常。"
-    subject, text, html = format_alert_email(
-        alert_type="test_notification",
-        severity="warning",
-        service="dashboard",
-        title=title,
-        detail=detail,
-        rpc_method="alerts/test",
-    )
-    res = await send_alert_email(subject=subject, text=text, html=html)
-    event_id = store.record_event(
-        service="dashboard",
-        rpc_method="alerts/test",
-        tool_name="test_email",
-        status="alert" if res["ok"] else "error",
-        http_status=200 if res["ok"] else 500,
-        args_preview=json.dumps({"provider": res.get("provider", "")}, ensure_ascii=False),
-        error_summary=str(res.get("error") or ""),
-    )
-    store.record_alert(
-        event_id=event_id,
-        service="dashboard",
-        alert_type="test_notification",
-        severity="warning",
-        title=title,
-        detail=detail,
-        delivery_status="sent" if res["ok"] else "failed",
-        delivery_provider=str(res.get("provider") or ""),
-        delivery_error=str(res.get("error") or ""),
-    )
-    status_code = 200 if res["ok"] else 502
-    return JSONResponse(res, status_code=status_code)
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -424,7 +333,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
 
-    /* Segmented controls */
     .segmented-track {
       position: relative;
       display: inline-flex;
@@ -464,15 +372,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .btn-pill:hover { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
     .btn-pill:active { transform: scale(0.96); }
-    .btn-danger {
-      background: color-mix(in srgb, var(--error) 12%, transparent);
-      border-color: color-mix(in srgb, var(--error) 35%, transparent);
-      color: var(--error);
-    }
 
     main { padding: 22px 0 42px; display: flex; flex-direction: column; gap: 18px; }
 
-    /* Grids */
     .grid-3 { display: grid; grid-template-columns: 1fr; gap: 14px; }
     @media (min-width: 768px) { .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
@@ -537,8 +439,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .kpi-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); }
     .kpi-foot strong { color: var(--fg); }
 
-    /* Chart */
-    .chart-box { position: relative; width: 100%; height: 260px; margin-top: 12px; select-user: none; }
+    .chart-box { position: relative; width: 100%; height: 260px; margin-top: 12px; user-select: none; }
     canvas#trendCanvas { width: 100%; height: 100%; display: block; }
     .chart-tooltip {
       position: absolute; top: 10px; left: 10px; pointer-events: none; opacity: 0;
@@ -554,28 +455,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .domain-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
     .legend-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; margin-right: 6px; }
 
-    /* Kill Switch Banner & Switch */
-    .kill-banner-wrap { overflow: hidden; transition: max-height 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.32s ease; max-height: 0; opacity: 0; }
-    .kill-banner {
-      margin-top: 14px; border-radius: 18px; padding: 12px 16px;
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-      background: color-mix(in srgb, var(--error) 12%, var(--card-solid));
-      border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
-    }
-
-    .apple-switch {
-      position: relative; width: 48px; height: 28px; border-radius: 999px; border: 0; padding: 2px;
-      cursor: pointer; flex-shrink: 0;
-      background: color-mix(in srgb, var(--muted) 35%, transparent);
-      transition: background-color 0.28s ease;
-    }
-    .apple-switch-knob {
-      display: block; width: 24px; height: 24px; border-radius: 999px; background: #fff;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.22);
-      transition: transform 0.36s cubic-bezier(0.22, 1.28, 0.36, 1);
-    }
-
-    /* Logs */
     .log-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .search-input {
       padding: 6px 12px; border-radius: 999px; font-size: 12px;
@@ -604,22 +483,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border: 1px solid var(--card-border); background: color-mix(in srgb, var(--fg) 3%, transparent);
       display: flex; flex-direction: column; gap: 6px;
     }
-
-    /* Modal & Toast */
-    .modal-backdrop {
-      position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px;
-      background: rgba(0, 0, 0, 0.42); backdrop-filter: blur(8px);
-      opacity: 0; pointer-events: none; transition: opacity 0.26s ease;
-    }
-    .modal-backdrop.open { opacity: 1; pointer-events: auto; }
-    .modal-sheet {
-      width: 100%; max-width: 420px; border-radius: 24px; padding: 24px;
-      background: var(--card-solid); border: 1px solid var(--card-border);
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.30);
-      transform: translateY(18px) scale(0.95); opacity: 0;
-      transition: transform 0.42s cubic-bezier(0.22, 1.22, 0.36, 1), opacity 0.28s ease;
-    }
-    .modal-backdrop.open .modal-sheet { transform: translateY(0) scale(1); opacity: 1; }
 
     .toast-pill {
       position: fixed; bottom: 20px; left: 50%; z-index: 60;
@@ -680,28 +543,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <button id="themeBtn" class="btn-pill spring-fast" title="切换浅色/深色主题">主题</button>
-
-        <button id="headerKillBtn" class="btn-pill btn-danger spring-fast">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
-          </svg>
-          <span id="headerKillLabel">紧急熔断</span>
-        </button>
       </div>
     </div>
   </header>
-
-  <div id="killBannerWrap" class="kill-banner-wrap">
-    <div class="container">
-      <div class="kill-banner">
-        <div>
-          <div style="font-size:12px;font-weight:600;color:var(--error);">紧急熔断已生效 · 外部 MCP 入口已全面阻断 (HTTP 404)</div>
-          <div class="muted" style="font-size:12px;">所有外部 MCP 请求已被拦截，仅保留本机探针。轮换路径或排查完风险后点击右侧恢复。</div>
-        </div>
-        <button id="bannerResumeBtn" class="btn-pill spring-fast" style="background:var(--fg);color:var(--bg);border-color:transparent;">恢复服务</button>
-      </div>
-    </div>
-  </div>
 
   <main class="container">
 
@@ -763,7 +607,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="kpi-val num" id="kpiCalls">0</div>
         <div class="kpi-foot">
           <span>成功率 <strong class="num" id="kpiSuccess">100%</strong></span>
-          <span>P95 <strong class="num" id="kpiP95">0ms</strong></span>
+          <span>今日正常</span>
         </div>
       </div>
 
@@ -792,13 +636,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">安全告警事件</span>
-          <span id="kpiMailBadge" class="badge badge-warn">Email</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">响应延迟 (P95)</span>
+          <span id="kpiP50Badge" class="badge badge-info num">P50 0ms</span>
         </div>
-        <div class="kpi-val num" id="kpiAlerts">0</div>
+        <div class="kpi-val num" id="kpiP95">0ms</div>
         <div class="kpi-foot">
-          <span class="truncate" id="kpiLastAlert">暂无告警</span>
-          <strong id="kpiGuardState" style="color:var(--success);">守护中</strong>
+          <span>缓存命中 <strong class="num" id="kpiCacheHits">0 次</strong></span>
+          <strong class="num" id="kpiCacheRate">0%</strong>
         </div>
       </div>
     </section>
@@ -809,7 +653,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="card-head" style="flex-wrap:wrap;">
           <div>
             <h2 class="card-title">时间轴趋势与速率</h2>
-            <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 悬停查看精确数值</p>
+            <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 本地时间</p>
           </div>
           <div class="segmented-track" id="metricSeg">
             <div class="segmented-thumb" id="metricThumb"></div>
@@ -860,7 +704,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Section 4: Key Pool + Security Deck -->
+    <!-- Section 4: Key Pool + GitHub & Cache Overview -->
     <section class="grid-12 stagger-in" style="animation-delay: 220ms;">
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:14px;">
         <div class="card-head">
@@ -874,55 +718,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
-        <div>
-          <div class="card-head" style="margin-bottom:12px;">
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="card-head">
             <div>
-              <h2 class="card-title">安全告警与应急控制</h2>
-              <p class="muted" style="margin:2px 0 0;font-size:12px;">纯 Gemini Custom App 场景实时异常检测</p>
+              <h2 class="card-title">GitHub 配额与缓存概览</h2>
+              <p class="muted" style="margin:2px 0 0;font-size:12px;">API 速率剩余与本地缓存零额度节省情况</p>
             </div>
-            <button id="testEmailBtn" class="btn-pill spring-fast" style="padding:4px 11px;">发送测试邮件</button>
+            <button id="refreshQuotaBtn2" class="btn-pill spring-fast" style="padding:4px 11px;">刷新状态</button>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;font-size:12px;">
-            <div style="padding:11px 12px;border-radius:14px;border:1px solid var(--card-border);">
-              <div style="font-weight:600;">Schema 拉取告警</div>
-              <div class="muted" style="margin-top:3px;">监听 <span class="mono">tools/list</span>，添加应用立即发信</div>
+
+          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
+              <span style="font-weight:600;">GitHub Core API (每小时)</span>
+              <span class="num" style="font-weight:600;" id="ghCoreText">-- / --</span>
             </div>
-            <div style="padding:11px 12px;border-radius:14px;border:1px solid var(--card-border);">
-              <div style="font-weight:600;">客户端指纹异常</div>
-              <div class="muted" style="margin-top:3px;">检测到非 Gemini <span class="mono">clientInfo</span>/UA 告警</div>
+            <div class="progress-track"><div id="ghCoreBar" class="progress-fill" style="width:0%;background:var(--chart-1);"></div></div>
+          </div>
+
+          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
+              <span style="font-weight:600;">GitHub Search API (每分钟)</span>
+              <span class="num" style="font-weight:600;" id="ghSearchText">-- / --</span>
             </div>
-            <div style="padding:11px 12px;border-radius:14px;border:1px solid var(--card-border);">
-              <div style="font-weight:600;">调用频率突增</div>
-              <div class="muted" style="margin-top:3px;">单分钟请求超阈值触发冷却告警</div>
-            </div>
-            <div style="padding:11px 12px;border-radius:14px;border:1px solid var(--card-border);">
-              <div style="font-weight:600;">发信通道状态</div>
-              <div class="muted" style="margin-top:3px;" id="mailerDetail">检测中...</div>
-            </div>
+            <div class="progress-track"><div id="ghSearchBar" class="progress-fill" style="width:0%;background:var(--chart-3);"></div></div>
           </div>
         </div>
 
-        <div style="padding:13px 14px;border-radius:16px;border:1px solid color-mix(in srgb, var(--error) 25%, transparent);background:color-mix(in srgb, var(--error) 6%, transparent);display:flex;align-items:center;justify-content:space-between;gap:12px;">
-          <div style="min-width:0;">
-            <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span>一键紧急熔断（Kill Switch）</span>
-              <span id="deckStatusPill" class="badge badge-ok">正常放行</span>
-            </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">怀疑随机路径泄露时立即切断双 MCP 外部入口（1 秒内生效）</div>
+        <div style="padding:12px 14px;border-radius:16px;border:1px solid var(--card-border);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:12px;">
+          <div>
+            <div class="muted">本地缓存条目</div>
+            <div class="probe-val num" id="cacheEntries">--</div>
           </div>
-          <button id="killToggleSwitch" class="apple-switch" role="switch" aria-checked="false" aria-label="紧急熔断开关">
-            <span id="killToggleKnob" class="apple-switch-knob"></span>
-          </button>
+          <div>
+            <div class="muted">累计省下 Credits</div>
+            <div class="probe-val num" id="cacheSavedTotal">--</div>
+          </div>
+          <div>
+            <div class="muted">今日已用 Credits</div>
+            <div class="probe-val num" id="todayCreditsUsed">--</div>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Section 5: Live Activity & Security Audit Log -->
+    <!-- Section 5: Live Activity Log -->
     <section class="apple-card-static stagger-in" style="animation-delay: 280ms;">
       <div class="card-head" style="flex-wrap:wrap;">
         <div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h2 class="card-title">实时活动与安全审计日志</h2>
+            <h2 class="card-title">实时活动日志</h2>
             <button id="liveToggleBtn" class="btn-pill spring-fast" style="padding:2px 10px;font-size:12px;">
               <span id="liveDot" style="width:7px;height:7px;border-radius:999px;background:var(--success);display:inline-block;"></span>
               <span id="liveLabel">Live 3s</span>
@@ -939,7 +783,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="segmented-thumb" id="logFilterThumb"></div>
             <button class="segmented-btn active" data-val="all">全部</button>
             <button class="segmented-btn" data-val="call">工具调用</button>
-            <button class="segmented-btn" data-val="alert">安全告警</button>
             <button class="segmented-btn" data-val="error">异常</button>
           </div>
           <input id="logSearch" class="search-input" type="search" placeholder="搜索工具名 / IP / 参数..." />
@@ -956,24 +799,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   </main>
 
-  <!-- Kill Switch Confirmation Modal -->
-  <div id="killModal" class="modal-backdrop">
-    <div class="modal-sheet">
-      <div style="width:42px;height:42px;border-radius:14px;display:flex;align-items:center;justify-content:center;margin-bottom:14px;background:color-mix(in srgb, var(--error) 15%, transparent);color:var(--error);">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
-        </svg>
-      </div>
-      <h3 style="margin:0;font-size:16px;font-weight:600;" id="modalTitle">确认触发紧急熔断？</h3>
-      <p class="muted" style="margin:8px 0 0;font-size:12px;line-height:1.6;" id="modalDesc"></p>
-      <div style="margin-top:20px;display:flex;justify-content:flex-end;gap:10px;">
-        <button id="modalCancel" class="btn-pill spring-fast">取消</button>
-        <button id="modalConfirm" class="btn-pill spring-fast" style="color:#fff;border-color:transparent;background:var(--error);">立即熔断</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Floating Toast -->
   <div id="toast" class="toast-pill">
     <span id="toastDot" style="width:8px;height:8px;border-radius:999px;background:var(--success);"></span>
     <span id="toastMsg">操作成功</span>
@@ -987,7 +812,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       logFilter: 'all',
       logQuery: '',
       live: true,
-      killActive: false,
       overview: null,
       hoverIdx: -1,
       logs: [],
@@ -1002,7 +826,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     const DOM_LOG_CAP = 100;
 
-    // Theme management
     const savedTheme = localStorage.getItem('mcp_dash_theme');
     if (savedTheme === 'light' || savedTheme === 'dark') {
       document.documentElement.setAttribute('data-theme', savedTheme);
@@ -1040,6 +863,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (d > 0) return `${d}d ${h}h`;
       if (h > 0) return `${h}h ${m}m`;
       return `${m}m ${s % 60}s`;
+    }
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+
+    function fmtLocalBucket(tsSec, rangeKey) {
+      const d = new Date(tsSec * 1000);
+      if (rangeKey === '1h' || rangeKey === '24h') {
+        return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      }
+      return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+    }
+
+    function fmtLocalEventTime(tsSec) {
+      const d = new Date(tsSec * 1000);
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     }
 
     function animateValue(el, toNum, formatter) {
@@ -1099,7 +937,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       window.addEventListener('resize', () => pos(btns.find(b => b.classList.contains('active')), true));
     }
 
-    // Fetch overview
     async function loadOverview(refreshQuota = false) {
       try {
         const url = `./api/overview?range=${encodeURIComponent(state.range)}&service=${encodeURIComponent(state.service)}${refreshQuota ? '&refresh_quota=1' : ''}`;
@@ -1107,7 +944,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         renderOverview(data);
-        if (refreshQuota) showToast('已刷新 Firecrawl 账号余额与探针状态', 'success');
+        if (refreshQuota) showToast('已刷新服务探针与实时配额', 'success');
       } catch (err) {
         if (refreshQuota) showToast('刷新失败: ' + err.message, 'error');
       }
@@ -1117,11 +954,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       state.overview = data;
       document.getElementById('hostLabel').textContent = `${data.host || ''} · 实时探针与用量控制台`;
 
-      // Kill switch & global header status
-      applyKillVisual(Boolean(data.kill_switch?.active), data.probes);
+      const probes = data.probes || {};
+      const anyOffline = !probes.notes_web?.online || !probes.github?.online;
+      const dot = document.getElementById('globalDot');
+      const pulse = document.getElementById('globalPulse');
+      const statusText = document.getElementById('globalStatusText');
+      const tone = anyOffline ? 'var(--warning)' : 'var(--success)';
+      dot.style.background = tone;
+      pulse.style.background = tone;
+      statusText.textContent = anyOffline ? '部分节点离线' : 'All Systems Operational';
 
-      // Probes
-      const notes = data.probes?.notes_web || {};
+      const notes = probes.notes_web || {};
       const nd = notes.diagnostics || {};
       document.getElementById('probeNotesSub').textContent = `127.0.0.1:8101 · ${nd.git_commit || '--'}`;
       const nb = document.getElementById('probeNotesBadge');
@@ -1131,7 +974,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('probeNotesCache').textContent = notes.online ? `${Math.round((nd.cache_hit_rate || 0) * 100)}%` : '--';
       document.getElementById('probeNotesInteract').textContent = notes.online ? `${nd.active_interact_sessions || 0} 活跃` : '--';
 
-      const gh = data.probes?.github || {};
+      const gh = probes.github || {};
       const rl = gh.rate_limits || {};
       document.getElementById('probeGhSub').textContent = `127.0.0.1:8102 · ${gh.git_commit || '--'}`;
       const gb = document.getElementById('probeGhBadge');
@@ -1141,7 +984,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('probeGhCore').textContent = rl.core ? `${rl.core.remaining ?? '--'} / ${rl.core.limit ?? '--'}` : '--';
       document.getElementById('probeGhSearch').textContent = rl.search ? `${rl.search.remaining ?? '--'} / ${rl.search.limit ?? '--'}` : '--';
 
-      const sy = data.probes?.siyuan || {};
+      const sy = probes.siyuan || {};
       const sb = document.getElementById('probeSyBadge');
       if (!sy.configured) {
         sb.textContent = '未配置';
@@ -1157,7 +1000,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('probeSyAuth').textContent = '已隔离';
       }
 
-      // KPIs
       const ov = data.overview || {};
       const kpis = ov.kpis || {};
       const fc = data.firecrawl_pool || {};
@@ -1165,25 +1007,34 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       animateValue(document.getElementById('kpiCalls'), kpis.calls || 0, v => Math.round(v).toLocaleString());
       animateValue(document.getElementById('kpiCredits'), kpis.credits_used || 0, v => String(Math.round(v * 100) / 100));
       animateValue(document.getElementById('kpiTokens'), kpis.est_total_tokens || 0, fmtCompact);
-      animateValue(document.getElementById('kpiAlerts'), kpis.alert_count || 0, v => String(Math.round(v)));
+      animateValue(document.getElementById('kpiP95'), kpis.p95_ms || 0, v => `${Math.round(v)}ms`);
 
       document.getElementById('kpiRateBadge').textContent = `${kpis.rpm ?? 0} /min`;
       document.getElementById('kpiSuccess').textContent = `${kpis.success_rate ?? 100}%`;
-      document.getElementById('kpiP95').textContent = `${kpis.p95_ms ?? 0}ms`;
       document.getElementById('kpiSavedBadge').textContent = `省 ${kpis.est_credits_saved ?? 0}`;
       document.getElementById('kpiFcAccounts').textContent = `${fc.total_accounts || 0} 账号剩余`;
       document.getElementById('kpiFcRemaining').textContent = fc.configured ? `${fc.total_remaining_credits ?? '--'} cr` : '未配置';
       document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
       document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
-      document.getElementById('kpiLastAlert').textContent = kpis.last_alert_title ? `最近: ${kpis.last_alert_title}` : '近期无安全告警';
+      document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
+      document.getElementById('kpiCacheHits').textContent = `${kpis.cache_hits || 0} 次`;
+      document.getElementById('kpiCacheRate').textContent = `${kpis.cache_rate ?? 0}%`;
       document.getElementById('bm25Share').textContent = `${kpis.bm25_share ?? 0}%`;
 
-      // Mailer status
-      const ml = data.mailer || {};
-      document.getElementById('kpiMailBadge').textContent = ml.active_provider || 'Email';
-      document.getElementById('mailerDetail').textContent = ml.ready
-        ? `已就绪 (${ml.active_provider} · 支持备份降级)`
-        : `未完整配置 (${ml.active_provider})`;
+      // GitHub & Cache Overview card
+      const coreRem = rl.core?.remaining ?? null;
+      const coreLim = rl.core?.limit ?? 5000;
+      document.getElementById('ghCoreText').textContent = coreRem !== null ? `${coreRem.toLocaleString()} / ${coreLim.toLocaleString()}` : '--';
+      document.getElementById('ghCoreBar').style.width = coreRem !== null && coreLim > 0 ? `${Math.round((coreRem / coreLim) * 100)}%` : '0%';
+
+      const searchRem = rl.search?.remaining ?? null;
+      const searchLim = rl.search?.limit ?? 30;
+      document.getElementById('ghSearchText').textContent = searchRem !== null ? `${searchRem} / ${searchLim}` : '--';
+      document.getElementById('ghSearchBar').style.width = searchRem !== null && searchLim > 0 ? `${Math.round((searchRem / searchLim) * 100)}%` : '0%';
+
+      document.getElementById('cacheEntries').textContent = notes.online ? `${nd.cache_entries ?? 0} 条` : '--';
+      document.getElementById('cacheSavedTotal').textContent = notes.online ? `${nd.estimated_credits_saved ?? 0} cr` : '--';
+      document.getElementById('todayCreditsUsed').textContent = notes.online ? `${nd.today_credits_used ?? 0} cr` : '--';
 
       // Domains
       const dom = ov.domains || {};
@@ -1250,57 +1101,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const rangeNames = { '1h': '过去 1 小时', '24h': '过去 24 小时', '7d': '过去 7 天', '30d': '过去 30 天' };
-      document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 悬停查看精确数值`;
+      document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 本地时间 · 悬停查看精确数值`;
       drawChart();
     }
 
-    function applyKillVisual(active, probes) {
-      state.killActive = active;
-      const banner = document.getElementById('killBannerWrap');
-      const dot = document.getElementById('globalDot');
-      const pulse = document.getElementById('globalPulse');
-      const statusText = document.getElementById('globalStatusText');
-      const headerLabel = document.getElementById('headerKillLabel');
-      const sw = document.getElementById('killToggleSwitch');
-      const knob = document.getElementById('killToggleKnob');
-      const deckPill = document.getElementById('deckStatusPill');
-      const guardState = document.getElementById('kpiGuardState');
-
-      const anyOffline = probes && (!probes.notes_web?.online || !probes.github?.online);
-
-      if (active) {
-        banner.style.maxHeight = '140px';
-        banner.style.opacity = '1';
-        dot.style.background = 'var(--error)';
-        pulse.style.background = 'var(--error)';
-        statusText.textContent = '熔断生效中 (404)';
-        headerLabel.textContent = '解除熔断';
-        sw.setAttribute('aria-checked', 'true');
-        sw.style.background = 'var(--error)';
-        knob.style.transform = 'translateX(20px)';
-        deckPill.textContent = '已熔断阻断';
-        deckPill.className = 'badge badge-err';
-        guardState.textContent = '已熔断';
-        guardState.style.color = 'var(--error)';
-      } else {
-        banner.style.maxHeight = '0';
-        banner.style.opacity = '0';
-        const tone = anyOffline ? 'var(--warning)' : 'var(--success)';
-        dot.style.background = tone;
-        pulse.style.background = tone;
-        statusText.textContent = anyOffline ? '部分节点离线' : 'All Systems Operational';
-        headerLabel.textContent = '紧急熔断';
-        sw.setAttribute('aria-checked', 'false');
-        sw.style.background = 'color-mix(in srgb, var(--muted) 35%, transparent)';
-        knob.style.transform = 'translateX(0px)';
-        deckPill.textContent = '正常放行';
-        deckPill.className = 'badge badge-ok';
-        guardState.textContent = '守护中';
-        guardState.style.color = 'var(--success)';
+    function getChartLabels(series) {
+      if (series?.timestamps && series.timestamps.length) {
+        return series.timestamps.map(ts => fmtLocalBucket(ts, state.range));
       }
+      return series?.labels && series.labels.length ? series.labels : ['--'];
     }
 
-    // Canvas Spline Chart
     function drawChart() {
       const canvas = document.getElementById('trendCanvas');
       const container = document.getElementById('chartContainer');
@@ -1319,7 +1130,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const plotH = H - pad.top - pad.bottom;
 
       const series = state.overview?.overview?.series || { labels: ['--'], calls: [0], tokens: [0], credits: [0] };
-      const labels = series.labels && series.labels.length ? series.labels : ['--'];
+      const labels = getChartLabels(series);
       const data = series[state.metric] && series[state.metric].length ? series[state.metric] : [0];
       const maxVal = Math.max(...data, 1) * 1.15;
 
@@ -1422,13 +1233,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const tooltip = document.getElementById('chartTooltip');
     chartContainer.addEventListener('mousemove', (e) => {
       const series = state.overview?.overview?.series;
-      if (!series || !series.labels?.length) return;
+      const labels = getChartLabels(series);
+      if (!series || !labels.length) return;
       const rect = chartContainer.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const ratio = Math.max(0, Math.min(1, (x - 46) / Math.max(1, rect.width - 62)));
-      const idx = Math.round(ratio * (series.labels.length - 1));
+      const idx = Math.round(ratio * (labels.length - 1));
       if (idx !== state.hoverIdx) { state.hoverIdx = idx; drawChart(); }
-      document.getElementById('ttTime').textContent = series.labels[idx];
+      document.getElementById('ttTime').textContent = labels[idx];
       document.getElementById('ttBody').innerHTML = `
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">调用次数</span><strong>${(series.calls[idx] || 0).toLocaleString()}</strong></div>
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">估算 Tokens</span><strong>${fmtCompact(series.tokens[idx] || 0)}</strong></div>
@@ -1443,7 +1255,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       drawChart();
     });
 
-    // Activity Logs (initial load, load more before_id, live 3s after_id)
     async function loadLogsInitial() {
       state.pendingLogs = [];
       updatePendingBtn();
@@ -1493,7 +1304,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const incoming = data.items || [];
         if (!incoming.length) return;
 
-        // If user has expanded a drawer or scrolled down far, queue gracefully instead of jumping
         if (state.expandedIds.size > 0 || window.scrollY > 900) {
           const existing = new Set([...state.logs, ...state.pendingLogs].map(x => x.id));
           for (const item of incoming) {
@@ -1545,14 +1355,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       listEl.innerHTML = state.logs.map(ev => {
-        const isAlert = ev.status === 'alert';
-        const isErr = ev.status === 'error' || ev.status === 'blocked';
-        const badgeCls = isAlert ? 'badge-warn' : isErr ? 'badge-err' : 'badge-ok';
-        const badgeTxt = isAlert ? '已告警' : ev.status === 'blocked' ? '已阻断' : isErr ? '异常' : '成功';
+        const isErr = ev.status !== 'ok';
+        const badgeCls = isErr ? 'badge-err' : 'badge-ok';
+        const badgeTxt = isErr ? '异常' : '成功';
         const label = ev.tool_name || ev.rpc_method;
         const expanded = state.expandedIds.has(ev.id) ? 'expanded' : '';
         const flashCls = flashIds.has(ev.id) ? 'new-flash' : '';
         const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service;
+        const localTime = ev.ts ? fmtLocalEventTime(ev.ts) : ev.time;
 
         return `
           <div class="log-item ${flashCls}">
@@ -1568,7 +1378,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
                 <span>${ev.firecrawl_credits ? ev.firecrawl_credits + ' cr' : '0 cr'}</span>
                 <span>${Math.round(ev.latency_ms)}ms</span>
-                <span class="mono">${esc(ev.time)}</span>
+                <span class="mono">${esc(localTime)}</span>
               </div>
             </button>
             <div class="log-detail ${expanded}" id="detail-${ev.id}">
@@ -1614,63 +1424,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (state.live) pollNewLogs();
     });
 
-    // Kill Switch Modal
-    const killModal = document.getElementById('killModal');
-    function openKillModal() {
-      const activating = !state.killActive;
-      document.getElementById('modalTitle').textContent = activating ? '确认触发紧急熔断？' : '确认恢复 MCP 外部服务？';
-      document.getElementById('modalDesc').textContent = activating
-        ? '开启后，Personal Notes Web 与 GitHub Personal 的外部 MCP 入口将在 1 秒内全部返回 HTTP 404，同时发送邮件确认记录。'
-        : '恢复后，双 MCP 服务的随机路径入口将重新放行请求。请确认风险已排查或已完成路径轮换。';
-      const btn = document.getElementById('modalConfirm');
-      btn.textContent = activating ? '立即熔断' : '恢复放行';
-      btn.style.background = activating ? 'var(--error)' : 'var(--success)';
-      killModal.classList.add('open');
-    }
-
-    document.getElementById('headerKillBtn').addEventListener('click', openKillModal);
-    document.getElementById('killToggleSwitch').addEventListener('click', openKillModal);
-    document.getElementById('bannerResumeBtn').addEventListener('click', openKillModal);
-    document.getElementById('modalCancel').addEventListener('click', () => killModal.classList.remove('open'));
-    killModal.addEventListener('click', (e) => { if (e.target === killModal) killModal.classList.remove('open'); });
-    document.getElementById('modalConfirm').addEventListener('click', async () => {
-      killModal.classList.remove('open');
-      const next = !state.killActive;
-      try {
-        const res = await fetch('./api/control/kill-switch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ active: next })
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        applyKillVisual(Boolean(data.kill_switch?.active), state.overview?.probes);
-        showToast(next ? '已触发一键熔断 · 双 MCP 入口已阻断' : '已恢复放行 · 双 MCP 入口正常响应', next ? 'error' : 'success');
-        pollNewLogs();
-      } catch (err) {
-        showToast('熔断操作失败: ' + err.message, 'error');
-      }
-    });
-
     document.getElementById('refreshQuotaBtn').addEventListener('click', () => loadOverview(true));
+    document.getElementById('refreshQuotaBtn2').addEventListener('click', () => loadOverview(true));
 
-    document.getElementById('testEmailBtn').addEventListener('click', async () => {
-      showToast('正在发送测试邮件...', 'warning');
-      try {
-        const res = await fetch('./api/alerts/test', { method: 'POST' });
-        const data = await res.json();
-        if (res.ok && data.ok) {
-          showToast(`测试邮件已通过 ${data.provider} 成功发出`, 'success');
-        } else {
-          showToast('发送失败: ' + (data.error || `HTTP ${res.status}`), 'error');
-        }
-        pollNewLogs();
-      } catch (err) {
-        showToast('发送失败: ' + err.message, 'error');
-      }
-    });
-
-    // Wire Segmented Controls & Search
     initSegmented('serviceSeg', 'serviceThumb', (val) => { state.service = val; loadOverview(); loadLogsInitial(); });
     initSegmented('rangeSeg', 'rangeThumb', (val) => { state.range = val; loadOverview(); });
     initSegmented('metricSeg', 'metricThumb', (val) => { state.metric = val; drawChart(); });
@@ -1690,7 +1446,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     });
 
-    // Boot & polling loops
     loadOverview();
     loadLogsInitial();
     setInterval(pollNewLogs, 3000);
@@ -1713,8 +1468,6 @@ def create_http_app() -> Starlette:
         Route("/healthz", api_healthz, methods=["GET"]),
         Route("/api/overview", api_overview, methods=["GET"]),
         Route("/api/logs", api_logs, methods=["GET"]),
-        Route("/api/control/kill-switch", api_kill_switch, methods=["POST"]),
-        Route("/api/alerts/test", api_test_alert, methods=["POST"]),
     ]
     return Starlette(
         routes=routes,
