@@ -16,11 +16,16 @@ from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
+import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
+from common.guard import MCPTelemetryMiddleware
 from common.utils import (
     detect_low_quality_scrape,
     extract_markdown_outline,
@@ -106,6 +111,7 @@ _cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "estimated_credits_saved
 _in_flight_requests: dict[tuple[str, str, str], asyncio.Future[tuple[dict[str, Any], int | None]]] = {}
 _interact_timers: dict[str, tuple[int | None, asyncio.Task[None]]] = {}
 _cached_git_sha: str | None = None
+_fc_quota_cache: tuple[float, dict[str, Any]] | None = None
 
 
 def _get_git_short_sha() -> str:
@@ -681,6 +687,8 @@ def clear_web_cache() -> None:
 
 def reset_firecrawl_key_pool() -> None:
     """Reset in-memory Firecrawl key pool state, cooldowns, job affinity, timers, and burst ledger."""
+    global _fc_quota_cache
+    _fc_quota_cache = None
     _cancel_all_interact_timers()
     _firecrawl_pool.reset()
     _firecrawl_burst_ledger.reset()
@@ -2936,25 +2944,10 @@ def _build_server_diagnostics() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations={"title": "Check Firecrawl Credit Usage", **READ_ONLY_ANNOTATIONS})
-async def web_check_credit_usage() -> dict:
-    """Check remaining Firecrawl API credits, billing cycle quota, pool failover status, and server cache/health diagnostics.
-    Keywords: firecrawl credit usage quota balance remaining billing pool accounts diagnostics cache status.
-    """
+async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict[str, Any] | None], int | float, bool]:
     slots = _firecrawl_pool.sync()
     if not slots:
-        return await _attach_credit_usage(
-            {
-                "isError": True,
-                "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured.",
-                "server_diagnostics": _build_server_diagnostics(),
-            },
-            tool="web_check_credit_usage",
-            credits_used=0,
-            scope="none",
-            precision="exact",
-            detail="Account credit-usage lookup is free (0 credits).",
-        )
+        return [], [], 0, False
 
     _firecrawl_pool.refresh_cooldowns(time.monotonic())
 
@@ -3039,7 +3032,6 @@ async def web_check_credit_usage() -> dict:
 
     prev_active = _firecrawl_pool.active_index
     probed = await asyncio.gather(*(_probe_slot(i) for i in range(len(slots))))
-    # Reconcile active_index deterministically after all concurrent probes finish
     if 0 <= prev_active < len(slots) and slots[prev_active].status == "active":
         _firecrawl_pool.active_index = prev_active
     else:
@@ -3063,6 +3055,74 @@ async def web_check_credit_usage() -> dict:
             rem = entry.get("remaining_credits")
             if isinstance(rem, (int, float)):
                 total_remaining += rem
+
+    return entries, raw_responses, total_remaining, any_succeeded
+
+
+async def _get_cached_firecrawl_pool_status(refresh: bool = False) -> dict[str, Any]:
+    global _fc_quota_cache
+    now_mono = time.monotonic()
+    if not refresh and _fc_quota_cache is not None:
+        cached_at, cached_payload = _fc_quota_cache
+        if (now_mono - cached_at) < 300.0:
+            return cached_payload
+
+    slots = _firecrawl_pool.sync()
+    if not slots:
+        return {
+            "configured": False,
+            "active_slot": 0,
+            "total_accounts": 0,
+            "total_remaining_credits": 0,
+            "accounts": [],
+        }
+
+    entries, _raw, total_remaining, any_succeeded = await _probe_firecrawl_pool_state()
+    payload = {
+        "configured": True,
+        "success": any_succeeded,
+        "active_slot": _firecrawl_pool.active_index + 1,
+        "total_accounts": len(slots),
+        "total_remaining_credits": total_remaining,
+        "accounts": entries,
+    }
+    _fc_quota_cache = (now_mono, payload)
+    return payload
+
+
+@mcp.tool(annotations={"title": "Check Firecrawl Credit Usage", **READ_ONLY_ANNOTATIONS})
+async def web_check_credit_usage() -> dict:
+    """Check remaining Firecrawl API credits, billing cycle quota, pool failover status, and server cache/health diagnostics.
+    Keywords: firecrawl credit usage quota balance remaining billing pool accounts diagnostics cache status.
+    """
+    global _fc_quota_cache
+    slots = _firecrawl_pool.sync()
+    if not slots:
+        return await _attach_credit_usage(
+            {
+                "isError": True,
+                "error": "FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS is not configured.",
+                "server_diagnostics": _build_server_diagnostics(),
+            },
+            tool="web_check_credit_usage",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Account credit-usage lookup is free (0 credits).",
+        )
+
+    entries, raw_responses, total_remaining, any_succeeded = await _probe_firecrawl_pool_state()
+    _fc_quota_cache = (
+        time.monotonic(),
+        {
+            "configured": True,
+            "success": any_succeeded,
+            "active_slot": _firecrawl_pool.active_index + 1,
+            "total_accounts": len(slots),
+            "total_remaining_credits": total_remaining,
+            "accounts": entries,
+        },
+    )
 
     diagnostics = _build_server_diagnostics()
     if len(slots) == 1:
@@ -3117,9 +3177,56 @@ async def web_check_credit_usage() -> dict:
     )
 
 
+async def _probe_siyuan_backend() -> dict[str, Any]:
+    token = os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
+    if not token:
+        return {"configured": False, "ok": False, "share_count": 0, "latency_ms": None}
+    started = time.monotonic()
+    res = await _call_siyuan_notes("notes_list_shares", {})
+    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+    if res.get("isError"):
+        return {
+            "configured": True,
+            "ok": False,
+            "share_count": 0,
+            "latency_ms": latency_ms,
+            "error": str(res.get("error") or "SiYuan probe failed."),
+        }
+    shares = res.get("shares") if isinstance(res.get("shares"), list) else []
+    if not shares and isinstance(res.get("items"), list):
+        shares = res["items"]
+    return {
+        "configured": True,
+        "ok": True,
+        "share_count": len(shares),
+        "latency_ms": latency_ms,
+    }
+
+
+@mcp.custom_route("/internal/status", methods=["GET"])
+async def internal_status(request: Request) -> JSONResponse:
+    refresh = request.query_params.get("refresh", "") in {"1", "true", "yes"}
+    pool_task = _get_cached_firecrawl_pool_status(refresh=refresh)
+    siyuan_task = _probe_siyuan_backend()
+    pool_status, siyuan_status = await asyncio.gather(pool_task, siyuan_task)
+    return JSONResponse(
+        {
+            "ok": True,
+            "service": "notes_web",
+            "diagnostics": _build_server_diagnostics(),
+            "firecrawl_pool": pool_status,
+            "siyuan": siyuan_status,
+        }
+    )
+
+
 def create_http_app():
-    return mcp.http_app(path="/mcp", stateless_http=True)
+    return mcp.http_app(
+        path="/mcp",
+        stateless_http=True,
+        middleware=[Middleware(MCPTelemetryMiddleware, service_name="notes_web")],
+    )
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="127.0.0.1", port=8101, path="/mcp", stateless_http=True)
+    uvicorn.run(create_http_app(), host="127.0.0.1", port=8101)

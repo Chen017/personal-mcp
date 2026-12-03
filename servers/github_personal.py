@@ -6,17 +6,25 @@ import difflib
 import os
 import re
 import shlex
+import subprocess
+import time
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
+import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
+from common.guard import MCPTelemetryMiddleware
 from common.utils import (
     IGNORED_DIRS,
     IGNORED_FILES,
@@ -132,12 +140,34 @@ _request_rate_limit: ContextVar[dict[str, int | str | None] | None] = ContextVar
     "_request_rate_limit",
     default=None,
 )
+_SERVER_START_MONO = time.monotonic()
+_cached_git_sha: str | None = None
+_gh_rate_limit_cache: tuple[float, dict[str, dict[str, int | str | None]]] | None = None
+
+
+def _get_git_short_sha() -> str:
+    global _cached_git_sha
+    if _cached_git_sha is not None:
+        return _cached_git_sha
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+            timeout=1.0,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        _cached_git_sha = out or "unknown"
+    except Exception:
+        _cached_git_sha = "unknown"
+    return _cached_git_sha
 
 
 def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     """Test hook to inject an httpx mock transport."""
-    global _test_transport
+    global _test_transport, _gh_rate_limit_cache
     _test_transport = transport
+    _gh_rate_limit_cache = None
     _loop_clients.clear()
     _last_rate_limit_by_resource.clear()
     _request_rate_limit.set(None)
@@ -2181,9 +2211,70 @@ async def gh_fetch_directory_bundle(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
+async def _get_cached_github_rate_limit(refresh: bool = False) -> dict[str, dict[str, int | str | None]]:
+    global _gh_rate_limit_cache
+    now_mono = time.monotonic()
+    if not refresh and _gh_rate_limit_cache is not None:
+        cached_at, cached_val = _gh_rate_limit_cache
+        if (now_mono - cached_at) < 300.0:
+            return cached_val
+
+    if not refresh and _last_rate_limit_by_resource.get("core"):
+        snap = dict(_last_rate_limit_by_resource)
+        _gh_rate_limit_cache = (now_mono, snap)
+        return snap
+
+    client, err = _get_gh_client()
+    if err or client is None:
+        return dict(_last_rate_limit_by_resource)
+
+    try:
+        resp = await client.request("GET", "/rate_limit")
+        if resp.status_code < 400:
+            body = resp.json() if resp.content else {}
+            resources = body.get("resources") if isinstance(body.get("resources"), dict) else {}
+            out: dict[str, dict[str, int | str | None]] = {}
+            for bucket in ("core", "search"):
+                bdata = resources.get(bucket)
+                if isinstance(bdata, dict):
+                    snap_item: dict[str, int | str | None] = {
+                        "remaining": bdata.get("remaining"),
+                        "limit": bdata.get("limit"),
+                        "reset": bdata.get("reset"),
+                        "resource": bucket,
+                    }
+                    out[bucket] = snap_item
+                    _last_rate_limit_by_resource[bucket] = snap_item
+            if out:
+                _gh_rate_limit_cache = (now_mono, out)
+                return out
+    except Exception:
+        pass
+    return dict(_last_rate_limit_by_resource)
+
+
+@mcp.custom_route("/internal/status", methods=["GET"])
+async def internal_status(request: Request) -> JSONResponse:
+    refresh = request.query_params.get("refresh", "") in {"1", "true", "yes"}
+    rate_limits = await _get_cached_github_rate_limit(refresh=refresh)
+    return JSONResponse(
+        {
+            "ok": True,
+            "service": "github",
+            "uptime_seconds": max(0, int(time.monotonic() - _SERVER_START_MONO)),
+            "git_commit": _get_git_short_sha(),
+            "rate_limits": rate_limits,
+        }
+    )
+
+
 def create_http_app():
-    return mcp.http_app(path="/mcp", stateless_http=True)
+    return mcp.http_app(
+        path="/mcp",
+        stateless_http=True,
+        middleware=[Middleware(MCPTelemetryMiddleware, service_name="github")],
+    )
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="127.0.0.1", port=8102, path="/mcp", stateless_http=True)
+    uvicorn.run(create_http_app(), host="127.0.0.1", port=8102)

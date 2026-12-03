@@ -1,6 +1,7 @@
 mcp.example.com {
     log_skip /<SECRET_PATH_NOTES>/mcp
     log_skip /<SECRET_PATH_GITHUB>/mcp
+    log_skip /<SECRET_PATH_DASHBOARD>*
 
     handle /<SECRET_PATH_NOTES>/mcp {
         rewrite * /mcp
@@ -11,6 +12,16 @@ mcp.example.com {
     handle /<SECRET_PATH_GITHUB>/mcp {
         rewrite * /mcp
         reverse_proxy 127.0.0.1:8102 {
+            flush_interval -1
+        }
+    }
+    redir /<SECRET_PATH_DASHBOARD> /<SECRET_PATH_DASHBOARD>/ 302
+    handle_path /<SECRET_PATH_DASHBOARD>/* {
+        header {
+            Referrer-Policy "no-referrer"
+            X-Robots-Tag "noindex, nofollow"
+        }
+        reverse_proxy 127.0.0.1:8103 {
             flush_interval -1
         }
     }

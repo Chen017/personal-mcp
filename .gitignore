@@ -6,3 +6,7 @@ __pycache__/
 .mypy_cache/
 *.log
 .firecrawl_usage.json
+data/
+*.db
+*.db-wal
+*.db-shm

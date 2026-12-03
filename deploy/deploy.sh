@@ -86,10 +86,12 @@ if [ ! -f "$ENV_FILE" ]; then
     INTERNAL_TOKEN="$(openssl rand -hex 32)"
     SECRET_NOTES="$(openssl rand -hex 32)"
     SECRET_GITHUB="$(openssl rand -hex 32)"
+    SECRET_DASHBOARD="$(openssl rand -hex 32)"
 
     sed -i "s|replace_with_same_64_hex_as_php_config|${INTERNAL_TOKEN}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_1|${SECRET_NOTES}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_2|${SECRET_GITHUB}|g" "$ENV_FILE"
+    sed -i "s|replace_with_64_hex_chars_3|${SECRET_DASHBOARD}|g" "$ENV_FILE"
 
     escape_sed_repl() {
         printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
@@ -120,11 +122,18 @@ if [ ! -f "$ENV_FILE" ]; then
     $SUDO chown "$RUN_USER:$RUN_USER" "$ENV_FILE"
 else
     echo "    Existing ${ENV_FILE} detected; preserving all secrets."
+    if ! grep -qE "^SECRET_PATH_DASHBOARD=" "$ENV_FILE"; then
+        SECRET_DASHBOARD="$(openssl rand -hex 32)"
+        printf "\nSECRET_PATH_DASHBOARD=%s\n" "$SECRET_DASHBOARD" >> "$ENV_FILE"
+        echo "    Added missing SECRET_PATH_DASHBOARD to ${ENV_FILE}."
+    fi
     chmod 600 "$ENV_FILE"
 fi
 
+run_as_user mkdir -p "${INSTALL_DIR}/data"
+
 echo "==> [5/6] Installing and starting systemd services..."
-for svc in mcp-notes-web.service mcp-github.service; do
+for svc in mcp-notes-web.service mcp-github.service mcp-dashboard.service; do
     SRC="${INSTALL_DIR}/deploy/systemd/${svc}"
     DST="/etc/systemd/system/${svc}"
     TMP_SVC="$(mktemp)"
@@ -134,10 +143,21 @@ for svc in mcp-notes-web.service mcp-github.service; do
 done
 
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable mcp-notes-web mcp-github
-$SUDO systemctl restart mcp-notes-web mcp-github
+$SUDO systemctl enable mcp-notes-web mcp-github mcp-dashboard
+$SUDO systemctl restart mcp-notes-web mcp-github mcp-dashboard
 
-echo "==> [6/6] Running stateless Streamable HTTP health checks..."
+get_env_val() {
+    local key="$1"
+    grep -E "^${key}=" "$ENV_FILE" | head -n 1 | cut -d'=' -f2- || true
+}
+
+INTERNAL_TOKEN_VAL="$(get_env_val NOTES_INTERNAL_TOKEN)"
+PROBE_TOKEN_VAL="$(get_env_val INTERNAL_PROBE_TOKEN)"
+if [ -z "$PROBE_TOKEN_VAL" ]; then
+    PROBE_TOKEN_VAL="$INTERNAL_TOKEN_VAL"
+fi
+
+echo "==> [6/6] Running stateless Streamable HTTP & Dashboard health checks..."
 check_endpoint() {
     local name="$1"
     local port="$2"
@@ -148,6 +168,7 @@ check_endpoint() {
             -X POST "http://127.0.0.1:${port}/mcp" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json, text/event-stream" \
+            -H "X-MCP-Probe-Token: ${PROBE_TOKEN_VAL}" \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' || true)"
         if [ "$code" = "200" ]; then
             echo "    [OK] ${name} listening on 127.0.0.1:${port}/mcp (HTTP 200)"
@@ -163,14 +184,26 @@ check_endpoint() {
 check_endpoint "Personal Notes Web" 8101 "mcp-notes-web"
 check_endpoint "GitHub Personal" 8102 "mcp-github"
 
-get_env_val() {
-    local key="$1"
-    grep -E "^${key}=" "$ENV_FILE" | head -n 1 | cut -d'=' -f2- || true
+check_dashboard() {
+    local code="000"
+    for _ in $(seq 1 15); do
+        code="$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8103/healthz" || true)"
+        if [ "$code" = "200" ]; then
+            echo "    [OK] Probe & Analytics Dashboard listening on 127.0.0.1:8103/healthz (HTTP 200)"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "[ERROR] Dashboard health check failed on port 8103 (last HTTP=${code}). Recent logs:" >&2
+    $SUDO journalctl -u "mcp-dashboard" -n 30 --no-pager >&2 || true
+    return 1
 }
+
+check_dashboard
 
 SECRET_NOTES_VAL="$(get_env_val SECRET_PATH_NOTES)"
 SECRET_GITHUB_VAL="$(get_env_val SECRET_PATH_GITHUB)"
-INTERNAL_TOKEN_VAL="$(get_env_val NOTES_INTERNAL_TOKEN)"
+SECRET_DASHBOARD_VAL="$(get_env_val SECRET_PATH_DASHBOARD)"
 FC_VAL="$(get_env_val FIRECRAWL_API_KEY)"
 FC_MULTI_VAL="$(get_env_val FIRECRAWL_API_KEYS)"
 GH_VAL="$(get_env_val GITHUB_PAT)"
@@ -181,7 +214,7 @@ echo "======================================================================"
 echo " Deployment succeeded! Summary & Next Steps:"
 echo "======================================================================"
 echo "1) Service status:"
-echo "   sudo systemctl status mcp-notes-web mcp-github"
+echo "   sudo systemctl status mcp-notes-web mcp-github mcp-dashboard"
 echo ""
 NEEDS_FC=0
 if [ -z "$FC_MULTI_VAL" ] && [[ "$FC_VAL" == *"xxxx"* || -z "$FC_VAL" ]]; then
@@ -190,7 +223,7 @@ fi
 if [ "$NEEDS_FC" = "1" ] || [[ "$GH_VAL" == *"xxxx"* || "$OWNER_VAL" == "your-github-username" ]]; then
     echo "2) IMPORTANT - Fill remaining placeholders in ${ENV_FILE}, then restart:"
     echo "   nano ${ENV_FILE}"
-    echo "   sudo systemctl restart mcp-notes-web mcp-github"
+    echo "   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard"
     echo ""
 fi
 SHOW_SECRETS=0
@@ -205,21 +238,24 @@ if [ "$SHOW_SECRETS" = "1" ]; then
     echo "   'mcp_internal_token' => '${INTERNAL_TOKEN_VAL}',"
     echo "   'mcp_internal_user_id' => 1,"
     echo ""
-    echo "4) Gemini Custom Apps URLs (replace mcp.example.com with your domain):"
+    echo "4) Capability URLs (replace mcp.example.com with your domain):"
     echo "   - Personal Notes Web: https://mcp.example.com/${SECRET_NOTES_VAL}/mcp"
     echo "   - GitHub Personal:    https://mcp.example.com/${SECRET_GITHUB_VAL}/mcp"
+    echo "   - Probe Dashboard:    https://mcp.example.com/${SECRET_DASHBOARD_VAL}/"
     echo ""
     if command -v caddy >/dev/null 2>&1; then
         echo "5) Detected Caddy — ready-to-use Caddyfile snippet:"
         echo "----------------------------------------------------------------------"
         sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
             -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            -e "s|<SECRET_PATH_DASHBOARD>|${SECRET_DASHBOARD_VAL}|g" \
             "${INSTALL_DIR}/deploy/caddy/Caddyfile.example"
     elif command -v nginx >/dev/null 2>&1; then
         echo "5) Detected Nginx — ready-to-use server block:"
         echo "----------------------------------------------------------------------"
         sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
             -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            -e "s|<SECRET_PATH_DASHBOARD>|${SECRET_DASHBOARD_VAL}|g" \
             "${INSTALL_DIR}/deploy/nginx/mcp.example.com.conf"
     else
         echo "5) Reverse proxy templates are located under ${INSTALL_DIR}/deploy/{nginx,caddy}/"
