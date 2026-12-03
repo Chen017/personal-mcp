@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -52,14 +53,32 @@ def _extract_client_ip(scope: dict[str, Any], headers: dict[str, str]) -> str:
     return ""
 
 
+def get_dashboard_probe_token() -> str:
+    """Derive a probe token for dashboard->MCP requests without leaking NOTES_INTERNAL_TOKEN externally."""
+    explicit = os.getenv("INTERNAL_PROBE_TOKEN", "").strip()
+    if explicit:
+        return explicit
+    dash_secret = os.getenv("SECRET_PATH_DASHBOARD", "").strip()
+    if dash_secret and not dash_secret.startswith("replace_with_"):
+        return hashlib.sha256(f"mcp-probe:{dash_secret}".encode()).hexdigest()
+    return os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
+
+
 def _is_internal_probe(headers: dict[str, str]) -> bool:
     provided = headers.get("x-mcp-probe-token", "").strip()
     if not provided:
         return False
-    expected = os.getenv("INTERNAL_PROBE_TOKEN", "").strip() or os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
-    if not expected:
-        return False
-    return hmac.compare_digest(provided, expected)
+    candidates: list[str] = []
+    explicit = os.getenv("INTERNAL_PROBE_TOKEN", "").strip()
+    if explicit:
+        candidates.append(explicit)
+    dash_secret = os.getenv("SECRET_PATH_DASHBOARD", "").strip()
+    if dash_secret and not dash_secret.startswith("replace_with_"):
+        candidates.append(hashlib.sha256(f"mcp-probe:{dash_secret}".encode()).hexdigest())
+    notes_tok = os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
+    if notes_tok:
+        candidates.append(notes_tok)
+    return any(hmac.compare_digest(provided, expected) for expected in candidates)
 
 
 def _parse_jsonrpc_request(raw_body: bytes) -> dict[str, Any]:
@@ -114,7 +133,7 @@ def _parse_jsonrpc_request(raw_body: bytes) -> dict[str, Any]:
     return info
 
 
-def _extract_json_objects_from_response(raw_bytes: bytes) -> list[dict[str, Any]]:
+def extract_json_objects_from_response(raw_bytes: bytes) -> list[dict[str, Any]]:
     if not raw_bytes:
         return []
     text = raw_bytes.decode("utf-8", errors="replace").strip()
@@ -154,7 +173,7 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
         "cache_hit": False,
         "error_summary": "" if http_status < 400 else f"HTTP {http_status}",
     }
-    objs = _extract_json_objects_from_response(raw_bytes)
+    objs = extract_json_objects_from_response(raw_bytes)
     for msg in objs:
         if "error" in msg and isinstance(msg["error"], dict):
             err_msg = str(msg["error"].get("message") or msg["error"])

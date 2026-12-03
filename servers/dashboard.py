@@ -16,11 +16,16 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from common.guard import extract_json_objects_from_response, get_dashboard_probe_token
 from common.telemetry import get_telemetry_store
 
 load_dotenv()
 
 _test_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
+    "notes_web": None,
+    "github": None,
+}
+_test_mcp_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "notes_web": None,
     "github": None,
 }
@@ -33,10 +38,14 @@ def set_test_probe_transports(
     *,
     notes_web: httpx.AsyncBaseTransport | None = None,
     github: httpx.AsyncBaseTransport | None = None,
+    notes_web_mcp: httpx.AsyncBaseTransport | None = None,
+    github_mcp: httpx.AsyncBaseTransport | None = None,
 ) -> None:
-    """Test hook to inject mock transports for internal service probes."""
+    """Test hook to inject mock transports for internal and MCP handshake probes."""
     _test_probe_transports["notes_web"] = notes_web
     _test_probe_transports["github"] = github
+    _test_mcp_probe_transports["notes_web"] = notes_web_mcp
+    _test_mcp_probe_transports["github"] = github_mcp
     _probe_clients.clear()
 
 
@@ -99,6 +108,97 @@ async def api_healthz(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "service": "dashboard"})
 
 
+def _resolve_mcp_probe_target(service_name: str, request: Request) -> tuple[str, str]:
+    secret_env = "SECRET_PATH_NOTES" if service_name == "notes_web" else "SECRET_PATH_GITHUB"
+    secret_path = os.getenv(secret_env, "").strip().strip("/")
+    explicit_base = os.getenv("MCP_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    host = (request.headers.get("host") or "").strip()
+    host_only = host.split(":")[0].strip("[]").lower()
+
+    if secret_path and not secret_path.startswith("replace_with_"):
+        if explicit_base:
+            return f"{explicit_base}/{secret_path}/mcp", "public"
+        if host_only and host_only not in {"127.0.0.1", "localhost", "::1", "testserver"}:
+            return f"https://{host}/{secret_path}/mcp", "public"
+
+    local_port = 8101 if service_name == "notes_web" else 8102
+    return f"http://127.0.0.1:{local_port}/mcp", "local"
+
+
+async def _probe_mcp_endpoint(service_name: str, url: str, mode: str) -> dict[str, Any]:
+    """Run a fresh-connection TCP/TLS/HTTP + MCP JSON-RPC tools/list handshake probe."""
+    transport = _test_mcp_probe_transports.get(service_name)
+    probe_token = get_dashboard_probe_token()
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Connection": "close",
+        "User-Agent": "Personal-MCP-Probe/1.0",
+    }
+    if probe_token:
+        headers["X-MCP-Probe-Token"] = probe_token
+
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
+            resp = await client.post(
+                url,
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": "probe", "method": "tools/list", "params": {}},
+            )
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if resp.status_code != 200:
+            return {
+                "online": False,
+                "latency_ms": latency_ms,
+                "mode": mode,
+                "tools_count": 0,
+                "http_status": resp.status_code,
+                "error": f"HTTP {resp.status_code}",
+            }
+
+        objs = extract_json_objects_from_response(resp.content)
+        tools_count = 0
+        rpc_error = ""
+        for msg in objs:
+            if isinstance(msg.get("error"), dict):
+                rpc_error = str(msg["error"].get("message") or msg["error"])[:200]
+                break
+            result = msg.get("result")
+            if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                tools_count = len(result["tools"])
+                break
+
+        if rpc_error or tools_count <= 0:
+            return {
+                "online": False,
+                "latency_ms": latency_ms,
+                "mode": mode,
+                "tools_count": tools_count,
+                "http_status": resp.status_code,
+                "error": rpc_error or "Invalid MCP tools/list response (0 tools).",
+            }
+
+        return {
+            "online": True,
+            "latency_ms": latency_ms,
+            "mode": mode,
+            "tools_count": tools_count,
+            "http_status": resp.status_code,
+            "error": "",
+        }
+    except Exception as exc:
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        return {
+            "online": False,
+            "latency_ms": latency_ms,
+            "mode": mode,
+            "tools_count": 0,
+            "http_status": 0,
+            "error": str(exc)[:220],
+        }
+
+
 async def api_overview(request: Request) -> JSONResponse:
     range_key = request.query_params.get("range", "24h").strip()
     service = request.query_params.get("service", "all").strip()
@@ -107,7 +207,12 @@ async def api_overview(request: Request) -> JSONResponse:
     store = get_telemetry_store()
     overview = store.get_overview(range_key=range_key, service=service)
 
-    notes_probe, gh_probe = await asyncio.gather(
+    notes_mcp_url, notes_mode = _resolve_mcp_probe_target("notes_web", request)
+    gh_mcp_url, gh_mode = _resolve_mcp_probe_target("github", request)
+
+    notes_mcp_probe, gh_mcp_probe, notes_probe, gh_probe = await asyncio.gather(
+        _probe_mcp_endpoint("notes_web", notes_mcp_url, notes_mode),
+        _probe_mcp_endpoint("github", gh_mcp_url, gh_mode),
         _probe_service("notes_web", _notes_status_url(), refresh=refresh_quota),
         _probe_service("github", _github_status_url(), refresh=refresh_quota),
     )
@@ -125,21 +230,26 @@ async def api_overview(request: Request) -> JSONResponse:
         {
             "ok": True,
             "host": request.headers.get("host", "localhost"),
+            "probed_at": time.time(),
             "overview": overview,
             "probes": {
                 "notes_web": {
-                    "online": bool(notes_probe.get("online")),
-                    "latency_ms": notes_probe.get("latency_ms"),
+                    "online": bool(notes_mcp_probe.get("online")),
+                    "latency_ms": notes_mcp_probe.get("latency_ms"),
+                    "probe_mode": notes_mcp_probe.get("mode", "local"),
+                    "tools_count": notes_mcp_probe.get("tools_count", 0),
                     "diagnostics": notes_probe.get("diagnostics") or {},
-                    "error": notes_probe.get("error", ""),
+                    "error": notes_mcp_probe.get("error") or notes_probe.get("error", ""),
                 },
                 "github": {
-                    "online": bool(gh_probe.get("online")),
-                    "latency_ms": gh_probe.get("latency_ms"),
+                    "online": bool(gh_mcp_probe.get("online")),
+                    "latency_ms": gh_mcp_probe.get("latency_ms"),
+                    "probe_mode": gh_mcp_probe.get("mode", "local"),
+                    "tools_count": gh_mcp_probe.get("tools_count", 0),
                     "uptime_seconds": gh_probe.get("uptime_seconds", 0),
                     "git_commit": gh_probe.get("git_commit", "unknown"),
                     "rate_limits": gh_probe.get("rate_limits") or {},
-                    "error": gh_probe.get("error", ""),
+                    "error": gh_mcp_probe.get("error") or gh_probe.get("error", ""),
                 },
                 "siyuan": siyuan,
             },
@@ -585,7 +695,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="card-head">
           <div style="min-width:0;">
             <h2 class="card-title truncate">SiYuan Share 后端</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;">127.0.0.1:8081 · 内网回环</div>
+            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;">127.0.0.1:8081 · 实时 RPC 探测</div>
           </div>
           <span id="probeSyBadge" class="badge badge-neutral">--</span>
         </div>
@@ -875,6 +985,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
     }
 
+    function fmtLocalClock(tsSec) {
+      const d = new Date(tsSec * 1000);
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+
     function fmtLocalEventTime(tsSec) {
       const d = new Date(tsSec * 1000);
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
@@ -952,7 +1067,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function renderOverview(data) {
       state.overview = data;
-      document.getElementById('hostLabel').textContent = `${data.host || ''} · 实时探针与用量控制台`;
+      const probedAt = data.probed_at ? `最后探测 ${fmtLocalClock(data.probed_at)}` : '实时探针与用量控制台';
+      document.getElementById('hostLabel').textContent = `${data.host || ''} · ${probedAt}`;
 
       const probes = data.probes || {};
       const anyOffline = !probes.notes_web?.online || !probes.github?.online;
@@ -966,9 +1082,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const notes = probes.notes_web || {};
       const nd = notes.diagnostics || {};
-      document.getElementById('probeNotesSub').textContent = `127.0.0.1:8101 · ${nd.git_commit || '--'}`;
+      const nMode = notes.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
+      const nTools = notes.tools_count ? `${notes.tools_count} 工具` : 'MCP';
+      document.getElementById('probeNotesSub').textContent = `${nMode} · ${nTools} · ${nd.git_commit || '--'}`;
       const nb = document.getElementById('probeNotesBadge');
       nb.textContent = notes.online ? `${notes.latency_ms} ms` : '离线';
+      nb.title = notes.error || '完整 TCP+TLS+MCP 握手往返耗时';
       nb.className = `badge ${notes.online ? 'badge-ok' : 'badge-err'}`;
       document.getElementById('probeNotesUp').textContent = notes.online ? fmtUptime(nd.uptime_seconds) : '--';
       document.getElementById('probeNotesCache').textContent = notes.online ? `${Math.round((nd.cache_hit_rate || 0) * 100)}%` : '--';
@@ -976,9 +1095,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const gh = probes.github || {};
       const rl = gh.rate_limits || {};
-      document.getElementById('probeGhSub').textContent = `127.0.0.1:8102 · ${gh.git_commit || '--'}`;
+      const gMode = gh.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
+      const gTools = gh.tools_count ? `${gh.tools_count} 工具` : 'MCP';
+      document.getElementById('probeGhSub').textContent = `${gMode} · ${gTools} · ${gh.git_commit || '--'}`;
       const gb = document.getElementById('probeGhBadge');
       gb.textContent = gh.online ? `${gh.latency_ms} ms` : '离线';
+      gb.title = gh.error || '完整 TCP+TLS+MCP 握手往返耗时';
       gb.className = `badge ${gh.online ? 'badge-ok' : 'badge-err'}`;
       document.getElementById('probeGhUp').textContent = gh.online ? fmtUptime(gh.uptime_seconds) : '--';
       document.getElementById('probeGhCore').textContent = rl.core ? `${rl.core.remaining ?? '--'} / ${rl.core.limit ?? '--'}` : '--';

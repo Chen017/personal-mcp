@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -217,7 +218,7 @@ async def test_mcp_middleware_records_bm25_and_skips_internal_probes(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_notes_web_internal_status_caches_siyuan_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_notes_web_internal_status_probes_siyuan_live(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NOTES_INTERNAL_TOKEN", "tok-notes")
     calls = 0
 
@@ -255,21 +256,50 @@ async def test_notes_web_internal_status_caches_siyuan_probe(monkeypatch: pytest
 
             r2 = await client.get("/internal/status")
             assert r2.status_code == 200
-            assert calls == 1
-
-            r3 = await client.get("/internal/status?refresh=1")
-            assert r3.status_code == 200
             assert calls == 2
 
 
 @pytest.mark.asyncio
-async def test_dashboard_http_endpoints_pure_probe_mode() -> None:
+async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from common.guard import _is_internal_probe, get_dashboard_probe_token
+
+    monkeypatch.setenv("SECRET_PATH_DASHBOARD", "dash_secret_xyz")
+    monkeypatch.setenv("SECRET_PATH_NOTES", "notes_secret_123")
+    monkeypatch.setenv("SECRET_PATH_GITHUB", "gh_secret_456")
+    monkeypatch.delenv("INTERNAL_PROBE_TOKEN", raising=False)
+    monkeypatch.setenv("NOTES_INTERNAL_TOKEN", "super-secret-notes-tok")
+
+    derived_tok = get_dashboard_probe_token()
+    assert derived_tok and derived_tok != "super-secret-notes-tok"
+    assert _is_internal_probe({"x-mcp-probe-token": derived_tok}) is True
+
     class _MockProbe(httpx.AsyncBaseTransport):
         def __init__(self, payload: dict) -> None:
             self.payload = payload
 
         async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=self.payload)
+
+    seen_mcp_urls: list[tuple[str, str]] = []
+
+    class _MockMCPHandshake(httpx.AsyncBaseTransport):
+        def __init__(self, tools_count: int, *, sse: bool = False, fail: bool = False) -> None:
+            self.tools_count = tools_count
+            self.sse = sse
+            self.fail = fail
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            seen_mcp_urls.append((str(request.url), request.headers.get("X-MCP-Probe-Token", "")))
+            if self.fail:
+                return httpx.Response(502, text="Bad Gateway")
+            tools = [{"name": f"tool_{i}"} for i in range(self.tools_count)]
+            payload = {"jsonrpc": "2.0", "id": "probe", "result": {"tools": tools}}
+            if self.sse:
+                sse_body = f"event: message\ndata: {json.dumps(payload)}\n\n"
+                return httpx.Response(
+                    200, content=sse_body.encode("utf-8"), headers={"Content-Type": "text/event-stream"}
+                )
+            return httpx.Response(200, json=payload)
 
     dashboard.set_test_probe_transports(
         notes_web=_MockProbe(
@@ -306,6 +336,8 @@ async def test_dashboard_http_endpoints_pure_probe_mode() -> None:
                 },
             }
         ),
+        notes_web_mcp=_MockMCPHandshake(8, sse=True),
+        github_mcp=_MockMCPHandshake(13, sse=False),
     )
 
     dash_app = dashboard.create_http_app()
@@ -325,14 +357,34 @@ async def test_dashboard_http_endpoints_pure_probe_mode() -> None:
         assert r_hz.status_code == 200
         assert r_hz.json()["ok"] is True
 
-        r_ov = await client.get("/api/overview?range=24h&service=all")
+        r_ov = await client.get("/api/overview?range=24h&service=all", headers={"Host": "mcp.example.com"})
         assert r_ov.status_code == 200
         ov_data = r_ov.json()
         assert "kill_switch" not in ov_data
         assert "mailer" not in ov_data
+        assert ov_data["probed_at"] > 0
         assert ov_data["probes"]["notes_web"]["online"] is True
+        assert ov_data["probes"]["notes_web"]["probe_mode"] == "public"
+        assert ov_data["probes"]["notes_web"]["tools_count"] == 8
         assert ov_data["probes"]["github"]["online"] is True
+        assert ov_data["probes"]["github"]["probe_mode"] == "public"
+        assert ov_data["probes"]["github"]["tools_count"] == 13
         assert ov_data["probes"]["siyuan"]["share_count"] == 3
+
+        assert ("https://mcp.example.com/notes_secret_123/mcp", derived_tok) in seen_mcp_urls
+        assert ("https://mcp.example.com/gh_secret_456/mcp", derived_tok) in seen_mcp_urls
+
+        # If MCP handshake fails even when internal status is up, node must report offline
+        dashboard.set_test_probe_transports(
+            notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
+            github=_MockProbe({"ok": True, "rate_limits": {}}),
+            notes_web_mcp=_MockMCPHandshake(8, fail=True),
+            github_mcp=_MockMCPHandshake(13),
+        )
+        r_fail = await client.get("/api/overview?range=24h&service=all", headers={"Host": "mcp.example.com"})
+        assert r_fail.status_code == 200
+        assert r_fail.json()["probes"]["notes_web"]["online"] is False
+        assert "502" in r_fail.json()["probes"]["notes_web"]["error"]
 
         r_logs = await client.get("/api/logs?limit=10")
         assert r_logs.status_code == 200
