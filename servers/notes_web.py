@@ -3182,7 +3182,7 @@ async def _probe_siyuan_backend() -> dict[str, Any]:
     if not token:
         return {"configured": False, "ok": False, "share_count": 0, "latency_ms": None}
     started = time.monotonic()
-    res = await _call_siyuan_notes("notes_list_shares", {})
+    res = await _call_siyuan_notes("list_shares", {})
     latency_ms = round((time.monotonic() - started) * 1000.0, 1)
     if res.get("isError"):
         return {
@@ -3195,10 +3195,13 @@ async def _probe_siyuan_backend() -> dict[str, Any]:
     shares = res.get("shares") if isinstance(res.get("shares"), list) else []
     if not shares and isinstance(res.get("items"), list):
         shares = res["items"]
+    count = len(shares)
+    if count == 0 and isinstance(res.get("total_returned"), int):
+        count = res["total_returned"]
     return {
         "configured": True,
         "ok": True,
-        "share_count": len(shares),
+        "share_count": count,
         "latency_ms": latency_ms,
     }
 
