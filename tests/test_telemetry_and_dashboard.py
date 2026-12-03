@@ -348,6 +348,13 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         r_home = await client.get("/")
         assert r_home.status_code == 200
         assert "Personal MCP" in r_home.text
+        assert "viewport-fit=cover" in r_home.text
+        assert "@media (max-width: 639px)" in r_home.text
+        assert "@media (hover: hover)" in r_home.text
+        assert "touch-action: pan-y" in r_home.text
+        assert "touchstart" in r_home.text
+        assert "safe-area-inset-bottom" in r_home.text
+        assert "ResizeObserver" in r_home.text
         assert "prefers-reduced-motion" in r_home.text
         assert ":focus-visible" in r_home.text
         assert 'role="tablist"' in r_home.text

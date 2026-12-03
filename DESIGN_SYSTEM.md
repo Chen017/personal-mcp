@@ -68,17 +68,18 @@ All movement must explain state changes or spatial continuity:
 
 ## 4. Chart & Visualization Standards
 
-- **HiDPI Canvas (`#trendCanvas`)**: Scale backing store by `window.devicePixelRatio`, redraw on `resize` and theme switches, and render cubic Bezier splines with subtle vertical gradient fills (`globalAlpha: 0.22` fading to transparent).
-- **Scrub & Tooltip**: Hovering displays a dashed vertical crosshair, outer translucent halo + inner dot, and a frosted `#chartTooltip` clamped inside container bounds.
+- **HiDPI Canvas (`#trendCanvas`)**: Scale backing store by `window.devicePixelRatio`, redraw on `resize` and theme switches, and render cubic Bezier splines with subtle vertical gradient fills (`globalAlpha: 0.22` fading to transparent). Narrow viewports (`< 480px`) tighten canvas padding (`getChartPad`) and anchor first/last X-axis labels `left`/`right` with `4–5` ticks to prevent edge clipping.
+- **Scrub & Tooltip**: Hovering (`mousemove`) or touch scrubbing (`touchstart`/`touchmove` with `touch-action: pan-y` so vertical page scrolling remains fluid) displays a dashed vertical crosshair, outer translucent halo + inner dot, and a frosted `#chartTooltip` flipped away from the right edge and clamped cleanly inside container bounds.
 - **Browser-Local Timezone**: Always format chart bucket timestamps (`series.timestamps`) and event timestamps (`ev.ts`) in the viewer's browser timezone via `new Date(ts * 1000)` rather than displaying server-local strings.
 
 ---
 
 ## 5. Responsive, Accessibility & Data-Freshness Contract
 
-- **Breakpoints**:
-  - **Mobile (`< 640px`, tested down to `~360px`)**: Single-column probes and charts, 2-column compact KPI grid, horizontally scrollable `.segmented-track` without wrapping distortion, full-width wrapping log metadata.
-  - **Tablet (`>= 768px`)**: 3-column probe strip.
+- **Breakpoints & Mobile Ergonomics**:
+  - **Mobile (`< 640px`, tested at `~360px–390px`)**: Compact non-sticky header (`position: relative; padding-top: env(safe-area-inset-top, 0px)`), single-row brand + compact status pill, full-width segmented filter tracks (`#serviceSeg`, `#rangeSeg`, `#metricSeg`, `#logFilterSeg`) synced via `ResizeObserver` + `orientationchange`, 2-column compact KPI grid (`14px` card padding, `16px` radius, `24px` KPI numerals, min `12px` labels), single-column probes and cache summary grid, `16px` full-width `.search-input` preventing iOS Safari focus-zoom, `44px` minimum mobile `.log-row` tap targets with 2-row stacked layout (`.log-time` right-aligned on row 2), and safe-area-aware `.toast-pill` (`env(safe-area-inset-bottom)`).
+  - **Touch Hover Guard**: Wrap pointer-only `:hover` lifts/highlights inside `@media (hover: hover)` so mobile taps never leave cards stuck elevated; pair with `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />`.
+  - **Tablet (`>= 768px`)**: 3-column probe strip and sticky frosted header (`header.apple-glass`).
   - **Desktop (`>= 1024px`)**: 4-column KPI strip, `8:4` chart-to-tool-distribution split, `6:6` Firecrawl pool & GitHub/cache split.
 - **Keyboard & Screen Reader Semantics**:
   - Visible focus rings (`:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }`) on all tabs, buttons, search inputs, and expandable log rows.

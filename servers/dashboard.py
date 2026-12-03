@@ -291,7 +291,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex,nofollow" />
   <title>Personal MCP · Probe & Analytics</title>
@@ -480,7 +480,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border: 1px solid var(--border); background: var(--card-solid); color: var(--fg);
       cursor: pointer; font-family: inherit;
     }
-    .btn-pill:hover { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
     .btn-pill:active { transform: scale(0.96); }
 
     main { padding: 22px 0 42px; display: flex; flex-direction: column; gap: 18px; }
@@ -503,6 +502,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     .apple-card, .apple-card-static {
+      min-width: 0;
       background: var(--card);
       backdrop-filter: blur(18px);
       -webkit-backdrop-filter: blur(18px);
@@ -513,11 +513,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .apple-card {
       transition: transform 0.38s cubic-bezier(0.22, 1.25, 0.36, 1), border-color 0.25s ease, box-shadow 0.38s ease;
-    }
-    .apple-card:hover {
-      transform: translateY(-2px);
-      border-color: color-mix(in srgb, var(--fg) 18%, var(--card-border));
-      box-shadow: var(--shadow-hover);
     }
 
     @keyframes appleFadeUp {
@@ -538,24 +533,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .badge-info { background: color-mix(in srgb, var(--primary) 14%, transparent); color: var(--primary); }
     .badge-neutral { border: 1px solid var(--border); color: var(--muted); }
 
-    .probe-meta {
+    .probe-meta, .cache-summary-grid {
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
       padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); font-size: 12px;
     }
-    .probe-val { font-weight: 600; margin-top: 2px; }
+    .cache-summary-grid {
+      margin-top: 0; padding: 12px 14px; border-radius: 16px; border: 1px solid var(--card-border);
+    }
+    .probe-meta > div, .cache-summary-grid > div { min-width: 0; }
+    .probe-val { font-weight: 600; margin-top: 2px; overflow-wrap: break-word; }
 
     .kpi-val { font-size: 28px; font-weight: 600; margin: 10px 0 8px; line-height: 1.1; }
     @media (min-width: 640px) { .kpi-val { font-size: 32px; } }
     .kpi-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); }
     .kpi-foot strong { color: var(--fg); }
 
-    .chart-box { position: relative; width: 100%; height: 260px; margin-top: 12px; user-select: none; }
+    .chart-box { position: relative; width: 100%; height: 260px; margin-top: 12px; user-select: none; touch-action: pan-y; }
     canvas#trendCanvas { width: 100%; height: 100%; display: block; }
     .chart-tooltip {
       position: absolute; top: 10px; left: 10px; pointer-events: none; opacity: 0;
       transition: opacity 0.14s ease; border-radius: 14px; padding: 9px 12px; font-size: 12px;
       border: 1px solid var(--card-border); background: color-mix(in srgb, var(--card-solid) 90%, transparent);
       backdrop-filter: blur(16px); box-shadow: 0 10px 25px rgba(0,0,0,0.14);
+      max-width: calc(100% - 20px);
     }
 
     .progress-track { width: 100%; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
@@ -582,7 +582,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
       font-family: inherit; font-size: 12px; transition: background-color 0.18s ease;
     }
-    .log-row:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+    .log-row:active { background: color-mix(in srgb, var(--fg) 7%, transparent); }
     .log-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 220px; }
     .log-right { display: flex; align-items: center; gap: 12px; color: var(--muted); flex-shrink: 0; }
     .log-detail { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.34s cubic-bezier(0.16, 1, 0.3, 1); }
@@ -595,7 +595,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     .toast-pill {
-      position: fixed; bottom: 20px; left: 50%; z-index: 60;
+      position: fixed; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); left: 50%; z-index: 60;
+      max-width: calc(100vw - 24px);
       transform: translate(-50%, 24px) scale(0.94); opacity: 0; pointer-events: none;
       padding: 9px 16px; border-radius: 999px; font-size: 12px; font-weight: 500;
       background: color-mix(in srgb, var(--card-solid) 94%, transparent);
@@ -605,6 +606,64 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       transition: transform 0.44s cubic-bezier(0.22, 1.25, 0.36, 1), opacity 0.25s ease;
     }
     .toast-pill.show { transform: translate(-50%, 0) scale(1); opacity: 1; }
+
+    @media (hover: hover) {
+      .btn-pill:hover { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
+      .apple-card:hover {
+        transform: translateY(-2px);
+        border-color: color-mix(in srgb, var(--fg) 18%, var(--card-border));
+        box-shadow: var(--shadow-hover);
+      }
+      .log-row:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+    }
+
+    @media (max-width: 639px) {
+      .container { padding: 0 12px; }
+      header.apple-glass {
+        position: relative;
+        padding-top: env(safe-area-inset-top, 0px);
+      }
+      .header-inner { padding: 10px 0; gap: 10px; }
+      .brand-row { width: 100%; gap: 10px; }
+      .brand-icon { width: 32px; height: 32px; border-radius: 10px; }
+      .title-row { gap: 6px; flex-wrap: nowrap; }
+      .title-row h1 { font-size: 15px; white-space: nowrap; }
+      .status-pill { padding: 2px 8px; gap: 5px; white-space: nowrap; }
+      .controls-row { width: 100%; gap: 8px; }
+      #serviceSeg { width: 100%; display: flex; }
+      #serviceSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 8px; }
+      #rangeSeg { flex: 1; display: flex; }
+      #rangeSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 6px; }
+      #themeBtn { flex-shrink: 0; min-height: 36px; padding: 6px 14px; }
+
+      main { padding: 14px 0 calc(32px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
+      .grid-3, .grid-kpi, .grid-12 { gap: 10px; }
+      .apple-card, .apple-card-static { padding: 14px; border-radius: 16px; }
+      .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+      .kpi-val { font-size: 24px; margin: 8px 0 6px; }
+      .kpi-foot { gap: 4px 8px; line-height: 1.35; }
+      .probe-meta, .cache-summary-grid { gap: 6px; padding-top: 10px; margin-top: 10px; }
+      .cache-summary-grid { padding: 10px 12px; }
+
+      .chart-box { height: 210px; }
+      #metricSeg, #logFilterSeg { width: 100%; display: flex; }
+      #metricSeg .segmented-btn, #logFilterSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 8px; }
+      #refreshQuotaBtn, #refreshQuotaBtn2 { min-height: 34px; flex-shrink: 0; }
+
+      .log-toolbar { width: 100%; flex-direction: column; align-items: stretch; gap: 8px; }
+      .search-input { width: 100%; font-size: 16px; padding: 8px 14px; }
+      .log-row {
+        flex-direction: column; align-items: stretch; gap: 6px;
+        padding: 10px 8px; min-height: 44px;
+      }
+      .log-left { flex: none; width: 100%; }
+      .log-right {
+        width: 100%; flex-wrap: wrap; justify-content: flex-start; gap: 4px 10px;
+      }
+      .log-time { margin-left: auto; }
+      .log-drawer { padding: 10px; }
+      #loadMoreBtn { width: 100%; justify-content: center; min-height: 40px; }
+    }
 
     .new-flash { animation: appleFadeUp 0.45s cubic-bezier(0.16, 1, 0.3, 1); }
 
@@ -882,7 +941,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div style="padding:12px 14px;border-radius:16px;border:1px solid var(--card-border);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:12px;">
+        <div class="cache-summary-grid">
           <div>
             <div class="muted">本地缓存条目</div>
             <div class="probe-val num" id="cacheEntries">--</div>
@@ -1079,9 +1138,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         });
       });
 
-      const active = btns.find(b => b.classList.contains('active')) || btns[0];
-      requestAnimationFrame(() => pos(active, true));
-      window.addEventListener('resize', () => pos(btns.find(b => b.classList.contains('active')), true));
+      const syncActive = () => pos(btns.find(b => b.classList.contains('active')) || btns[0], true);
+      requestAnimationFrame(syncActive);
+      window.addEventListener('resize', syncActive);
+      window.addEventListener('orientationchange', () => setTimeout(syncActive, 60));
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(syncActive);
+        ro.observe(track);
+      }
     }
 
     async function loadOverview(refreshQuota = false) {
@@ -1255,8 +1319,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const rangeNames = { '1h': '过去 1 小时', '24h': '过去 24 小时', '7d': '过去 7 天', '30d': '过去 30 天' };
-      document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 本地时间 · 悬停查看精确数值`;
+      document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 本地时间 · 悬停或触控查看数值`;
       drawChart();
+    }
+
+    function getChartPad(width) {
+      return {
+        top: 16,
+        right: width < 480 ? 10 : 16,
+        bottom: 26,
+        left: width < 480 ? 38 : 46,
+      };
     }
 
     function getChartLabels(series) {
@@ -1279,7 +1352,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const W = rect.width;
       const H = rect.height;
-      const pad = { top: 18, right: 16, bottom: 28, left: 46 };
+      const pad = getChartPad(W);
       const plotW = W - pad.left - pad.right;
       const plotH = H - pad.top - pad.bottom;
 
@@ -1352,12 +1425,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       ctx.stroke();
 
       ctx.fillStyle = mutedCol;
-      ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      const maxLabels = W < 480 ? 5 : 10;
+      const maxLabels = W < 420 ? 4 : W < 640 ? 5 : 10;
       const skip = Math.max(1, Math.ceil(labels.length / maxLabels));
       labels.forEach((lbl, i) => {
         if (i % skip !== 0 && i !== labels.length - 1) return;
+        if (i === 0) ctx.textAlign = 'left';
+        else if (i === labels.length - 1) ctx.textAlign = 'right';
+        else ctx.textAlign = 'center';
         ctx.fillText(lbl, pts[i].x, pad.top + plotH + 8);
       });
 
@@ -1385,13 +1460,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     const chartContainer = document.getElementById('chartContainer');
     const tooltip = document.getElementById('chartTooltip');
-    chartContainer.addEventListener('mousemove', (e) => {
+
+    function updateChartScrub(clientX) {
       const series = state.overview?.overview?.series;
       const labels = getChartLabels(series);
       if (!series || !labels.length) return;
       const rect = chartContainer.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const ratio = Math.max(0, Math.min(1, (x - 46) / Math.max(1, rect.width - 62)));
+      const pad = getChartPad(rect.width);
+      const plotW = Math.max(1, rect.width - pad.left - pad.right);
+      const x = clientX - rect.left;
+      const ratio = Math.max(0, Math.min(1, (x - pad.left) / plotW));
       const idx = Math.round(ratio * (labels.length - 1));
       if (idx !== state.hoverIdx) { state.hoverIdx = idx; drawChart(); }
       document.getElementById('ttTime').textContent = labels[idx];
@@ -1400,14 +1478,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">估算 Tokens</span><strong>${fmtCompact(series.tokens[idx] || 0)}</strong></div>
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Credits</span><strong>${series.credits[idx] || 0} cr</strong></div>
       `;
-      tooltip.style.left = Math.min(rect.width - (tooltip.offsetWidth || 160) - 8, Math.max(10, x + 14)) + 'px';
+      const tipWidth = tooltip.offsetWidth || 168;
+      const preferLeft = x > rect.width * 0.56;
+      const rawLeft = preferLeft ? x - tipWidth - 12 : x + 12;
+      tooltip.style.left = Math.max(8, Math.min(rect.width - tipWidth - 8, rawLeft)) + 'px';
       tooltip.style.opacity = '1';
-    });
-    chartContainer.addEventListener('mouseleave', () => {
+    }
+
+    function clearChartScrub() {
       state.hoverIdx = -1;
       tooltip.style.opacity = '0';
       drawChart();
-    });
+    }
+
+    chartContainer.addEventListener('mousemove', (e) => updateChartScrub(e.clientX));
+    chartContainer.addEventListener('mouseleave', clearChartScrub);
+    chartContainer.addEventListener('touchstart', (e) => {
+      if (e.touches && e.touches.length) updateChartScrub(e.touches[0].clientX);
+    }, { passive: true });
+    chartContainer.addEventListener('touchmove', (e) => {
+      if (e.touches && e.touches.length) updateChartScrub(e.touches[0].clientX);
+    }, { passive: true });
+    chartContainer.addEventListener('touchend', clearChartScrub);
+    chartContainer.addEventListener('touchcancel', clearChartScrub);
 
     async function loadLogsInitial() {
       state.pendingLogs = [];
@@ -1532,7 +1625,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
                 <span>${ev.firecrawl_credits ? ev.firecrawl_credits + ' cr' : '0 cr'}</span>
                 <span>${Math.round(ev.latency_ms)}ms</span>
-                <span class="mono">${esc(localTime)}</span>
+                <span class="mono log-time">${esc(localTime)}</span>
               </div>
             </button>
             <div class="log-detail ${expanded}" id="detail-${ev.id}">
