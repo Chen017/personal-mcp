@@ -3,10 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - LICENSE
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -21,7 +17,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Lint, compile & pytest (Python ${{ matrix.python-version }})
+    name: Lint, typecheck & pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -51,6 +47,9 @@ jobs:
 
       - name: Check formatting
         run: uv run ruff format --check .
+
+      - name: Run mypy type check
+        run: uv run mypy common servers
 
       - name: Check Python bytecode compilation
         run: uv run python -m compileall -q common servers tests

@@ -106,10 +106,12 @@ def _parse_jsonrpc_request(raw_body: bytes) -> dict[str, Any]:
 
     method = str(msg.get("method") or "").strip()
     info["rpc_method"] = method
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    raw_params = msg.get("params")
+    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
     if method == "initialize":
-        cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        raw_cinfo = params.get("clientInfo")
+        cinfo: dict[str, Any] = raw_cinfo if isinstance(raw_cinfo, dict) else {}
         info["client_name"] = str(cinfo.get("name") or "").strip()
         info["client_version"] = str(cinfo.get("version") or "").strip()
         info["args_preview"] = sanitize_args_preview(
@@ -167,26 +169,28 @@ def extract_json_objects_from_response(raw_bytes: bytes) -> list[dict[str, Any]]
 
 
 def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, Any]:
-    out = {
-        "status": "error" if http_status >= 400 else "ok",
-        "firecrawl_credits": 0.0,
-        "cache_hit": False,
-        "error_summary": "" if http_status < 400 else f"HTTP {http_status}",
-    }
+    status = "error" if http_status >= 400 else "ok"
+    firecrawl_credits = 0.0
+    cache_hit = False
+    error_summary = "" if http_status < 400 else f"HTTP {http_status}"
+
     objs = extract_json_objects_from_response(raw_bytes)
     for msg in objs:
         if "error" in msg and isinstance(msg["error"], dict):
             err_msg = str(msg["error"].get("message") or msg["error"])
-            out["status"] = "error"
-            out["error_summary"] = err_msg[:400]
-            return out
+            return {
+                "status": "error",
+                "firecrawl_credits": firecrawl_credits,
+                "cache_hit": cache_hit,
+                "error_summary": err_msg[:400],
+            }
 
         result = msg.get("result")
         if not isinstance(result, dict):
             continue
 
         if result.get("isError"):
-            out["status"] = "error"
+            status = "error"
 
         structured = result.get("structuredContent")
         candidates: list[dict[str, Any]] = []
@@ -205,34 +209,39 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
                                 candidates.append(parsed_inner)
                         except Exception:
                             pass
-                    if result.get("isError") and not out["error_summary"] and isinstance(txt, str):
-                        out["error_summary"] = txt[:400]
+                    if result.get("isError") and not error_summary and isinstance(txt, str):
+                        error_summary = txt[:400]
 
         for payload in candidates:
             if payload.get("isError"):
-                out["status"] = "error"
-                if not out["error_summary"] and payload.get("error"):
-                    out["error_summary"] = str(payload["error"])[:400]
+                status = "error"
+                if not error_summary and payload.get("error"):
+                    error_summary = str(payload["error"])[:400]
 
             if payload.get("cached") is True:
-                out["cache_hit"] = True
+                cache_hit = True
 
             cu = payload.get("credit_usage")
             if isinstance(cu, dict):
                 if cu.get("cached") is True:
-                    out["cache_hit"] = True
+                    cache_hit = True
                 scope_val = str(cu.get("scope") or "")
                 credits_val = cu.get("credits_used")
                 if (
-                    not out["cache_hit"]
+                    not cache_hit
                     and scope_val in {"this_call", "job_total"}
                     and isinstance(credits_val, (int, float))
                     and not isinstance(credits_val, bool)
                     and credits_val > 0
                 ):
-                    out["firecrawl_credits"] += float(credits_val)
+                    firecrawl_credits += float(credits_val)
 
-    return out
+    return {
+        "status": status,
+        "firecrawl_credits": firecrawl_credits,
+        "cache_hit": cache_hit,
+        "error_summary": error_summary,
+    }
 
 
 class MCPTelemetryMiddleware:
@@ -329,7 +338,7 @@ class MCPTelemetryMiddleware:
             resp_bytes = b"".join(resp_parts)
             resp_text = resp_bytes.decode("utf-8", errors="replace")
             if exc_raised is not None:
-                resp_meta = {
+                resp_meta: dict[str, Any] = {
                     "status": "error",
                     "firecrawl_credits": 0.0,
                     "cache_hit": False,
@@ -351,19 +360,19 @@ class MCPTelemetryMiddleware:
                 rpc_method=req_info["rpc_method"] or "unknown",
                 tool_name=req_info["tool_name"],
                 is_bm25=req_info["is_bm25"],
-                status=resp_meta["status"],
+                status=str(resp_meta["status"]),
                 http_status=http_status,
                 latency_ms=latency_ms,
                 input_chars=in_chars,
                 output_chars=out_chars,
                 est_input_tokens=in_tokens,
                 est_output_tokens=out_tokens,
-                firecrawl_credits=resp_meta["firecrawl_credits"],
-                cache_hit=resp_meta["cache_hit"],
+                firecrawl_credits=float(resp_meta["firecrawl_credits"]),
+                cache_hit=bool(resp_meta["cache_hit"]),
                 client_ip=client_ip,
                 user_agent=user_agent,
                 client_name=req_info["client_name"],
                 client_version=req_info["client_version"],
                 args_preview=req_info["args_preview"],
-                error_summary=resp_meta["error_summary"],
+                error_summary=str(resp_meta["error_summary"]),
             )

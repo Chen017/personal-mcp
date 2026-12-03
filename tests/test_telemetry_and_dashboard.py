@@ -348,6 +348,10 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         r_home = await client.get("/")
         assert r_home.status_code == 200
         assert "Personal MCP" in r_home.text
+        assert "prefers-reduced-motion" in r_home.text
+        assert ":focus-visible" in r_home.text
+        assert 'role="tablist"' in r_home.text
+        assert 'aria-live="polite"' in r_home.text
         assert "紧急熔断" not in r_home.text
         assert "发送测试邮件" not in r_home.text
         assert r_home.headers.get("Referrer-Policy") == "no-referrer"

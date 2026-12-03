@@ -819,7 +819,8 @@ def _cache_crawl_pages(items: list[dict[str, Any]], *, only_main_content: bool =
         md = item.get("markdown")
         if not isinstance(md, str) or not md:
             continue
-        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        raw_meta = item.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         page_url = ""
         for candidate in (meta.get("sourceURL"), meta.get("url"), item.get("url")):
             if isinstance(candidate, str) and candidate.strip():
@@ -1121,8 +1122,10 @@ async def _fc_request_with_slot(
 
 
 def _extract_scrape_id(scrape_resp: dict) -> str:
-    data = scrape_resp.get("data") if isinstance(scrape_resp.get("data"), dict) else {}
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    raw_data = scrape_resp.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_meta = data.get("metadata")
+    metadata: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     for candidate in (
         metadata.get("scrapeId"),
         metadata.get("scrape_id"),
@@ -1151,8 +1154,10 @@ def _extract_fc_credits(resp_body: dict[str, Any] | None) -> int | float | None:
     """Extract native Firecrawl credit usage from top-level, data, or data.metadata."""
     if not isinstance(resp_body, dict):
         return None
-    data = resp_body.get("data") if isinstance(resp_body.get("data"), dict) else {}
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    raw_data = resp_body.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_meta = data.get("metadata")
+    metadata: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     for container in (resp_body, data, metadata):
         for key in ("creditsUsed", "creditsBilled", "credits_used", "credits_billed"):
             normalized = _normalize_credit_number(container.get(key))
@@ -1184,7 +1189,8 @@ async def _fetch_slot_remaining_credits(slot_idx: int | None) -> int | float | N
         raw = resp.json() if resp.content else {}
     except Exception:
         return None
-    data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    raw_data = raw.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     rem = data.get("remainingCredits")
     if rem is None:
         rem = data.get("remaining_credits")
@@ -1427,7 +1433,8 @@ def _normalize_search_results(raw_data: Any) -> list[dict[str, str]]:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            raw_meta = item.get("metadata")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
             item_url = str(item.get("url") or meta.get("sourceURL") or meta.get("url") or "").strip()
             item_title = str(item.get("title") or meta.get("title") or "").strip()
             if not item_url and not item_title:
@@ -2203,8 +2210,9 @@ async def web_batch_scrape(
                     for item in raw_pages:
                         if not isinstance(item, dict):
                             continue
-                        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-                        src = str(meta.get("sourceURL") or meta.get("url") or item.get("url") or "").strip()
+                        raw_meta = item.get("metadata")
+                        item_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                        src = str(item_meta.get("sourceURL") or item_meta.get("url") or item.get("url") or "").strip()
                         if src:
                             fresh_by_norm[normalize_cache_url(src)] = item
                     merged_pages: list[dict[str, Any]] = []
@@ -2286,7 +2294,8 @@ def _build_extract_batch_payload(
     for item in items:
         if not isinstance(item, dict):
             continue
-        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        raw_meta = item.get("metadata")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         item_url = meta.get("sourceURL") or meta.get("url") or item.get("url") or ""
         extracted = item.get("json") if "json" in item else item.get("extract")
         results.append({"url": item_url, "data": extracted, "metadata": meta})
@@ -2992,7 +3001,8 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
                 )
             resp.raise_for_status()
             raw = resp.json() if resp.content else {}
-            data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            raw_data = raw.get("data")
+            data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
             remaining = data.get("remainingCredits")
             if remaining is None:
                 remaining = data.get("remaining_credits")
@@ -3192,9 +3202,12 @@ async def _probe_siyuan_backend() -> dict[str, Any]:
             "latency_ms": latency_ms,
             "error": str(res.get("error") or "SiYuan probe failed."),
         }
-    shares = res.get("shares") if isinstance(res.get("shares"), list) else []
-    if not shares and isinstance(res.get("items"), list):
-        shares = res["items"]
+    raw_shares = res.get("shares")
+    shares = raw_shares if isinstance(raw_shares, list) else []
+    if not shares:
+        raw_items = res.get("items")
+        if isinstance(raw_items, list):
+            shares = raw_items
     count = len(shares)
     if count == 0 and isinstance(res.get("total_returned"), int):
         count = res["total_returned"]

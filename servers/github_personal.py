@@ -10,7 +10,7 @@ import subprocess
 import time
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
@@ -322,7 +322,7 @@ async def _gh_send_with_retry(method: str, path: str, **kwargs) -> httpx.Respons
     raise RuntimeError("GitHub request retry loop exhausted.")
 
 
-async def _gh_request(method: str, path: str, **kwargs) -> dict | list:
+async def _gh_request(method: str, path: str, **kwargs) -> Any:
     resp = await _gh_send_with_retry(method, path, **kwargs)
     return resp.json() if resp.content else {}
 
@@ -1770,7 +1770,7 @@ async def gh_get_pull_request_detail(
             except Exception:
                 return []
 
-        tasks: dict[str, asyncio.Future | object] = {"ci_runs": _fetch_ci_runs_best_effort()}
+        tasks: dict[str, Any] = {"ci_runs": _fetch_ci_runs_best_effort()}
         if include_files:
             tasks["files"] = _gh_request(
                 "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/files", params={"per_page": 100}
@@ -2232,7 +2232,8 @@ async def _get_cached_github_rate_limit(refresh: bool = False) -> dict[str, dict
         resp = await client.request("GET", "/rate_limit")
         if resp.status_code < 400:
             body = resp.json() if resp.content else {}
-            resources = body.get("resources") if isinstance(body.get("resources"), dict) else {}
+            raw_resources = body.get("resources") if isinstance(body, dict) else None
+            resources = raw_resources if isinstance(raw_resources, dict) else {}
             out: dict[str, dict[str, int | str | None]] = {}
             for bucket in ("core", "search"):
                 bdata = resources.get(bucket)

@@ -10,7 +10,13 @@ DISALLOWED_PRIVATE_HANDLE_DIRS = ("servers", "tests", "deploy/systemd", "deploy/
 
 
 def test_markdown_relative_links_resolve() -> None:
-    md_files = [ROOT / "README.md", ROOT / "README_zh_CN.md", *sorted((ROOT / "docs").glob("*.md"))]
+    md_files = [
+        ROOT / "README.md",
+        ROOT / "README_zh_CN.md",
+        ROOT / "AGENTS.md",
+        ROOT / "DESIGN_SYSTEM.md",
+        *sorted((ROOT / "docs").glob("*.md")),
+    ]
     link_pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     for md_path in md_files:
         assert md_path.exists(), f"Missing documentation file: {md_path}"
@@ -40,6 +46,8 @@ def test_no_personal_identifiers_leaked() -> None:
     scan_roots = [
         ROOT / "README.md",
         ROOT / "README_zh_CN.md",
+        ROOT / "AGENTS.md",
+        ROOT / "DESIGN_SYSTEM.md",
         ROOT / ".env.example",
         *sorted((ROOT / "common").glob("*.py")),
         *sorted((ROOT / "servers").glob("*.py")),

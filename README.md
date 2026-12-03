@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  Self-hosted dual <strong>FastMCP</strong> servers (Personal Notes + Firecrawl Web + GitHub) with <strong>BM25 tool folding</strong> and <strong>Stateless Streamable HTTP</strong>, built for Google Gemini Custom Apps and standard MCP clients.
+  Self-hosted dual <strong>FastMCP</strong> servers (Personal Notes + Firecrawl Web + GitHub) with <strong>BM25 tool folding</strong>, <strong>Stateless Streamable HTTP</strong>, and an independent <strong>Apple Motion Probe &amp; Analytics Dashboard</strong>, built for Google Gemini Custom Apps and standard MCP clients.
 </p>
 
 <p align="center">
@@ -38,25 +38,24 @@ This repository solves those with two isolated, stateless FastMCP servers behind
                                         ▼
                       Reverse Proxy (Nginx / Caddy + TLS)
                   ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (access_log off)
-                  └── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (access_log off)
+                  ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (access_log off)
+                  └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
                                         │
-          ┌─────────────────────────────┴─────────────────────────────┐
-          ▼                                                           ▼
-┌───────────────────────────────────────┐   ┌───────────────────────────────────────┐
-│ Server 1: Personal Notes Web (:8101)  │   │ Server 2: GitHub Personal (:8102)     │
-│ systemd: mcp-notes-web.service        │   │ systemd: mcp-github.service           │
-│                                       │   │                                       │
-│ • 17 backend tools -> 8 exposed       │   │ • 26 backend tools -> 13 exposed      │
-│ • SiYuan Notes RPC client (5 tools)   │   │ • Shared httpx -> GitHub REST API     │
-│ • Firecrawl v2 wrapper (12 tools)     │   │ • Fine-Grained PAT + owner allowlist  │
-│ • Local LRU+TTL cache + offset paging │   │ • ALL 7 write tools pinned directly   │
-│ • BM25SearchTransform (Markdown)      │   │ • BM25SearchTransform (Markdown)      │
-└───────────────────────────────────────┘   └───────────────────────────────────────┘
-          │
-          ▼ (Localhost only, header stripped on public proxy)
-┌───────────────────────────────────────┐
-│ Optional: SiYuan Share Backend (:8081)│
-└───────────────────────────────────────┘
+          ┌─────────────────────────────┼─────────────────────────────┐
+          ▼                             ▼                             ▼
+┌──────────────────────────────┐ ┌──────────────────────────────┐ ┌──────────────────────────────┐
+│ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
+│ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
+│                              │ │                              │ │                              │
+│ • 17 tools -> 8 exposed      │ │ • 26 tools -> 13 exposed     │ │ • Zero-CDN Apple Motion UI   │
+│ • SiYuan RPC + Firecrawl v2  │ │ • GitHub REST API + PAT      │ │ • End-to-end MCP TLS probes  │
+│ • ASGI telemetry middleware  │ │ • ASGI telemetry middleware  │ │ • SQLite WAL analytics & log │
+└──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
+               │                                └──────────────┬─────────────────┘
+               ▼ (Localhost only, header stripped)             ▼
+┌──────────────────────────────┐                 ┌──────────────────────────────┐
+│ Optional: SiYuan Share :8081 │                 │ Shared SQLite WAL (events)   │
+└──────────────────────────────┘                 └──────────────────────────────┘
 ```
 
 ### Tool Inventory & Exposure Policy
@@ -78,6 +77,7 @@ This repository solves those with two isolated, stateless FastMCP servers behind
 - **Per-Turn Server Burst & Daily Credit Ledger**: Every Firecrawl `web_*` tool returns a normalized `credit_usage` summary plus a server-computed `burst_summary` (`burst_seq`, `burst_total_credits`, `burst_breakdown`, `today_credits_used`, and optional key-switch/low-balance/auto-reap `notices`), eliminating client-side summation errors in parallel Gemini turns.
 - **Soft Guardrails Without Dead-Ends**: `web_search` is hard-capped at `limit <= 10` without `scrapeOptions` (strictly 2 credits per call, with identical repeat queries cached locally) as a second-opinion fallback behind built-in search; `web_crawl`, `web_batch_scrape`, and `web_extract_structured` pause and return `needs_confirmation=True` above configurable thresholds unless `confirm_large=True` is passed.
 - **Privacy & Log Redaction**: Capability URLs use 64-hex random paths paired with `access_log off` (Nginx) / `log_skip` (Caddy) and `proxy_buffering off`.
+- **Independent Probe & Analytics Dashboard**: Dedicated `servers.dashboard` (`:8103`) shares a SQLite WAL event store with both MCP servers (`1h`/`24h`/`7d`/`30d` trends, estimated I/O tokens, Firecrawl credits & key-pool balances, GitHub quotas, live 3s activity log, and fresh-connection public HTTPS + MCP handshake probes). See [docs/DASHBOARD.md](docs/DASHBOARD.md) and [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md).
 
 ---
 
@@ -89,7 +89,7 @@ This repository solves those with two isolated, stateless FastMCP servers behind
 curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/deploy.sh | bash
 ```
 
-The idempotent script installs `uv`, syncs Python dependencies into `/opt/personal-mcp`, creates `.env` (`chmod 600`) with generated random secrets on first run, installs and starts `mcp-notes-web.service` and `mcp-github.service`, verifies HTTP `200` on `127.0.0.1:8101/mcp` and `127.0.0.1:8102/mcp`, and prints ready-to-use Nginx/Caddy snippets. Re-run `bash /opt/personal-mcp/deploy/deploy.sh` anytime to pull updates without overwriting `.env`.
+The idempotent script installs `uv`, syncs Python dependencies into `/opt/personal-mcp`, creates `.env` (`chmod 600`) with generated random secrets on first run, installs and starts `mcp-notes-web.service`, `mcp-github.service`, and `mcp-dashboard.service`, verifies HTTP `200` on ports `8101`, `8102`, and `8103/healthz`, and prints ready-to-use Nginx/Caddy snippets. Re-run `bash /opt/personal-mcp/deploy/deploy.sh` anytime to pull updates without overwriting `.env`.
 
 ### 2. Configure Secrets & Reverse Proxy
 
@@ -99,9 +99,9 @@ The idempotent script installs `uv`, syncs Python dependencies into `/opt/person
    - Optionally set `NOTES_RPC_URL`, `NOTES_INTERNAL_TOKEN`, `NOTES_SITE_DOMAIN`, and `BLOG_SITE_DOMAIN` if integrating a SiYuan Share instance.
 2. Restart services:
    ```bash
-   sudo systemctl restart mcp-notes-web mcp-github
+   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard
    ```
-3. Configure HTTPS reverse proxy using [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf) or [deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example).
+3. Configure HTTPS reverse proxy using [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf), [deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example), or the 1Panel OpenResty guide in [docs/1PANEL.md](docs/1PANEL.md).
 4. Follow the step-by-step client guide in [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) to register both Custom Apps, sync schemas in Developer Mode, and apply the Saved Info routing cards.
 
 ---
@@ -112,10 +112,20 @@ The idempotent script installs `uv`, syncs Python dependencies into `/opt/person
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy common servers
 uv run pytest -v
 ```
 
-GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs Ruff lint/format checks, Python bytecode compilation, shell syntax validation (`bash -n deploy/deploy.sh`), hygiene/privacy guards, and the full pytest suite across Python `3.11` and `3.12`. See [docs/MAINTENANCE.md](docs/MAINTENANCE.md) for architecture details and troubleshooting.
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs Ruff lint/format checks, `mypy` static type checks, Python bytecode compilation, shell syntax validation (`bash -n deploy/deploy.sh`), hygiene/privacy guards, and the full pytest suite across Python `3.11` and `3.12`. Versioned SemVer tags (`v*`) are verified and packaged by [release.yml](.github/workflows/release.yml).
+
+### Engineering & Design Docs
+
+- [AGENTS.md](AGENTS.md) — Root engineering contract & non-negotiable invariants
+- [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) — Apple Motion UI tokens, motion curves, accessibility & canvas spec
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — Architecture boundaries, module ownership & troubleshooting
+- [docs/DASHBOARD.md](docs/DASHBOARD.md) — Public MCP handshake probe model, HTTP API & SQLite WAL ops
+- [docs/1PANEL.md](docs/1PANEL.md) — 1Panel OpenResty + Cloudflare production proxy guide
+- [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) — Gemini Custom Apps setup & Saved Info cards
 
 ---
 

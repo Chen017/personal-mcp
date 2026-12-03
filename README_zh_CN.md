@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  面向 Google Gemini Custom Apps 与标准 MCP 客户端的个人自建双 <strong>FastMCP</strong> 服务端（个人笔记 + Firecrawl v2 网页抓取 + GitHub 全功能读写），支持 <strong>BM25 工具折叠</strong>与<strong>无状态 Streamable HTTP</strong>。
+  面向 Google Gemini Custom Apps 与标准 MCP 客户端的个人自建双 <strong>FastMCP</strong> 服务端（个人笔记 + Firecrawl v2 网页抓取 + GitHub 全功能读写），支持 <strong>BM25 工具折叠</strong>、<strong>无状态 Streamable HTTP</strong> 与独立 <strong>Apple Motion UI 探针看板</strong>。
 </p>
 
 <p align="center">
@@ -38,25 +38,24 @@
                                         ▼
                       反向代理 (Nginx / Caddy + TLS)
                   ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (关闭访问日志)
-                  └── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (关闭访问日志)
+                  ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (关闭访问日志)
+                  └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
                                         │
-          ┌─────────────────────────────┴─────────────────────────────┐
-          ▼                                                           ▼
-┌───────────────────────────────────────┐   ┌───────────────────────────────────────┐
-│ Server 1: Personal Notes Web (:8101)  │   │ Server 2: GitHub Personal (:8102)     │
-│ systemd: mcp-notes-web.service        │   │ systemd: mcp-github.service           │
-│                                       │   │                                       │
-│ • 后端 17 工具 -> 对外暴露 8 个       │   │ • 后端 26 工具 -> 对外暴露 13 个      │
-│ • 思源分享 JSON-RPC 客户端 (5 工具)   │   │ • 复用 httpx -> GitHub REST API       │
-│ • Firecrawl v2 全功能封装 (12 工具)   │   │ • Fine-Grained PAT + Owner 写白名单   │
-│ • 本地 LRU+TTL 缓存 + offset 续读     │   │ • 全部 7 个写工具置顶直出             │
-│ • BM25SearchTransform (Markdown)      │   │ • BM25SearchTransform (Markdown)      │
-└───────────────────────────────────────┘   └───────────────────────────────────────┘
-          │
-          ▼ (仅本机回环直连，公网反代强制剥离静态鉴权头)
-┌───────────────────────────────────────┐
-│ 可选：思源分享后端 (:8081)            │
-└───────────────────────────────────────┘
+          ┌─────────────────────────────┼─────────────────────────────┐
+          ▼                             ▼                             ▼
+┌──────────────────────────────┐ ┌──────────────────────────────┐ ┌──────────────────────────────┐
+│ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
+│ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
+│                              │ │                              │ │                              │
+│ • 17 工具 -> 对外暴露 8 个   │ │ • 26 工具 -> 对外暴露 13 个  │ │ • 零 CDN Apple Motion UI     │
+│ • 思源 RPC + Firecrawl v2    │ │ • GitHub REST API + PAT      │ │ • 公网全链路 HTTPS+MCP 探针  │
+│ • ASGI 遥测中间件            │ │ • ASGI 遥测中间件            │ │ • SQLite WAL 统计与实时日志  │
+└──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
+               │                                └──────────────┬─────────────────┘
+               ▼ (仅本机回环，公网反代剥离内部头)              ▼
+┌──────────────────────────────┐                 ┌──────────────────────────────┐
+│ 可选：思源分享后端 (:8081)   │                 │ 共享 SQLite WAL (events)     │
+└──────────────────────────────┘                 └──────────────────────────────┘
 ```
 
 ### 工具分布与暴露策略
@@ -78,6 +77,7 @@
 - **服务端单轮 Burst 与当日累计额度账本**：所有 Firecrawl `web_*` 工具统一返回 `credit_usage` 与服务端汇总的 `burst_summary`（`burst_seq`、`burst_total_credits`、`burst_breakdown`、`today_credits_used` 及切号/低余额/自动止损 `notices`），彻底避免大模型并行调用时手算或漏算 credits。
 - **软上限护栏而不堵死大任务**：`web_search` 在代码层强制禁止 `scrapeOptions` 且 `limit <= 10`（严格固定 2 credits/次，同查询本地缓存命中 0 消耗），作为内置搜索后的二次核查兜底；`web_crawl`、`web_batch_scrape` 与 `web_extract_structured` 超出默认阈值时先返回 `needs_confirmation=True`，确认后传 `confirm_large=True` 即可放行。
 - **隐私与防探测**：Capability URL 采用 64 位随机十六进制路径，搭配反代 `access_log off`（Nginx）/ `log_skip`（Caddy）和 `proxy_buffering off`。
+- **独立探针与分析看板**：独立运行的 `servers.dashboard`（`:8103`）与双 MCP 服务共享 SQLite WAL 遥测库，提供 `1H`/`24H`/`7D`/`30D` 趋势与速率图表、三域估算 I/O Tokens、Firecrawl 多 Key 池余额与 GitHub 配额、3 秒无刷新实时活动日志，以及真实公网 HTTPS + MCP `tools/list` 端到端探针（见 [docs/DASHBOARD.md](docs/DASHBOARD.md) 与 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)）。
 
 ---
 
@@ -89,7 +89,7 @@
 curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/deploy.sh | bash
 ```
 
-脚本为幂等设计：自动安装 `uv`、同步 `/opt/personal-mcp` 依赖、首次生成 `.env`（`chmod 600`）与随机密钥、安装并启动 `mcp-notes-web.service` 和 `mcp-github.service`、完成 `8101/8102` 本地健康检查，并直接打印带真实路径的 Nginx/Caddy 配置模板。后续拉取最新代码，重跑 `bash /opt/personal-mcp/deploy/deploy.sh` 即可，已有 `.env` 不会被覆盖。
+脚本为幂等设计：自动安装 `uv`、同步 `/opt/personal-mcp` 依赖、首次生成 `.env`（`chmod 600`）与随机密钥、安装并启动 `mcp-notes-web.service`、`mcp-github.service` 和 `mcp-dashboard.service`、完成 `8101`/`8102`/`8103/healthz` 本地健康检查，并直接打印带真实路径的 Nginx/Caddy 配置模板。后续拉取最新代码，重跑 `bash /opt/personal-mcp/deploy/deploy.sh` 即可，已有 `.env` 不会被覆盖。
 
 ### 2. 配置密钥与反向代理
 
@@ -99,9 +99,9 @@ curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/de
    - 如需接入思源分享后端，填写 `NOTES_RPC_URL`、`NOTES_INTERNAL_TOKEN`、`NOTES_SITE_DOMAIN` 与 `BLOG_SITE_DOMAIN`。
 2. 重启服务生效：
    ```bash
-   sudo systemctl restart mcp-notes-web mcp-github
+   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard
    ```
-3. 参考 [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf) 或 [deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example) 配置 HTTPS 反向代理。
+3. 参考 [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf)、[deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example) 或 1Panel 专项指南 [docs/1PANEL.md](docs/1PANEL.md) 配置 HTTPS 反向代理。
 4. 按照 [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) 中的完整教程生成最小权限 GitHub PAT、注册 Gemini Custom Apps、在 Developer Mode 同步 Schema 并配置路由卡片。
 
 ---
@@ -112,10 +112,20 @@ curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/de
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy common servers
 uv run pytest -v
 ```
 
-GitHub Actions（[ci.yml](.github/workflows/ci.yml)）在每次推送与 PR 时跨 Python `3.11` / `3.12` 自动运行 Ruff 检查、字节码编译、`deploy.sh` 语法检查、仓库卫生/脱敏守卫以及完整 `pytest` 回归。更多结构与排障细节见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)。
+GitHub Actions（[ci.yml](.github/workflows/ci.yml)）在每次推送与 PR 时跨 Python `3.11` / `3.12` 自动运行 Ruff 检查、`mypy` 静态类型检查、字节码编译、`deploy.sh` 语法检查、仓库卫生/脱敏守卫以及完整 `pytest` 回归；打 SemVer `v*` 标签或手动触发 [release.yml](.github/workflows/release.yml) 会自动打包发布 Release 归档与校验和。
+
+### 工程化与运维文档
+
+- [AGENTS.md](AGENTS.md) — 仓库工程契约与核心不变量
+- [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) — Apple Motion UI 设计系统、动效曲线与无障碍规范
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — 模块职责、架构边界与排障指南
+- [docs/DASHBOARD.md](docs/DASHBOARD.md) — 看板架构、公网探针原理与 SQLite WAL 运维
+- [docs/1PANEL.md](docs/1PANEL.md) — 1Panel OpenResty + Cloudflare 生产部署指南
+- [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) — Gemini Custom Apps 注册与路由卡片配置
 
 ---
 

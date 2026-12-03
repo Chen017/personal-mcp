@@ -607,6 +607,34 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .toast-pill.show { transform: translate(-50%, 0) scale(1); opacity: 1; }
 
     .new-flash { animation: appleFadeUp 0.45s cubic-bezier(0.16, 1, 0.3, 1); }
+
+    .segmented-btn:focus-visible,
+    .btn-pill:focus-visible,
+    .log-row:focus-visible,
+    .search-input:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .stagger-in,
+      .dot-pulse,
+      .new-flash {
+        animation: none !important;
+        opacity: 1 !important;
+        transform: none !important;
+      }
+      .spring-fast,
+      .spring-smooth,
+      .segmented-thumb,
+      .segmented-btn,
+      .apple-card,
+      .progress-fill,
+      .log-detail,
+      .toast-pill {
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -637,19 +665,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="controls-row">
-        <div class="segmented-track" id="serviceSeg">
+        <div class="segmented-track" id="serviceSeg" role="tablist" aria-label="服务筛选">
           <div class="segmented-thumb" id="serviceThumb"></div>
-          <button class="segmented-btn active" data-val="all">全部服务</button>
-          <button class="segmented-btn" data-val="notes_web">Notes & Web</button>
-          <button class="segmented-btn" data-val="github">GitHub</button>
+          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">全部服务</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="notes_web">Notes & Web</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="github">GitHub</button>
         </div>
 
-        <div class="segmented-track" id="rangeSeg">
+        <div class="segmented-track" id="rangeSeg" role="tablist" aria-label="时间范围">
           <div class="segmented-thumb" id="rangeThumb"></div>
-          <button class="segmented-btn" data-val="1h">1H</button>
-          <button class="segmented-btn active" data-val="24h">24H</button>
-          <button class="segmented-btn" data-val="7d">7D</button>
-          <button class="segmented-btn" data-val="30d">30D</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="1h">1H</button>
+          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="24h">24H</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="7d">7D</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="30d">30D</button>
         </div>
 
         <button id="themeBtn" class="btn-pill spring-fast" title="切换浅色/深色主题">主题</button>
@@ -765,11 +793,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <h2 class="card-title">时间轴趋势与速率</h2>
             <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 本地时间</p>
           </div>
-          <div class="segmented-track" id="metricSeg">
+          <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
             <div class="segmented-thumb" id="metricThumb"></div>
-            <button class="segmented-btn active" data-val="calls">调用次数</button>
-            <button class="segmented-btn" data-val="tokens">估算 Tokens</button>
-            <button class="segmented-btn" data-val="credits">Credits</button>
+            <button class="segmented-btn active" role="tab" aria-selected="true" data-val="calls">调用次数</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="tokens">估算 Tokens</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="credits">Credits</button>
           </div>
         </div>
 
@@ -889,13 +917,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="log-toolbar">
-          <div class="segmented-track" id="logFilterSeg">
+          <div class="segmented-track" id="logFilterSeg" role="tablist" aria-label="日志筛选">
             <div class="segmented-thumb" id="logFilterThumb"></div>
-            <button class="segmented-btn active" data-val="all">全部</button>
-            <button class="segmented-btn" data-val="call">工具调用</button>
-            <button class="segmented-btn" data-val="error">异常</button>
+            <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">全部</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="call">工具调用</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="error">异常</button>
           </div>
-          <input id="logSearch" class="search-input" type="search" placeholder="搜索工具名 / IP / 参数..." />
+          <input id="logSearch" class="search-input" type="search" aria-label="搜索活动日志" placeholder="搜索工具名 / IP / 参数..." />
         </div>
       </div>
 
@@ -909,7 +937,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   </main>
 
-  <div id="toast" class="toast-pill">
+  <div id="toast" class="toast-pill" role="status" aria-live="polite">
     <span id="toastDot" style="width:8px;height:8px;border-radius:999px;background:var(--success);"></span>
     <span id="toastMsg">操作成功</span>
   </div>
@@ -1040,8 +1068,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       btns.forEach(btn => {
         btn.addEventListener('click', () => {
-          btns.forEach(b => b.classList.remove('active'));
+          btns.forEach(b => {
+            b.classList.remove('active');
+            b.setAttribute('aria-selected', 'false');
+          });
           btn.classList.add('active');
+          btn.setAttribute('aria-selected', 'true');
           pos(btn);
           onChange(btn.dataset.val);
         });
@@ -1488,7 +1520,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
         return `
           <div class="log-item ${flashCls}">
-            <button class="log-row" data-id="${ev.id}">
+            <button class="log-row" data-id="${ev.id}" aria-expanded="${state.expandedIds.has(ev.id) ? 'true' : 'false'}">
               <div class="log-left">
                 <span class="badge ${badgeCls}">${badgeTxt}</span>
                 <span class="mono truncate" style="font-weight:600;">${esc(label)}</span>
@@ -1529,9 +1561,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           if (state.expandedIds.has(id)) {
             state.expandedIds.delete(id);
             el.classList.remove('expanded');
+            btn.setAttribute('aria-expanded', 'false');
           } else {
             state.expandedIds.add(id);
             el.classList.add('expanded');
+            btn.setAttribute('aria-expanded', 'true');
           }
         });
       });
