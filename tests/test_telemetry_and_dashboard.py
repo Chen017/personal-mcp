@@ -348,6 +348,12 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         r_home = await client.get("/")
         assert r_home.status_code == 200
         assert "Personal MCP" in r_home.text
+        assert "padding-left: 24px; padding-right: 24px;" in r_home.text
+        assert ".container { padding: 0 " not in r_home.text
+        assert "main.container {" in r_home.text
+        assert "padding-top: 24px;" in r_home.text
+        assert "padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px));" in r_home.text
+        assert "padding-top: 12px;" in r_home.text
         assert "viewport-fit=cover" in r_home.text
         assert "@media (max-width: 639px)" in r_home.text
         assert "@media (hover: hover)" in r_home.text

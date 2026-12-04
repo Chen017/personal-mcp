@@ -375,10 +375,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       line-height: 1.45;
       -webkit-font-smoothing: antialiased;
       overflow-x: hidden;
+      overflow-x: clip;
     }
 
-    .container { max-width: 1160px; margin: 0 auto; padding: 0 16px; }
-    @media (min-width: 640px) { .container { padding: 0 24px; } }
+    .container { max-width: 1160px; margin: 0 auto; padding-left: 16px; padding-right: 16px; }
+    @media (min-width: 640px) { .container { padding-left: 24px; padding-right: 24px; } }
 
     .num { font-variant-numeric: tabular-nums; letter-spacing: -0.025em; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
@@ -410,7 +411,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 12px 0;
+      padding-top: 12px;
+      padding-bottom: 12px;
     }
 
     .brand-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -482,7 +484,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .btn-pill:active { transform: scale(0.96); }
 
-    main { padding: 22px 0 42px; display: flex; flex-direction: column; gap: 18px; }
+    main.container {
+      padding-top: 24px;
+      padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px));
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
 
     .grid-3 { display: grid; grid-template-columns: 1fr; gap: 14px; }
     @media (min-width: 768px) { .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -618,12 +626,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     @media (max-width: 639px) {
-      .container { padding: 0 12px; }
+      .container { padding-left: 12px; padding-right: 12px; }
       header.apple-glass {
         position: relative;
         padding-top: env(safe-area-inset-top, 0px);
       }
-      .header-inner { padding: 10px 0; gap: 10px; }
+      .header-inner { padding-top: 10px; padding-bottom: 10px; gap: 10px; }
       .brand-row { width: 100%; gap: 10px; }
       .brand-icon { width: 32px; height: 32px; border-radius: 10px; }
       .title-row { gap: 6px; flex-wrap: nowrap; }
@@ -636,7 +644,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       #rangeSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 6px; }
       #themeBtn { flex-shrink: 0; min-height: 36px; padding: 6px 14px; }
 
-      main { padding: 14px 0 calc(32px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
+      main.container { padding-top: 16px; padding-bottom: calc(36px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
       .grid-3, .grid-kpi, .grid-12 { gap: 10px; }
       .apple-card, .apple-card-static { padding: 14px; border-radius: 16px; }
       .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
