@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -24,6 +25,7 @@ ASGIApp = Callable[
 ]
 
 _MAX_INSPECT_BYTES = 512 * 1024
+_MAX_TRACKED_JOBS = 512
 
 
 def _header_map(scope: dict[str, Any]) -> dict[str, str]:
@@ -168,7 +170,12 @@ def extract_json_objects_from_response(raw_bytes: bytes) -> list[dict[str, Any]]
     return objs
 
 
-def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, Any]:
+def _inspect_jsonrpc_response(
+    raw_bytes: bytes,
+    http_status: int,
+    *,
+    job_credits_cache: OrderedDict[str, float] | None = None,
+) -> dict[str, Any]:
     status = "error" if http_status >= 400 else "ok"
     firecrawl_credits = 0.0
     cache_hit = False
@@ -193,6 +200,7 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
             status = "error"
 
         structured = result.get("structuredContent")
+        has_structured = isinstance(structured, dict)
         candidates: list[dict[str, Any]] = []
         if isinstance(structured, dict):
             candidates.append(structured)
@@ -202,7 +210,7 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
                     txt = block.get("text")
-                    if isinstance(txt, str) and txt.lstrip().startswith("{"):
+                    if not has_structured and isinstance(txt, str) and txt.lstrip().startswith("{"):
                         try:
                             parsed_inner = json.loads(txt)
                             if isinstance(parsed_inner, dict):
@@ -212,6 +220,7 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
                     if result.get("isError") and not error_summary and isinstance(txt, str):
                         error_summary = txt[:400]
 
+        credits_recorded_for_msg = False
         for payload in candidates:
             if payload.get("isError"):
                 status = "error"
@@ -222,11 +231,13 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
                 cache_hit = True
 
             cu = payload.get("credit_usage")
-            if isinstance(cu, dict):
+            if isinstance(cu, dict) and not credits_recorded_for_msg:
+                credits_recorded_for_msg = True
                 if cu.get("cached") is True:
                     cache_hit = True
                 scope_val = str(cu.get("scope") or "")
                 credits_val = cu.get("credits_used")
+                job_id = str(cu.get("job_id") or "").strip()
                 if (
                     not cache_hit
                     and scope_val in {"this_call", "job_total"}
@@ -234,7 +245,17 @@ def _inspect_jsonrpc_response(raw_bytes: bytes, http_status: int) -> dict[str, A
                     and not isinstance(credits_val, bool)
                     and credits_val > 0
                 ):
-                    firecrawl_credits += float(credits_val)
+                    if scope_val == "job_total" and job_id and job_credits_cache is not None:
+                        val = float(credits_val)
+                        prev = job_credits_cache.get(job_id, 0.0)
+                        if val > prev:
+                            firecrawl_credits += val - prev
+                            job_credits_cache[job_id] = val
+                            job_credits_cache.move_to_end(job_id)
+                            while len(job_credits_cache) > _MAX_TRACKED_JOBS:
+                                job_credits_cache.popitem(last=False)
+                    else:
+                        firecrawl_credits += float(credits_val)
 
     return {
         "status": status,
@@ -250,6 +271,7 @@ class MCPTelemetryMiddleware:
     def __init__(self, app: ASGIApp, *, service_name: str) -> None:
         self.app = app
         self.service_name = service_name
+        self._job_credits: OrderedDict[str, float] = OrderedDict()
 
     async def __call__(
         self,
@@ -346,7 +368,11 @@ class MCPTelemetryMiddleware:
                 }
                 http_status = 500
             else:
-                resp_meta = _inspect_jsonrpc_response(resp_bytes, http_status)
+                resp_meta = _inspect_jsonrpc_response(
+                    resp_bytes,
+                    http_status,
+                    job_credits_cache=self._job_credits,
+                )
 
             in_chars = len(req_info["input_text"])
             out_chars = max(len(resp_text), total_resp_bytes)

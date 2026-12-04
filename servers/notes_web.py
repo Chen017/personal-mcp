@@ -150,7 +150,7 @@ def _firecrawl_include_remaining_credits() -> bool:
 
 
 def _firecrawl_burst_gap_seconds() -> float:
-    return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "45")))
+    return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "90")))
 
 
 def _firecrawl_low_credit_threshold() -> int:

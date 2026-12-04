@@ -402,3 +402,175 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
 
         assert (await client.post("/api/control/kill-switch", json={"active": True})).status_code == 404
         assert (await client.post("/api/alerts/test")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from common.guard import _inspect_jsonrpc_response
+
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-middleware")
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2")
+
+    class _MockFirecrawlTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v2/search":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": [{"title": "Alpha", "url": "https://example.com/p1", "description": "Snippet"}],
+                        "creditsUsed": 2,
+                    },
+                )
+            if path == "/v2/scrape":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"markdown": "# Page 1\nBody text", "metadata": {"creditsUsed": 1}},
+                    },
+                )
+            if path == "/v2/crawl/crawl_dedup_1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "total": 2,
+                        "completed": 2,
+                        "creditsUsed": 5,
+                        "data": [
+                            {"markdown": "# C1", "metadata": {"sourceURL": "https://example.com/c1"}},
+                            {"markdown": "# C2", "metadata": {"sourceURL": "https://example.com/c2"}},
+                        ],
+                    },
+                )
+            return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=_MockFirecrawlTransport())
+    app = notes_web.create_http_app()
+
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8101",
+        ) as client:
+            r1 = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "web_search", "arguments": {"query": "alpha"}},
+                },
+            )
+            assert r1.status_code == 200
+
+            r2 = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1"}},
+                },
+            )
+            assert r2.status_code == 200
+
+            r3 = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1", "offset": 0}},
+                },
+            )
+            assert r3.status_code == 200
+
+            r4 = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "call_tool",
+                        "arguments": {"name": "web_crawl_status", "arguments": {"crawl_id": "crawl_dedup_1"}},
+                    },
+                },
+            )
+            assert r4.status_code == 200
+
+            r5 = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "call_tool",
+                        "arguments": {
+                            "name": "web_crawl_status",
+                            "arguments": {"crawl_id": "crawl_dedup_1", "page_offset": 1},
+                        },
+                    },
+                },
+            )
+            assert r5.status_code == 200
+
+    store = get_telemetry_store()
+    logs = list(reversed(store.get_logs(limit=20)["items"]))
+    assert [item["tool_name"] for item in logs] == [
+        "web_search",
+        "web_scrape",
+        "web_scrape",
+        "web_crawl_status",
+        "web_crawl_status",
+    ]
+    assert [item["firecrawl_credits"] for item in logs] == [2.0, 1.0, 0.0, 5.0, 0.0]
+    assert [item["cache_hit"] for item in logs] == [False, False, True, False, False]
+
+    ov = store.get_overview(range_key="1h", service="notes_web")
+    assert ov["kpis"]["credits_used"] == 8
+    assert notes_web._firecrawl_burst_ledger.get_today_credits() == 8
+
+    # Text-only fallback (without structuredContent) must still extract credits once
+    text_only_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "credit_usage": {
+                                    "tool": "web_scrape",
+                                    "credits_used": 1,
+                                    "scope": "this_call",
+                                    "cached": False,
+                                }
+                            }
+                        ),
+                    }
+                ]
+            },
+        }
+    ).encode("utf-8")
+    parsed_fallback = _inspect_jsonrpc_response(text_only_payload, 200)
+    assert parsed_fallback["firecrawl_credits"] == 1.0
+    assert parsed_fallback["cache_hit"] is False

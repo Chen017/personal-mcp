@@ -47,6 +47,7 @@ All dashboard API paths use relative URLs (`./api/...`) from the capability root
 `common/telemetry.py` stores MCP call telemetry in `TELEMETRY_DB_PATH` (default `/opt/personal-mcp/data/telemetry.db` when deployed) using `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;` so `notes_web`, `github_personal`, and `dashboard` safely share one database concurrently.
 
 - **BM25 Unwrapping**: `MCPTelemetryMiddleware` inspects JSON-RPC `tools/call` payloads; when `name == "call_tool"`, it extracts the underlying target `tool_name`, marks `is_bm25 = 1`, and redacts sensitive argument keys (`token`, `secret`, `password`, `api_key`, `pat`, `cookie`) before storing `args_preview`.
+- **Firecrawl Credit Accuracy & Job Deduplication**: `MCPTelemetryMiddleware` extracts `credit_usage` from `structuredContent` first (falling back to `content` text blocks only when `structuredContent` is absent) to prevent FastMCP 3.x mirror double-counting, and deduplicates `scope="job_total"` credits by `job_id` delta across repeated crawl/batch status polls.
 - **Token Estimation**: `estimate_tokens()` uses a zero-dependency CJK/ASCII mixed heuristic (`cjk_chars * 0.65 + other_chars * 0.25`) on both JSON-RPC inputs and returned tool outputs.
 - **Automatic Pruning**: Every 200 writes (and on startup), `TelemetryStore.prune()` deletes events older than `TELEMETRY_RETENTION_DAYS` (default `90`) and trims oldest rows above `TELEMETRY_MAX_EVENTS` (default `50000`).
 
