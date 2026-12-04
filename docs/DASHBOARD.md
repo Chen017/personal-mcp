@@ -15,13 +15,13 @@ The dashboard runs as an isolated Starlette + Uvicorn process (`mcp-dashboard.se
 
 ## 2. End-to-End Probe Model
 
-Every dashboard overview check (`GET /api/overview`) runs **four concurrent probes**:
+Every dashboard probe check (`GET /api/probes` or `GET /api/overview` with `include_probes=1`) runs **four concurrent probes** (coalesced in-flight with an 8s TTL cache unless `?refresh=1`):
 
 1. **Public / End-to-End MCP Handshake Probes (`notes_web` & `github`)**:
-   - `_resolve_mcp_probe_target()` constructs `https://<host>/<SECRET_PATH_*>/mcp` when accessed via a public host with configured secret paths (or `MCP_PUBLIC_BASE_URL` if overridden), falling back to `http://127.0.0.1:8101/mcp` and `http://127.0.0.1:8102/mcp` in local development.
+   - `_resolve_mcp_probe_target()` constructs `https://<host>/<SECRET_PATH_*>/mcp` when `MCP_PUBLIC_BASE_URL` is configured or when the request `Host` header passes strict RFC hostname validation and matches `MCP_ALLOWED_HOSTS` (or the configured `NOTES_SITE_DOMAIN` / `BLOG_SITE_DOMAIN` domain family), falling back to `http://127.0.0.1:8101/mcp` and `http://127.0.0.1:8102/mcp` otherwise to prevent `Host`-header SSRF and path leakage.
    - `_probe_mcp_endpoint()` opens a **fresh `httpx.AsyncClient`** with `Connection: close` (no connection pooling) so each probe measures a real **TCP handshake → TLS negotiation → CDN/Reverse Proxy → FastMCP Streamable HTTP → JSON-RPC `tools/list`** roundtrip.
    - A node reports `online: true` **only** if HTTP status is `200` and `result.tools` parses with `len(tools) > 0` (expected `8` tools for Notes & Web, `13` tools for GitHub Personal).
-   - **Telemetry Isolation**: Probes include `X-MCP-Probe-Token` derived from `SHA-256("mcp-probe:" + SECRET_PATH_DASHBOARD)` (or `INTERNAL_PROBE_TOKEN`), so `NOTES_INTERNAL_TOKEN` is never sent over external HTTPS and probes never pollute user activity logs.
+   - **Telemetry Isolation**: Probes include `X-MCP-Probe-Token` derived from `SHA-256("mcp-probe:" + SECRET_PATH_DASHBOARD)` (or `INTERNAL_PROBE_TOKEN`), so `NOTES_INTERNAL_TOKEN` is never sent over external HTTPS and `tools/list` probes never pollute user activity logs (while `tools/call` events are always logged).
 
 2. **Internal Diagnostics & Live Upstream Probes (`GET /internal/status`)**:
    - `notes_web` (`127.0.0.1:8101/internal/status`): returns server uptime, git commit SHA, cache hit/miss stats, Firecrawl multi-key slot balances (300s TTL cache unless `?refresh_quota=1`), and runs a **fresh, uncached** `list_shares` JSON-RPC call against SiYuan Share (`127.0.0.1:8081`).
@@ -35,10 +35,11 @@ All dashboard API paths use relative URLs (`./api/...`) from the capability root
 
 | Endpoint | Method | Purpose |
 | :--- | :---: | :--- |
-| `/` | `GET` | Self-contained single-page Apple Motion UI HTML (zero external CDNs). |
+| `/` | `GET` | Self-contained single-page Apple Motion UI HTML (zero external CDNs, OS `prefers-color-scheme` theme, CSP & `X-Frame-Options: DENY`). |
 | `/healthz` | `GET` | Lightweight process health check (`{"ok": true, "service": "dashboard"}`) used by `deploy.sh`. |
-| `/api/overview` | `GET` | Query params: `range` (`1h`/`24h`/`7d`/`30d`), `service` (`all`/`notes_web`/`github`), `refresh_quota` (`1` to bypass 300s quota caches). Returns `probed_at`, `probes`, `firecrawl_pool`, and `overview` (`kpis`, `series` with raw Unix `timestamps`, `domains`, `top_tools`). |
-| `/api/logs` | `GET` | Query params: `limit` (`1..100`, default `20`), `before_id`, `after_id`, `service`, `filter` (`all`/`call`/`error`), `q`. Supports 3s `after_id` live polling and `before_id` history pagination. |
+| `/api/probes` | `GET` | Concurrent public MCP handshake & internal status/quota probes (8s TTL cache + in-flight coalescing; `?refresh=1` forces live refresh). |
+| `/api/overview` | `GET` | Query params: `range` (`1h`/`24h`/`7d`/`30d`), `service` (`all`/`notes_web`/`github`), `include_probes` (`0` for fast SQL-only KPI/series switching, default `1`), `refresh_quota` (`1`). Returns `overview` (`kpis` with `tools/call`-scoped latencies/tokens and `web_cache_rate`, `series` with raw Unix `timestamps`, `domains`, `top_tools`). |
+| `/api/logs` | `GET` | Query params: `limit` (`1..100`, default `20`), `before_id`, `after_id` (skips `COUNT(*)`), `service`, `filter` (`all`/`call`/`error`), `q`. Supports 3s `after_id` live polling and `before_id` history pagination. |
 
 ---
 
@@ -47,8 +48,8 @@ All dashboard API paths use relative URLs (`./api/...`) from the capability root
 `common/telemetry.py` stores MCP call telemetry in `TELEMETRY_DB_PATH` (default `/opt/personal-mcp/data/telemetry.db` when deployed) using `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;` so `notes_web`, `github_personal`, and `dashboard` safely share one database concurrently.
 
 - **BM25 Unwrapping**: `MCPTelemetryMiddleware` inspects JSON-RPC `tools/call` payloads; when `name == "call_tool"`, it extracts the underlying target `tool_name`, marks `is_bm25 = 1`, and redacts sensitive argument keys (`token`, `secret`, `password`, `api_key`, `pat`, `cookie`) before storing `args_preview`.
-- **Firecrawl Credit Accuracy & Job Deduplication**: `MCPTelemetryMiddleware` extracts `credit_usage` from `structuredContent` first (falling back to `content` text blocks only when `structuredContent` is absent) to prevent FastMCP 3.x mirror double-counting, and deduplicates `scope="job_total"` credits by `job_id` delta across repeated crawl/batch status polls.
-- **Token Estimation**: `estimate_tokens()` uses a zero-dependency CJK/ASCII mixed heuristic (`cjk_chars * 0.65 + other_chars * 0.25`) on both JSON-RPC inputs and returned tool outputs.
+- **Firecrawl Credit Accuracy & Job Deduplication**: `MCPTelemetryMiddleware` extracts `credit_usage` from `structuredContent` first (falling back to `content` text blocks only when `structuredContent` is absent) to prevent FastMCP 3.x mirror double-counting, and persists `scope="job_total"` cumulative credits per `job_id` in the SQLite `firecrawl_job_credits` table so repeated crawl/batch polls never double-count even across restarts.
+- **Token Estimation**: `estimate_tokens()` uses a compiled C-backed regex CJK/ASCII mixed heuristic (`cjk_chars * 0.65 + other_chars * 0.25`) executed off the asyncio event loop.
 - **Automatic Pruning**: Every 200 writes (and on startup), `TelemetryStore.prune()` deletes events older than `TELEMETRY_RETENTION_DAYS` (default `90`) and trims oldest rows above `TELEMETRY_MAX_EVENTS` (default `50000`).
 
 ### Operations & Backup

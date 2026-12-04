@@ -93,29 +93,36 @@ if [ ! -f "$ENV_FILE" ]; then
     sed -i "s|replace_with_64_hex_chars_2|${SECRET_GITHUB}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_3|${SECRET_DASHBOARD}|g" "$ENV_FILE"
 
-    escape_sed_repl() {
-        printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
-    }
-
     if [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -r /dev/tty ]; then
         printf "Enter your GitHub username (GITHUB_DEFAULT_OWNER, leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_OWNER < /dev/tty || true
-        if [ -n "${INPUT_OWNER:-}" ]; then
-            ESC_OWNER="$(escape_sed_repl "$INPUT_OWNER")"
-            sed -i "s|^GITHUB_DEFAULT_OWNER=.*|GITHUB_DEFAULT_OWNER=${ESC_OWNER}|" "$ENV_FILE"
-            sed -i "s|^GITHUB_ALLOWED_WRITE_OWNERS=.*|GITHUB_ALLOWED_WRITE_OWNERS=${ESC_OWNER}|" "$ENV_FILE"
-        fi
         printf "Enter FIRECRAWL_API_KEY (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_FC < /dev/tty || true
-        if [ -n "${INPUT_FC:-}" ]; then
-            ESC_FC="$(escape_sed_repl "$INPUT_FC")"
-            sed -i "s|^FIRECRAWL_API_KEY=.*|FIRECRAWL_API_KEY=${ESC_FC}|" "$ENV_FILE"
-        fi
         printf "Enter GITHUB_PAT (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_GH < /dev/tty || true
-        if [ -n "${INPUT_GH:-}" ]; then
-            ESC_GH="$(escape_sed_repl "$INPUT_GH")"
-            sed -i "s|^GITHUB_PAT=.*|GITHUB_PAT=${ESC_GH}|" "$ENV_FILE"
+        if [ -n "${INPUT_OWNER:-}" ] || [ -n "${INPUT_FC:-}" ] || [ -n "${INPUT_GH:-}" ]; then
+            MCP_ENV_FILE="$ENV_FILE" \
+            MCP_INPUT_OWNER="${INPUT_OWNER:-}" \
+            MCP_INPUT_FC="${INPUT_FC:-}" \
+            MCP_INPUT_GH="${INPUT_GH:-}" \
+            "${INSTALL_DIR}/.venv/bin/python" -c '
+import os, pathlib
+p = pathlib.Path(os.environ["MCP_ENV_FILE"])
+lines = p.read_text(encoding="utf-8").splitlines()
+updates = {}
+if os.environ.get("MCP_INPUT_OWNER"):
+    updates["GITHUB_DEFAULT_OWNER"] = os.environ["MCP_INPUT_OWNER"]
+    updates["GITHUB_ALLOWED_WRITE_OWNERS"] = os.environ["MCP_INPUT_OWNER"]
+if os.environ.get("MCP_INPUT_FC"):
+    updates["FIRECRAWL_API_KEY"] = os.environ["MCP_INPUT_FC"]
+if os.environ.get("MCP_INPUT_GH"):
+    updates["GITHUB_PAT"] = os.environ["MCP_INPUT_GH"]
+out = []
+for ln in lines:
+    k = ln.split("=", 1)[0] if "=" in ln and not ln.lstrip().startswith("#") else None
+    out.append(f"{k}={updates[k]}" if k in updates else ln)
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+'
         fi
     fi
     chmod 600 "$ENV_FILE"
@@ -131,6 +138,7 @@ else
 fi
 
 run_as_user mkdir -p "${INSTALL_DIR}/data"
+run_as_user chmod 700 "${INSTALL_DIR}/data"
 
 echo "==> [5/6] Installing and starting systemd services..."
 for svc in mcp-notes-web.service mcp-github.service mcp-dashboard.service; do
@@ -152,7 +160,11 @@ get_env_val() {
 }
 
 INTERNAL_TOKEN_VAL="$(get_env_val NOTES_INTERNAL_TOKEN)"
+SECRET_DASHBOARD_VAL="$(get_env_val SECRET_PATH_DASHBOARD)"
 PROBE_TOKEN_VAL="$(get_env_val INTERNAL_PROBE_TOKEN)"
+if [ -z "$PROBE_TOKEN_VAL" ] && [ -n "$SECRET_DASHBOARD_VAL" ] && [[ "$SECRET_DASHBOARD_VAL" != replace_with_* ]]; then
+    PROBE_TOKEN_VAL="$(printf 'mcp-probe:%s' "$SECRET_DASHBOARD_VAL" | openssl dgst -sha256 | awk '{print $NF}')"
+fi
 if [ -z "$PROBE_TOKEN_VAL" ]; then
     PROBE_TOKEN_VAL="$INTERNAL_TOKEN_VAL"
 fi
@@ -203,7 +215,6 @@ check_dashboard
 
 SECRET_NOTES_VAL="$(get_env_val SECRET_PATH_NOTES)"
 SECRET_GITHUB_VAL="$(get_env_val SECRET_PATH_GITHUB)"
-SECRET_DASHBOARD_VAL="$(get_env_val SECRET_PATH_DASHBOARD)"
 FC_VAL="$(get_env_val FIRECRAWL_API_KEY)"
 FC_MULTI_VAL="$(get_env_val FIRECRAWL_API_KEYS)"
 GH_VAL="$(get_env_val GITHUB_PAT)"

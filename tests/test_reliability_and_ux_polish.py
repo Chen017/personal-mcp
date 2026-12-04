@@ -1350,5 +1350,127 @@ async def test_github_audit_fixes_and_detail_features(monkeypatch: pytest.Monkey
             )
             assert cmt_res["change_receipt"]["action"] == "comment_issue_or_pr"
             assert cmt_res["change_receipt"]["comment_id"] == 888
+
+            # 7) Owner/repo slug validation blocks '../' write-allowlist bypass with 0 HTTP calls
+            seen_raw_paths.clear()
+            trav_res = _parse_payload(
+                await client.call_tool(
+                    "gh_create_issue",
+                    {"owner": "alice", "repo": "../victim/target", "title": "pwn"},
+                )
+            )
+            assert trav_res["isError"] is True
+            assert "Invalid GitHub repo" in trav_res["error"]
+            assert seen_raw_paths == []
+
+            # 8) gh_push_multiple_files supports dry_run and expected_head_sha guard
+            dry_res = _parse_payload(
+                await client.call_tool(
+                    "gh_push_multiple_files",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat/my-branch",
+                        "file_paths": ["new.py"],
+                        "file_contents": ["print(1)\n"],
+                        "message": "dry run",
+                        "dry_run": True,
+                    },
+                )
+            )
+            assert dry_res["dry_run"] is True
+            assert dry_res["files_to_update"] == ["new.py"]
+
+            sha_mismatch = _parse_payload(
+                await client.call_tool(
+                    "gh_push_multiple_files",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat/my-branch",
+                        "file_paths": ["new.py"],
+                        "file_contents": ["print(1)\n"],
+                        "message": "push",
+                        "expected_head_sha": "wrong_sha",
+                    },
+                )
+            )
+            assert sha_mismatch["isError"] is True
+            assert "head SHA mismatch" in sha_mismatch["error"]
     finally:
         github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_audit_remediation_url_guard_single_flight_stats_and_ledger_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-url-guard-key")
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev/v2")
+    monkeypatch.delenv("FIRECRAWL_ALLOW_PRIVATE_URLS", raising=False)
+
+    async def fc_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v2/scrape":
+            await asyncio.sleep(0.03)
+            return httpx.Response(
+                200,
+                json={"success": True, "creditsUsed": 1, "data": {"markdown": "Safe article", "metadata": {}}},
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 1) Non-HTTP and private/localhost URLs are blocked before hitting Firecrawl
+            bad_scheme = _parse_payload(await client.call_tool("web_scrape", {"url": "file:///etc/passwd"}))
+            assert bad_scheme["isError"] is True
+            assert "http and https" in bad_scheme["error"]
+            assert bad_scheme["credit_usage"]["credits_used"] == 0
+
+            bad_local = _parse_payload(await client.call_tool("web_scrape", {"url": "http://127.0.0.1:8081/mcp"}))
+            assert bad_local["isError"] is True
+            assert "Blocked private" in bad_local["error"]
+
+            # 2) Single-flight concurrent scrapes count 1 miss + 1 hit (not 2 misses)
+            notes_web.clear_web_cache()
+            r1, r2 = await asyncio.gather(
+                client.call_tool("web_scrape", {"url": "https://example.com/sf-accurate"}),
+                client.call_tool("web_scrape", {"url": "https://example.com/sf-accurate"}),
+            )
+            p1, p2 = _parse_payload(r1), _parse_payload(r2)
+            assert p1["untrusted_external_content"] is True
+            assert p2["untrusted_external_content"] is True
+            assert notes_web._cache_stats["misses"] == 1
+            assert notes_web._cache_stats["hits"] == 1
+
+        # 3) Persistent job_credits in burst ledger prevents double-counting across restarts
+        ledger_file = tmp_path / "fc_job_ledger.json"
+        monkeypatch.setenv("FIRECRAWL_USAGE_LEDGER_PATH", str(ledger_file))
+        notes_web._firecrawl_burst_ledger.reset()
+        notes_web._firecrawl_burst_ledger.record(
+            tool="web_crawl_status",
+            credits_used=5,
+            scope="job_total",
+            precision="exact",
+            cached=False,
+            job_id="crawl_persist_1",
+            is_error=False,
+            now=100.0,
+        )
+        assert notes_web._firecrawl_burst_ledger.get_today_credits() == 5
+
+        notes_web._firecrawl_burst_ledger.reset()
+        notes_web._firecrawl_burst_ledger.record(
+            tool="web_crawl_status",
+            credits_used=5,
+            scope="job_total",
+            precision="exact",
+            cached=False,
+            job_id="crawl_persist_1",
+            is_error=False,
+            now=200.0,
+        )
+        assert notes_web._firecrawl_burst_ledger.get_today_credits() == 5
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)

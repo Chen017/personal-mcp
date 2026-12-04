@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import time
@@ -24,7 +26,7 @@ ASGIApp = Callable[
     Awaitable[None],
 ]
 
-_MAX_INSPECT_BYTES = 512 * 1024
+_MAX_INSPECT_BYTES = 1024 * 1024
 _MAX_TRACKED_JOBS = 512
 
 
@@ -37,22 +39,32 @@ def _header_map(scope: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    if not peer_ip:
+        return True
+    try:
+        ip = ipaddress.ip_address(peer_ip.strip())
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
 def _extract_client_ip(scope: dict[str, Any], headers: dict[str, str]) -> str:
-    cf_ip = headers.get("cf-connecting-ip", "").strip()
-    if cf_ip:
-        return cf_ip
-    real_ip = headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
-    xff = headers.get("x-forwarded-for", "").strip()
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first:
-            return first
     client = scope.get("client")
-    if isinstance(client, (tuple, list)) and client:
-        return str(client[0])
-    return ""
+    peer_ip = str(client[0]).strip() if isinstance(client, (tuple, list)) and client else ""
+    if _is_trusted_proxy_peer(peer_ip):
+        cf_ip = headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
+        real_ip = headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+        xff = headers.get("x-forwarded-for", "").strip()
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+    return peer_ip
 
 
 def get_dashboard_probe_token() -> str:
@@ -77,9 +89,10 @@ def _is_internal_probe(headers: dict[str, str]) -> bool:
     dash_secret = os.getenv("SECRET_PATH_DASHBOARD", "").strip()
     if dash_secret and not dash_secret.startswith("replace_with_"):
         candidates.append(hashlib.sha256(f"mcp-probe:{dash_secret}".encode()).hexdigest())
-    notes_tok = os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
-    if notes_tok:
-        candidates.append(notes_tok)
+    if not candidates:
+        notes_tok = os.getenv("NOTES_INTERNAL_TOKEN", "").strip()
+        if notes_tok:
+            candidates.append(notes_tok)
     return any(hmac.compare_digest(provided, expected) for expected in candidates)
 
 
@@ -175,6 +188,7 @@ def _inspect_jsonrpc_response(
     http_status: int,
     *,
     job_credits_cache: OrderedDict[str, float] | None = None,
+    job_delta_fn: Callable[[str, float], float] | None = None,
 ) -> dict[str, Any]:
     status = "error" if http_status >= 400 else "ok"
     firecrawl_credits = 0.0
@@ -245,7 +259,9 @@ def _inspect_jsonrpc_response(
                     and not isinstance(credits_val, bool)
                     and credits_val > 0
                 ):
-                    if scope_val == "job_total" and job_id and job_credits_cache is not None:
+                    if scope_val == "job_total" and job_id and job_delta_fn is not None:
+                        firecrawl_credits += job_delta_fn(job_id, float(credits_val))
+                    elif scope_val == "job_total" and job_id and job_credits_cache is not None:
                         val = float(credits_val)
                         prev = job_credits_cache.get(job_id, 0.0)
                         if val > prev:
@@ -294,13 +310,8 @@ class MCPTelemetryMiddleware:
 
         headers = _header_map(scope)
         internal_probe = _is_internal_probe(headers)
-        if internal_probe:
-            await self.app(scope, receive, send)
-            return
-
         client_ip = _extract_client_ip(scope, headers)
         user_agent = headers.get("user-agent", "").strip()
-        store = get_telemetry_store()
 
         captured_messages: list[dict[str, Any]] = []
         body_parts: list[bytes] = []
@@ -328,6 +339,12 @@ class MCPTelemetryMiddleware:
 
         req_bytes = b"".join(body_parts)
         req_info = _parse_jsonrpc_request(req_bytes)
+
+        if internal_probe and req_info["rpc_method"] == "tools/list":
+            await self.app(scope, replay_receive, send)
+            return
+
+        store = get_telemetry_store()
 
         http_status = 200
         resp_parts: list[bytes] = []
@@ -358,47 +375,59 @@ class MCPTelemetryMiddleware:
         finally:
             latency_ms = (time.monotonic() - started_mono) * 1000.0
             resp_bytes = b"".join(resp_parts)
-            resp_text = resp_bytes.decode("utf-8", errors="replace")
-            if exc_raised is not None:
-                resp_meta: dict[str, Any] = {
-                    "status": "error",
-                    "firecrawl_credits": 0.0,
-                    "cache_hit": False,
-                    "error_summary": f"Unhandled exception: {exc_raised}"[:400],
-                }
-                http_status = 500
-            else:
-                resp_meta = _inspect_jsonrpc_response(
-                    resp_bytes,
-                    http_status,
-                    job_credits_cache=self._job_credits,
+
+            def _finalize_and_record() -> None:
+                eff_http_status = http_status
+                resp_text = resp_bytes.decode("utf-8", errors="replace")
+                if exc_raised is not None:
+                    resp_meta: dict[str, Any] = {
+                        "status": "error",
+                        "firecrawl_credits": 0.0,
+                        "cache_hit": False,
+                        "error_summary": f"Unhandled exception: {exc_raised}"[:400],
+                    }
+                    eff_http_status = 500
+                else:
+                    resp_meta = _inspect_jsonrpc_response(
+                        resp_bytes,
+                        eff_http_status,
+                        job_credits_cache=self._job_credits,
+                        job_delta_fn=store.record_job_credit_delta,
+                    )
+
+                in_chars = len(req_info["input_text"])
+                if total_resp_bytes > len(resp_bytes) and len(resp_bytes) > 0:
+                    scale = total_resp_bytes / len(resp_bytes)
+                    out_chars = round(len(resp_text) * scale)
+                    out_tokens = round(estimate_tokens(resp_text) * scale)
+                else:
+                    out_chars = len(resp_text)
+                    out_tokens = estimate_tokens(resp_text)
+                in_tokens = estimate_tokens(req_info["input_text"])
+
+                store.record_event(
+                    service=self.service_name,
+                    rpc_method=req_info["rpc_method"] or "unknown",
+                    tool_name=req_info["tool_name"],
+                    is_bm25=req_info["is_bm25"],
+                    status=str(resp_meta["status"]),
+                    http_status=eff_http_status,
+                    latency_ms=latency_ms,
+                    input_chars=in_chars,
+                    output_chars=out_chars,
+                    est_input_tokens=in_tokens,
+                    est_output_tokens=out_tokens,
+                    firecrawl_credits=float(resp_meta["firecrawl_credits"]),
+                    cache_hit=bool(resp_meta["cache_hit"]),
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                    client_name=req_info["client_name"],
+                    client_version=req_info["client_version"],
+                    args_preview=req_info["args_preview"],
+                    error_summary=str(resp_meta["error_summary"]),
                 )
 
-            in_chars = len(req_info["input_text"])
-            out_chars = max(len(resp_text), total_resp_bytes)
-            in_tokens = estimate_tokens(req_info["input_text"])
-            out_tokens = estimate_tokens(resp_text)
-            if total_resp_bytes > len(resp_bytes) and len(resp_bytes) > 0:
-                out_tokens = round(out_tokens * (total_resp_bytes / len(resp_bytes)))
-
-            store.record_event(
-                service=self.service_name,
-                rpc_method=req_info["rpc_method"] or "unknown",
-                tool_name=req_info["tool_name"],
-                is_bm25=req_info["is_bm25"],
-                status=str(resp_meta["status"]),
-                http_status=http_status,
-                latency_ms=latency_ms,
-                input_chars=in_chars,
-                output_chars=out_chars,
-                est_input_tokens=in_tokens,
-                est_output_tokens=out_tokens,
-                firecrawl_credits=float(resp_meta["firecrawl_credits"]),
-                cache_hit=bool(resp_meta["cache_hit"]),
-                client_ip=client_ip,
-                user_agent=user_agent,
-                client_name=req_info["client_name"],
-                client_version=req_info["client_version"],
-                args_preview=req_info["args_preview"],
-                error_summary=str(resp_meta["error_summary"]),
-            )
+            try:
+                await asyncio.to_thread(_finalize_and_record)
+            except Exception:
+                pass

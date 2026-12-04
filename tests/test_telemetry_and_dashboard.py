@@ -355,6 +355,16 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert "padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px));" in r_home.text
         assert "padding-top: 12px;" in r_home.text
         assert "viewport-fit=cover" in r_home.text
+        assert '<meta name="color-scheme" content="light dark"' in r_home.text
+        assert "prefers-color-scheme: dark" in r_home.text
+        assert "matchMedia('(prefers-color-scheme: dark)')" in r_home.text
+        assert 'id="themeBtn"' not in r_home.text
+        assert 'id="manualRefreshBtn"' in r_home.text
+        assert "backdrop-filter: blur(18px)" not in r_home.text.split(".toast-pill")[0]
+        assert "AbortController" in r_home.text
+        assert "listEl.getBoundingClientRect().top" in r_home.text
+        assert "listTop < -120" in r_home.text
+        assert "tool-row-btn" in r_home.text
         assert "@media (max-width: 639px)" in r_home.text
         assert "@media (hover: hover)" in r_home.text
         assert "touch-action: pan-y" in r_home.text
@@ -369,6 +379,8 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert "发送测试邮件" not in r_home.text
         assert r_home.headers.get("Referrer-Policy") == "no-referrer"
         assert "noindex" in (r_home.headers.get("X-Robots-Tag") or "")
+        assert r_home.headers.get("X-Frame-Options") == "DENY"
+        assert "frame-ancestors 'none'" in (r_home.headers.get("Content-Security-Policy") or "")
 
         r_hz = await client.get("/healthz")
         assert r_hz.status_code == 200
@@ -408,6 +420,127 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
 
         assert (await client.post("/api/control/kill-switch", json={"active": True})).status_code == 404
         assert (await client.post("/api/alerts/test")).status_code == 404
+
+        # Decoupled /api/probes and fast /api/overview?include_probes=0
+        dashboard.set_test_probe_transports(
+            notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
+            github=_MockProbe({"ok": True, "rate_limits": {}}),
+            notes_web_mcp=_MockMCPHandshake(8, sse=True),
+            github_mcp=_MockMCPHandshake(13),
+        )
+        r_probes = await client.get("/api/probes", headers={"Host": "mcp.example.com"})
+        assert r_probes.status_code == 200
+        assert r_probes.json()["probes"]["notes_web"]["online"] is True
+
+        r_fast = await client.get("/api/overview?include_probes=0&range=24h", headers={"Host": "mcp.example.com"})
+        assert r_fast.status_code == 200
+        assert "probes" not in r_fast.json()
+        assert "overview" in r_fast.json()
+
+        # Untrusted Host header must NOT leak secret paths or probe token externally
+        seen_mcp_urls.clear()
+        r_ssrf = await client.get("/api/probes", headers={"Host": "evil.attacker.com"})
+        assert r_ssrf.status_code == 200
+        assert r_ssrf.json()["probes"]["notes_web"]["probe_mode"] == "local"
+        assert all("evil.attacker.com" not in u for u, _ in seen_mcp_urls)
+
+
+@pytest.mark.asyncio
+async def test_audit_telemetry_accuracy_probe_scope_and_persistent_job_dedup(
+    isolated_telemetry: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from common.guard import _extract_client_ip, _is_internal_probe
+
+    # 1) Protocol calls (tools/list) do not skew P50/P95 or avg_tokens_per_call
+    store = TelemetryStore(isolated_telemetry)
+    now = time.time()
+    store.record_event(
+        service="notes_web",
+        rpc_method="tools/list",
+        status="ok",
+        latency_ms=2.0,
+        est_input_tokens=50,
+        est_output_tokens=2000,
+        ts=now - 20,
+    )
+    store.record_event(
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_scrape",
+        status="ok",
+        latency_ms=200.0,
+        est_input_tokens=30,
+        est_output_tokens=170,
+        cache_hit=True,
+        ts=now - 10,
+    )
+    ov = store.get_overview(range_key="1h", service="all", now=now)
+    assert ov["kpis"]["calls"] == 1
+    assert ov["kpis"]["p50_ms"] == 200.0
+    assert ov["kpis"]["est_total_tokens"] == 200
+    assert ov["kpis"]["avg_tokens_per_call"] == 200
+    assert ov["kpis"]["web_cache_rate"] == 100.0
+
+    # after_id polling skips COUNT(*)
+    poll_res = store.get_logs(limit=10, after_id=0, include_total=False)
+    assert poll_res["total_matching"] is None
+
+    # 2) Persistent job_total credit dedup across middleware instances (simulating restart)
+    assert store.record_job_credit_delta("crawl_sql_1", 5.0) == 5.0
+    assert store.record_job_credit_delta("crawl_sql_1", 5.0) == 0.0
+    assert store.record_job_credit_delta("crawl_sql_1", 7.0) == 2.0
+    store.close()
+
+    # 3) _extract_client_ip only trusts forwarding headers from trusted proxy peers
+    assert _extract_client_ip({"client": ("127.0.0.1", 1234)}, {"cf-connecting-ip": "1.2.3.4"}) == "1.2.3.4"
+    assert _extract_client_ip({"client": ("8.8.8.8", 1234)}, {"cf-connecting-ip": "1.2.3.4"}) == "8.8.8.8"
+
+    # 4) X-MCP-Probe-Token no longer accepts NOTES_INTERNAL_TOKEN when SECRET_PATH_DASHBOARD is configured,
+    #    and only bypasses telemetry for tools/list (never tools/call)
+    monkeypatch.setenv("SECRET_PATH_DASHBOARD", "dash_secret_only")
+    monkeypatch.delenv("INTERNAL_PROBE_TOKEN", raising=False)
+    monkeypatch.setenv("NOTES_INTERNAL_TOKEN", "notes-only-token")
+    assert _is_internal_probe({"x-mcp-probe-token": "notes-only-token"}) is False
+
+    monkeypatch.setenv("GITHUB_PAT", "ghp_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "octocat")
+    monkeypatch.setenv("INTERNAL_PROBE_TOKEN", "probe-secret")
+
+    class _MockGHTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/user/repos":
+                return httpx.Response(200, json=[])
+            return httpx.Response(404, json={"message": "not found"})
+
+    github_personal.set_test_transport(_MockGHTransport())
+    app = github_personal.create_http_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8102"
+        ) as client:
+            headers = {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "X-MCP-Probe-Token": "probe-secret",
+            }
+            await client.post(
+                "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+            )
+            await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "gh_list_repos", "arguments": {}},
+                },
+            )
+
+    logged = get_telemetry_store().get_logs(limit=10, service="github")["items"]
+    assert len(logged) == 1
+    assert logged[0]["rpc_method"] == "tools/call"
+    assert logged[0]["tool_name"] == "gh_list_repos"
 
 
 @pytest.mark.asyncio

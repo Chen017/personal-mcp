@@ -84,7 +84,7 @@ Gemini's pre-router evaluates App name, `instructions`, and exposed tool descrip
 
 ### 5. Server-Side Patching, Change Receipts & Actions Log Redirect Safety
 - **Server-side patching (`gh_patch_files`)**: Large files (e.g., 100+ KB JS/CSS) exceed LLM single-turn output limits if passed whole. `gh_patch_files` fetches full file bytes on the server, decodes strictly as UTF-8 (never `errors="replace"` on writes), enforces single unique matches (with closest-match/location diagnostics on miss/ambiguity), preserves CRLF/LF line endings and git file modes (`100644`/`100755`), supports `expected_head_sha` and `dry_run`, and returns a unified diff summary.
-- **Large-file overwrite guardrails, receipts & atomic deletes**: `gh_create_or_update_file` and `gh_push_multiple_files` block overwriting files `>= 50 KB` or sharply shrinking/placeholder-truncated files `>= 20 KB` unless `allow_large_overwrite=True`, and `gh_push_multiple_files` supports `delete_paths` (`sha: None`). All 7 write tools return a normalized `change_receipt` and surface `rate_limit_warning` when `X-RateLimit-Remaining` drops below `GITHUB_RATE_LIMIT_WARN_THRESHOLD`.
+- **Large-file overwrite guardrails, slug validation, receipts & atomic deletes**: All GitHub tools strictly validate `owner`/`repo` slugs (`validate_github_slug`) and URL-encode path segments to prevent `../` write-allowlist traversal. `gh_create_or_update_file` and `gh_push_multiple_files` block overwriting files `>= 50 KB` or sharply shrinking/placeholder-truncated files `>= 20 KB` unless `allow_large_overwrite=True`; `gh_push_multiple_files` also supports `expected_head_sha`, `dry_run`, and `delete_paths` (`sha: None`). All 7 write tools return a normalized `change_receipt` and surface `rate_limit_warning` when `X-RateLimit-Remaining` drops below `GITHUB_RATE_LIMIT_WARN_THRESHOLD`.
 - **Actions failure log redirect isolation**: `gh_get_workflow_run_jobs` queries `/actions/jobs/{job_id}/logs` without auto-redirecting, then follows GitHub's `302 Location` via a separate unauthenticated `httpx.AsyncClient` so `GITHUB_PAT` is never forwarded to external blob storage hosts, retaining trailing error lines via `truncate_tail`.
 
 ### 6. SQLite WAL Telemetry, Public End-to-End Probing & Zero-CDN UI
@@ -132,4 +132,5 @@ bash -n deploy/deploy.sh
 - Keep `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow` on `/<SECRET_PATH_DASHBOARD>/`.
 - Keep `proxy_buffering off;` (Nginx/OpenResty) / `flush_interval -1` (Caddy) for Streamable HTTP streaming compatibility.
 - On the public SiYuan Share virtual host, reject or strip external `X-MCP-Internal-Token` headers.
-- Keep `GITHUB_ALLOWED_WRITE_OWNERS` restricted to your own account(s).
+- Keep `GITHUB_ALLOWED_WRITE_OWNERS` restricted to your own account(s) and keep `FIRECRAWL_ALLOW_PRIVATE_URLS=false` unless targeting a trusted local Firecrawl instance.
+- Keep `systemd` hardening (`NoNewPrivileges=true`, `ProtectSystem=full`, `PrivateTmp=true`, `MemoryMax=512M`) and `chmod 700 data/` active on VPS deployments.

@@ -20,13 +20,12 @@ Avoid marketing slogans, glowing neon borders, arbitrary multi-stop gradients, d
 
 ### Semantic Color Tokens
 
-Use semantic CSS custom properties on `:root` rather than hardcoded inline hex values inside components. Both automatic OS preference (`@media (prefers-color-scheme: dark)`) and explicit `:root[data-theme="dark"]` / `:root[data-theme="light"]` overrides must remain in sync:
+Use semantic CSS custom properties on `:root` rather than hardcoded inline hex values inside components. Theme colors automatically follow the operating system / browser preference via `@media (prefers-color-scheme: dark)` (paired with `<meta name="color-scheme" content="light dark" />` and a `matchMedia('(prefers-color-scheme: dark)')` Canvas redraw listener) without manual toggle overrides:
 
 | Token | Light Mode | Dark Mode | Purpose |
 | :--- | :--- | :--- | :--- |
 | `--bg` | `#f5f5f7` | `#000000` | Page canvas |
-| `--card` | `rgba(255, 255, 255, 0.86)` | `rgba(28, 28, 30, 0.86)` | Translucent Bento surface |
-| `--card-solid` | `#ffffff` | `#1c1c1e` | Opaque pill / tooltip / active thumb surface |
+| `--card` / `--card-solid` | `#ffffff` | `#1c1c1e` | Solid Bento surface / tooltip / active thumb surface |
 | `--border` / `--card-border` | `rgba(0, 0, 0, 0.08)` | `rgba(255, 255, 255, 0.11–0.12)` | `1px` hairline dividers & card borders |
 | `--fg` | `#1d1d1f` | `#f5f5f7` | Primary text & numerals |
 | `--muted` | `#6e6e73` | `#98989d` | Secondary labels, timestamps, metadata |
@@ -46,7 +45,7 @@ Use semantic CSS custom properties on `:root` rather than hardcoded inline hex v
 
 ### Frosted Glass & Card Elevation
 
-- Sticky top bar uses `.apple-glass`: `background: color-mix(in srgb, var(--bg) 74%, transparent)` with `backdrop-filter: blur(22px) saturate(180%)` and a `1px` bottom `--border`.
+- Sticky top bar uses `.apple-glass`: `background: color-mix(in srgb, var(--bg) 74%, transparent)` with `backdrop-filter: blur(22px) saturate(180%)` and a `1px` bottom `--border`. Floating overlays (`#chartTooltip`, `.toast-pill`) also use `backdrop-filter`, while Bento cards (`.apple-card`, `.apple-card-static`) use solid `--card` surfaces to avoid unnecessary offscreen GPU compositing layers during scroll.
 - Interactive summary cards (`.apple-card`) elevate gently on hover (`translateY(-2px)`), while dense analytical containers (`.apple-card-static`) remain grounded to prevent distracting motion while reading charts or logs.
 
 ---
@@ -69,7 +68,7 @@ All movement must explain state changes or spatial continuity:
 ## 4. Chart & Visualization Standards
 
 - **HiDPI Canvas (`#trendCanvas`)**: Scale backing store by `window.devicePixelRatio`, redraw on `resize` and theme switches, and render cubic Bezier splines with subtle vertical gradient fills (`globalAlpha: 0.22` fading to transparent). Narrow viewports (`< 480px`) tighten canvas padding (`getChartPad`) and anchor first/last X-axis labels `left`/`right` with `4–5` ticks to prevent edge clipping.
-- **Scrub & Tooltip**: Hovering (`mousemove`) or touch scrubbing (`touchstart`/`touchmove` with `touch-action: pan-y` so vertical page scrolling remains fluid) displays a dashed vertical crosshair, outer translucent halo + inner dot, and a frosted `#chartTooltip` flipped away from the right edge and clamped cleanly inside container bounds.
+- **Scrub & Tooltip**: Hovering (`mousemove`) or touch scrubbing (`touchstart`/`touchmove` with `touch-action: pan-y` so vertical page scrolling remains fluid) displays a dashed vertical crosshair, outer translucent halo + inner dot, and a frosted `#chartTooltip` flipped away from the right edge and clamped cleanly inside container bounds. Touch tooltips stay pinned on `touchend` for comfortable reading until tapping outside `#chartContainer` or pressing `Escape`. Dynamic `getChartPad` measures Y-axis labels so large numbers (`1.25M`) never clip on narrow screens.
 - **Browser-Local Timezone**: Always format chart bucket timestamps (`series.timestamps`) and event timestamps (`ev.ts`) in the viewer's browser timezone via `new Date(ts * 1000)` rather than displaying server-local strings.
 
 ---
@@ -82,8 +81,9 @@ All movement must explain state changes or spatial continuity:
   - **Tablet (`>= 768px`)**: 3-column probe strip and sticky frosted header (`header.apple-glass`).
   - **Desktop (`>= 1024px`)**: 4-column KPI strip, `8:4` chart-to-tool-distribution split, `6:6` Firecrawl pool & GitHub/cache split.
 - **Keyboard & Screen Reader Semantics**:
-  - Visible focus rings (`:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }`) on all tabs, buttons, search inputs, and expandable log rows.
-  - Segmented tracks expose `role="tablist"` and `role="tab"` with synchronized `aria-selected`; expandable log rows maintain `aria-expanded`; toasts announce via `role="status" aria-live="polite"`.
+  - Visible focus rings (`:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }`) on all tabs, buttons, top-tool drill-down rows, search inputs, and expandable log rows.
+  - Segmented tracks expose `role="tablist"` and `role="tab"` with synchronized `aria-selected` and `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation; expandable log rows maintain `aria-expanded`; toasts announce via `role="status" aria-live="polite"`.
 - **DOM & Polling Discipline**:
-  - Live log polling (`after_id` every 3s) pauses when `document.visibilityState !== 'visible'` or when the user toggles `Live` off; queues incoming rows behind a non-disruptive pill when a log drawer is expanded or scrolled deep; caps DOM rows at `100` and pages older rows via `before_id`.
+  - Live log polling (`after_id` every 3s) pauses when `document.visibilityState !== 'visible'` or when the user toggles `Live` off; queues incoming rows behind a non-disruptive pill when a log drawer is expanded or `#logList` is scrolled past the top (`getBoundingClientRect().top < -120`); uses `AbortController` to cancel stale requests; appends/prepends logs incrementally with a single delegated click handler; caps DOM rows at `100` (updating `nextBeforeId` on trim) and pages older rows via `before_id`.
+  - Clicking a tool in **热门工具分布** (`.tool-row-btn`) filters `#logSearch` and scrolls directly to `#logList`.
 - **Self-Contained Delivery**: Never link external CDNs (Tailwind CDN, Google Fonts, Chart.js CDN) inside `servers/dashboard.py`.

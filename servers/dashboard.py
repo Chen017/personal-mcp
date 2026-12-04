@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
+import re
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -32,6 +35,10 @@ _test_mcp_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
 _probe_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[int, httpx.AsyncClient]]] = (
     WeakKeyDictionary()
 )
+_PROBE_TTL_SECONDS = 8.0
+_probe_snapshot_cache: tuple[float, str, dict[str, Any]] | None = None
+_probe_in_flight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
 def set_test_probe_transports(
@@ -42,11 +49,14 @@ def set_test_probe_transports(
     github_mcp: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Test hook to inject mock transports for internal and MCP handshake probes."""
+    global _probe_snapshot_cache
     _test_probe_transports["notes_web"] = notes_web
     _test_probe_transports["github"] = github
     _test_mcp_probe_transports["notes_web"] = notes_web_mcp
     _test_mcp_probe_transports["github"] = github_mcp
     _probe_clients.clear()
+    _probe_snapshot_cache = None
+    _probe_in_flight.clear()
 
 
 def _notes_status_url() -> str:
@@ -65,9 +75,27 @@ def _get_probe_client(name: str) -> httpx.AsyncClient:
     cached = bucket.get(name)
     if cached and cached[0] == tid and not cached[1].is_closed:
         return cached[1]
+    if cached and not cached[1].is_closed:
+        try:
+            loop.create_task(cached[1].aclose())
+        except RuntimeError:
+            pass
     client = httpx.AsyncClient(timeout=2.5, transport=transport)
     bucket[name] = (tid, client)
     return client
+
+
+async def _close_probe_clients() -> None:
+    loop = asyncio.get_running_loop()
+    bucket = _probe_clients.pop(loop, None)
+    if not bucket:
+        return
+    for _, client in bucket.values():
+        if not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 async def _probe_service(name: str, url: str, *, refresh: bool = False) -> dict[str, Any]:
@@ -99,6 +127,18 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Robots-Tag"] = "noindex, nofollow"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'none'; "
+            "form-action 'none'"
+        )
         if "/api/" in request.url.path:
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -108,18 +148,62 @@ async def api_healthz(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "service": "dashboard"})
 
 
+def _extract_valid_public_host(raw_host: str) -> tuple[str, str]:
+    cleaned = raw_host.strip().lower()
+    if not cleaned or any(ch in cleaned for ch in ("/", "\\", "@", "?", "#", " ", "\t", "\r", "\n", "[", "]")):
+        return "", ""
+    host_only = cleaned
+    if ":" in cleaned:
+        host_part, port_part = cleaned.rsplit(":", 1)
+        if not port_part.isdigit():
+            return "", ""
+        port_num = int(port_part)
+        if not (1 <= port_num <= 65535):
+            return "", ""
+        host_only = host_part
+    host_only = host_only.rstrip(".")
+    if not host_only or host_only in {"localhost", "testserver"} or host_only.endswith((".localhost", ".local")):
+        return "", ""
+    try:
+        ipaddress.ip_address(host_only)
+        return "", ""
+    except ValueError:
+        pass
+    if not _HOSTNAME_RE.match(host_only):
+        return "", ""
+    return cleaned, host_only
+
+
+def _is_allowed_public_host(host_only: str) -> bool:
+    explicit_hosts = {h.strip().lower() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    if explicit_hosts:
+        return host_only in explicit_hosts
+
+    for env_key, fallback in (("NOTES_SITE_DOMAIN", "notes.example.com"), ("BLOG_SITE_DOMAIN", "blog.example.com")):
+        dom = (os.getenv(env_key, fallback) or fallback).strip().lower().rstrip(".")
+        if not dom:
+            continue
+        if host_only == dom:
+            return True
+        labels = dom.split(".")
+        parent = dom.split(".", 1)[1] if len(labels) >= 3 else dom
+        if host_only == parent or host_only.endswith(f".{parent}"):
+            return True
+    return False
+
+
 def _resolve_mcp_probe_target(service_name: str, request: Request) -> tuple[str, str]:
     secret_env = "SECRET_PATH_NOTES" if service_name == "notes_web" else "SECRET_PATH_GITHUB"
     secret_path = os.getenv(secret_env, "").strip().strip("/")
     explicit_base = os.getenv("MCP_PUBLIC_BASE_URL", "").strip().rstrip("/")
-    host = (request.headers.get("host") or "").strip()
-    host_only = host.split(":")[0].strip("[]").lower()
 
     if secret_path and not secret_path.startswith("replace_with_"):
         if explicit_base:
             return f"{explicit_base}/{secret_path}/mcp", "public"
-        if host_only and host_only not in {"127.0.0.1", "localhost", "::1", "testserver"}:
-            return f"https://{host}/{secret_path}/mcp", "public"
+        raw_host = request.headers.get("host") or ""
+        host_header, host_only = _extract_valid_public_host(raw_host)
+        if host_only and _is_allowed_public_host(host_only):
+            return f"https://{host_header}/{secret_path}/mcp", "public"
 
     local_port = 8101 if service_name == "notes_web" else 8102
     return f"http://127.0.0.1:{local_port}/mcp", "local"
@@ -199,14 +283,11 @@ async def _probe_mcp_endpoint(service_name: str, url: str, mode: str) -> dict[st
         }
 
 
-async def api_overview(request: Request) -> JSONResponse:
-    range_key = request.query_params.get("range", "24h").strip()
-    service = request.query_params.get("service", "all").strip()
-    refresh_quota = request.query_params.get("refresh_quota", "") in {"1", "true", "yes"}
+def _has_test_transports() -> bool:
+    return any(_test_probe_transports.values()) or any(_test_mcp_probe_transports.values())
 
-    store = get_telemetry_store()
-    overview = store.get_overview(range_key=range_key, service=service)
 
+async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[str, Any]:
     notes_mcp_url, notes_mode = _resolve_mcp_probe_target("notes_web", request)
     gh_mcp_url, gh_mode = _resolve_mcp_probe_target("github", request)
 
@@ -226,34 +307,108 @@ async def api_overview(request: Request) -> JSONResponse:
         else {"configured": False, "total_accounts": 0, "total_remaining_credits": 0, "accounts": []}
     )
 
+    return {
+        "probed_at": time.time(),
+        "probes": {
+            "notes_web": {
+                "online": bool(notes_mcp_probe.get("online")),
+                "latency_ms": notes_mcp_probe.get("latency_ms"),
+                "probe_mode": notes_mcp_probe.get("mode", "local"),
+                "tools_count": notes_mcp_probe.get("tools_count", 0),
+                "diagnostics": notes_probe.get("diagnostics") or {},
+                "error": notes_mcp_probe.get("error") or notes_probe.get("error", ""),
+            },
+            "github": {
+                "online": bool(gh_mcp_probe.get("online")),
+                "latency_ms": gh_mcp_probe.get("latency_ms"),
+                "probe_mode": gh_mcp_probe.get("mode", "local"),
+                "tools_count": gh_mcp_probe.get("tools_count", 0),
+                "uptime_seconds": gh_probe.get("uptime_seconds", 0),
+                "git_commit": gh_probe.get("git_commit", "unknown"),
+                "rate_limits": gh_probe.get("rate_limits") or {},
+                "error": gh_mcp_probe.get("error") or gh_probe.get("error", ""),
+            },
+            "siyuan": siyuan,
+        },
+        "firecrawl_pool": firecrawl_pool,
+    }
+
+
+async def _collect_probes(request: Request, *, refresh_quota: bool = False) -> dict[str, Any]:
+    global _probe_snapshot_cache
+    bypass_cache = refresh_quota or _has_test_transports()
+    cache_key = (
+        f"{_resolve_mcp_probe_target('notes_web', request)[0]}|{_resolve_mcp_probe_target('github', request)[0]}"
+    )
+    now_mono = time.monotonic()
+
+    if not bypass_cache and _probe_snapshot_cache is not None:
+        cached_at, cached_key, cached_payload = _probe_snapshot_cache
+        if cached_key == cache_key and (now_mono - cached_at) < _PROBE_TTL_SECONDS:
+            return cached_payload
+
+    flight_key = f"{cache_key}|refresh={refresh_quota}"
+    existing = _probe_in_flight.get(flight_key)
+    if existing is not None and not _has_test_transports():
+        return await asyncio.shield(existing)
+
+    task = asyncio.create_task(_run_probes(request, refresh_quota=refresh_quota))
+    if not _has_test_transports():
+        _probe_in_flight[flight_key] = task
+
+        def _cleanup(done: asyncio.Task[dict[str, Any]]) -> None:
+            if _probe_in_flight.get(flight_key) is done:
+                _probe_in_flight.pop(flight_key, None)
+
+        task.add_done_callback(_cleanup)
+
+    result = await asyncio.shield(task)
+    if not _has_test_transports():
+        _probe_snapshot_cache = (time.monotonic(), cache_key, result)
+    return result
+
+
+async def api_probes(request: Request) -> JSONResponse:
+    refresh_quota = request.query_params.get("refresh", "") in {"1", "true", "yes"} or (
+        request.query_params.get("refresh_quota", "") in {"1", "true", "yes"}
+    )
+    probe_data = await _collect_probes(request, refresh_quota=refresh_quota)
     return JSONResponse(
         {
             "ok": True,
             "host": request.headers.get("host", "localhost"),
-            "probed_at": time.time(),
+            **probe_data,
+        }
+    )
+
+
+async def api_overview(request: Request) -> JSONResponse:
+    range_key = request.query_params.get("range", "24h").strip()
+    service = request.query_params.get("service", "all").strip()
+    refresh_quota = request.query_params.get("refresh_quota", "") in {"1", "true", "yes"}
+    include_probes = request.query_params.get("include_probes", "1").strip().lower() not in {"0", "false", "no"}
+
+    store = get_telemetry_store()
+    if include_probes:
+        overview, probe_data = await asyncio.gather(
+            asyncio.to_thread(store.get_overview, range_key=range_key, service=service),
+            _collect_probes(request, refresh_quota=refresh_quota),
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "host": request.headers.get("host", "localhost"),
+                "overview": overview,
+                **probe_data,
+            }
+        )
+
+    overview = await asyncio.to_thread(store.get_overview, range_key=range_key, service=service)
+    return JSONResponse(
+        {
+            "ok": True,
+            "host": request.headers.get("host", "localhost"),
             "overview": overview,
-            "probes": {
-                "notes_web": {
-                    "online": bool(notes_mcp_probe.get("online")),
-                    "latency_ms": notes_mcp_probe.get("latency_ms"),
-                    "probe_mode": notes_mcp_probe.get("mode", "local"),
-                    "tools_count": notes_mcp_probe.get("tools_count", 0),
-                    "diagnostics": notes_probe.get("diagnostics") or {},
-                    "error": notes_mcp_probe.get("error") or notes_probe.get("error", ""),
-                },
-                "github": {
-                    "online": bool(gh_mcp_probe.get("online")),
-                    "latency_ms": gh_mcp_probe.get("latency_ms"),
-                    "probe_mode": gh_mcp_probe.get("mode", "local"),
-                    "tools_count": gh_mcp_probe.get("tools_count", 0),
-                    "uptime_seconds": gh_probe.get("uptime_seconds", 0),
-                    "git_commit": gh_probe.get("git_commit", "unknown"),
-                    "rate_limits": gh_probe.get("rate_limits") or {},
-                    "error": gh_mcp_probe.get("error") or gh_probe.get("error", ""),
-                },
-                "siyuan": siyuan,
-            },
-            "firecrawl_pool": firecrawl_pool,
         }
     )
 
@@ -276,13 +431,15 @@ async def api_logs(request: Request) -> JSONResponse:
     query = request.query_params.get("q", "")
 
     store = get_telemetry_store()
-    data = store.get_logs(
+    data = await asyncio.to_thread(
+        store.get_logs,
         limit=limit,
         before_id=before_id,
         after_id=after_id,
         service=service,
         filter_kind=filter_kind,
         query=query,
+        include_total=(after_id is None),
     )
     return JSONResponse({"ok": True, **data})
 
@@ -292,13 +449,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex,nofollow" />
   <title>Personal MCP · Probe & Analytics</title>
   <style>
     :root {
       --bg: #f5f5f7;
-      --card: rgba(255, 255, 255, 0.86);
+      --card: #ffffff;
       --card-solid: #ffffff;
       --border: rgba(0, 0, 0, 0.08);
       --card-border: rgba(0, 0, 0, 0.08);
@@ -319,9 +477,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) {
+      :root {
         --bg: #000000;
-        --card: rgba(28, 28, 30, 0.86);
+        --card: #1c1c1e;
         --card-solid: #1c1c1e;
         --border: rgba(255, 255, 255, 0.11);
         --card-border: rgba(255, 255, 255, 0.12);
@@ -340,28 +498,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -14px rgba(0, 0, 0, 0.55);
         --shadow-hover: 0 6px 18px rgba(0, 0, 0, 0.45), 0 20px 40px -16px rgba(0, 0, 0, 0.65);
       }
-    }
-
-    :root[data-theme="dark"] {
-      --bg: #000000;
-      --card: rgba(28, 28, 30, 0.86);
-      --card-solid: #1c1c1e;
-      --border: rgba(255, 255, 255, 0.11);
-      --card-border: rgba(255, 255, 255, 0.12);
-      --fg: #f5f5f7;
-      --muted: #98989d;
-      --primary: #0a84ff;
-      --success: #30d158;
-      --warning: #ff9f0a;
-      --error: #ff453a;
-      --chart-1: #0a84ff;
-      --chart-2: #ff9f0a;
-      --chart-3: #64d2ff;
-      --chart-4: #bf5af2;
-      --chart-5: #30d158;
-      --track: rgba(120, 120, 128, 0.24);
-      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -14px rgba(0, 0, 0, 0.55);
-      --shadow-hover: 0 6px 18px rgba(0, 0, 0, 0.45), 0 20px 40px -16px rgba(0, 0, 0, 0.65);
     }
 
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -483,6 +619,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       cursor: pointer; font-family: inherit;
     }
     .btn-pill:active { transform: scale(0.96); }
+    .btn-pill:disabled { opacity: 0.55; cursor: wait; transform: none; }
+
+    .tool-row-btn {
+      width: 100%; border: 0; background: transparent; color: inherit; padding: 4px 6px;
+      margin: -4px -6px; border-radius: 10px; cursor: pointer; text-align: left;
+      font-family: inherit; transition: background-color 0.18s ease;
+    }
+    .tool-row-btn:active { background: color-mix(in srgb, var(--fg) 7%, transparent); }
 
     main.container {
       padding-top: 24px;
@@ -512,8 +656,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .apple-card, .apple-card-static {
       min-width: 0;
       background: var(--card);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
       border: 1px solid var(--card-border);
       border-radius: 20px;
       padding: 18px;
@@ -616,13 +758,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .toast-pill.show { transform: translate(-50%, 0) scale(1); opacity: 1; }
 
     @media (hover: hover) {
-      .btn-pill:hover { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
+      .btn-pill:hover:not(:disabled) { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
       .apple-card:hover {
         transform: translateY(-2px);
         border-color: color-mix(in srgb, var(--fg) 18%, var(--card-border));
         box-shadow: var(--shadow-hover);
       }
-      .log-row:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+      .tool-row-btn:hover, .log-row:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
     }
 
     @media (max-width: 639px) {
@@ -642,7 +784,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       #serviceSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 8px; }
       #rangeSeg { flex: 1; display: flex; }
       #rangeSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 6px; }
-      #themeBtn { flex-shrink: 0; min-height: 36px; padding: 6px 14px; }
+      #manualRefreshBtn { flex-shrink: 0; min-height: 36px; padding: 6px 14px; }
 
       main.container { padding-top: 16px; padding-bottom: calc(36px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
       .grid-3, .grid-kpi, .grid-12 { gap: 10px; }
@@ -677,6 +819,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .segmented-btn:focus-visible,
     .btn-pill:focus-visible,
+    .tool-row-btn:focus-visible,
     .log-row:focus-visible,
     .search-input:focus-visible {
       outline: 2px solid var(--primary);
@@ -747,7 +890,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="30d">30D</button>
         </div>
 
-        <button id="themeBtn" class="btn-pill spring-fast" title="切换浅色/深色主题">主题</button>
+        <button id="manualRefreshBtn" class="btn-pill spring-fast" title="立即刷新探针与统计">刷新</button>
       </div>
     </div>
   </header>
@@ -790,7 +933,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="card-head">
           <div style="min-width:0;">
             <h2 class="card-title truncate">SiYuan Share 后端</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;">127.0.0.1:8081 · 实时 RPC 探测</div>
+            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeSySub">127.0.0.1:8081 · 实时 RPC 探测</div>
           </div>
           <span id="probeSyBadge" class="badge badge-neutral">--</span>
         </div>
@@ -812,7 +955,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="kpi-val num" id="kpiCalls">0</div>
         <div class="kpi-foot">
           <span>成功率 <strong class="num" id="kpiSuccess">100%</strong></span>
-          <span>今日正常</span>
+          <span class="num" id="kpiHealthNote">暂无异常</span>
         </div>
       </div>
 
@@ -1018,7 +1161,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       logQuery: '',
       live: true,
       overview: null,
+      probeData: null,
+      probedAt: 0,
+      hostLabel: '',
       hoverIdx: -1,
+      touchPinned: false,
       logs: [],
       expandedIds: new Set(),
       latestId: 0,
@@ -1030,19 +1177,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     };
 
     const DOM_LOG_CAP = 100;
+    const reqCtrls = { overview: null, probes: null, logs: null, poll: null };
+    const reqSeq = { overview: 0, probes: 0, logs: 0, poll: 0 };
+    const reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
 
-    const savedTheme = localStorage.getItem('mcp_dash_theme');
-    if (savedTheme === 'light' || savedTheme === 'dark') {
-      document.documentElement.setAttribute('data-theme', savedTheme);
+    try { localStorage.removeItem('mcp_dash_theme'); } catch (_) {}
+
+    let drawRafId = 0;
+    function scheduleDrawChart() {
+      if (drawRafId) return;
+      drawRafId = requestAnimationFrame(() => {
+        drawRafId = 0;
+        drawChart();
+      });
     }
-    document.getElementById('themeBtn').addEventListener('click', () => {
-      const cur = document.documentElement.getAttribute('data-theme');
-      const isDark = cur === 'dark' || (!cur && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      const next = isDark ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('mcp_dash_theme', next);
-      drawChart();
-    });
+    if (typeof darkMq.addEventListener === 'function') {
+      darkMq.addEventListener('change', scheduleDrawChart);
+    } else if (typeof darkMq.addListener === 'function') {
+      darkMq.addListener(scheduleDrawChart);
+    }
 
     function getCssVar(name) {
       return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
@@ -1091,19 +1245,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     function animateValue(el, toNum, formatter) {
+      if (el._rafId) {
+        cancelAnimationFrame(el._rafId);
+        el._rafId = 0;
+      }
       const fromNum = parseFloat(el.dataset.num || '0');
       el.dataset.num = String(toNum);
-      if (fromNum === toNum) { el.textContent = formatter(toNum); return; }
+      if (fromNum === toNum || reducedMotionMq.matches) {
+        el.textContent = formatter(toNum);
+        return;
+      }
       const start = performance.now();
       const duration = 380;
       function step(now) {
         const t = Math.min(1, (now - start) / duration);
         const eased = 1 - Math.pow(1 - t, 4);
         el.textContent = formatter(fromNum + (toNum - fromNum) * eased);
-        if (t < 1) requestAnimationFrame(step);
-        else el.textContent = formatter(toNum);
+        if (t < 1) {
+          el._rafId = requestAnimationFrame(step);
+        } else {
+          el._rafId = 0;
+          el.textContent = formatter(toNum);
+        }
       }
-      requestAnimationFrame(step);
+      el._rafId = requestAnimationFrame(step);
     }
 
     let toastTimer = null;
@@ -1133,16 +1298,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
 
-      btns.forEach(btn => {
-        btn.addEventListener('click', () => {
-          btns.forEach(b => {
-            b.classList.remove('active');
-            b.setAttribute('aria-selected', 'false');
-          });
-          btn.classList.add('active');
-          btn.setAttribute('aria-selected', 'true');
-          pos(btn);
-          onChange(btn.dataset.val);
+      function activate(btn) {
+        if (!btn) return;
+        btns.forEach(b => {
+          b.classList.remove('active');
+          b.setAttribute('aria-selected', 'false');
+        });
+        btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+        pos(btn);
+        onChange(btn.dataset.val);
+      }
+
+      btns.forEach((btn, idx) => {
+        btn.addEventListener('click', () => activate(btn));
+        btn.addEventListener('keydown', (e) => {
+          let nextIdx = -1;
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % btns.length;
+          else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx - 1 + btns.length) % btns.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = btns.length - 1;
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            btns[nextIdx].focus();
+            activate(btns[nextIdx]);
+          }
         });
       });
 
@@ -1156,33 +1336,98 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadOverview(refreshQuota = false) {
+    function updateHostLabel() {
+      const el = document.getElementById('hostLabel');
+      if (!state.probedAt) {
+        el.textContent = state.hostLabel ? `${state.hostLabel} · 实时探针与用量控制台` : '实时探针与用量控制台';
+        return;
+      }
+      const agoSec = Math.max(0, Math.round(Date.now() / 1000 - state.probedAt));
+      const agoText = agoSec < 60 ? `${agoSec}s 前` : `${Math.floor(agoSec / 60)}m 前`;
+      el.textContent = `${state.hostLabel || ''} · 最后探测 ${fmtLocalClock(state.probedAt)} (${agoText})`;
+    }
+
+    function setProbeErrorState(errMsg) {
+      const dot = document.getElementById('globalDot');
+      const pulse = document.getElementById('globalPulse');
+      const statusText = document.getElementById('globalStatusText');
+      dot.style.background = 'var(--error)';
+      pulse.style.background = 'var(--error)';
+      pulse.style.display = 'none';
+      statusText.textContent = '探测异常';
+      statusText.title = errMsg || '探针接口不可达';
+    }
+
+    async function loadProbes(refreshQuota = false, triggerBtn = null) {
+      if (reqCtrls.probes) reqCtrls.probes.abort();
+      const ctrl = new AbortController();
+      reqCtrls.probes = ctrl;
+      const mySeq = ++reqSeq.probes;
+      const prevBtnText = triggerBtn ? triggerBtn.textContent : '';
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = '刷新中...';
+      }
       try {
-        const url = `./api/overview?range=${encodeURIComponent(state.range)}&service=${encodeURIComponent(state.service)}${refreshQuota ? '&refresh_quota=1' : ''}`;
-        const res = await fetch(url, { cache: 'no-store' });
+        const url = `./api/probes${refreshQuota ? '?refresh=1' : ''}`;
+        const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        renderOverview(data);
+        if (mySeq !== reqSeq.probes) return;
+        renderProbes(data);
         if (refreshQuota) showToast('已刷新服务探针与实时配额', 'success');
       } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        setProbeErrorState(err?.message || '请求失败');
         if (refreshQuota) showToast('刷新失败: ' + err.message, 'error');
+      } finally {
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = prevBtnText;
+        }
       }
     }
 
-    function renderOverview(data) {
-      state.overview = data;
-      const probedAt = data.probed_at ? `最后探测 ${fmtLocalClock(data.probed_at)}` : '实时探针与用量控制台';
-      document.getElementById('hostLabel').textContent = `${data.host || ''} · ${probedAt}`;
+    async function loadOverview(includeProbes = false) {
+      if (reqCtrls.overview) reqCtrls.overview.abort();
+      const ctrl = new AbortController();
+      reqCtrls.overview = ctrl;
+      const mySeq = ++reqSeq.overview;
+      try {
+        const incParam = includeProbes ? '1' : '0';
+        const url = `./api/overview?include_probes=${incParam}&range=${encodeURIComponent(state.range)}&service=${encodeURIComponent(state.service)}`;
+        const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (mySeq !== reqSeq.overview) return;
+        if (data.host) state.hostLabel = data.host;
+        if (data.probes) renderProbes(data);
+        renderOverview(data);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showToast('统计加载失败: ' + err.message, 'error');
+      }
+    }
+
+    function renderProbes(data) {
+      state.probeData = data;
+      if (data.host) state.hostLabel = data.host;
+      if (data.probed_at) state.probedAt = data.probed_at;
+      updateHostLabel();
 
       const probes = data.probes || {};
-      const anyOffline = !probes.notes_web?.online || !probes.github?.online;
+      const sy = probes.siyuan || {};
+      const syOffline = Boolean(sy.configured) && !sy.ok;
+      const anyOffline = !probes.notes_web?.online || !probes.github?.online || syOffline;
       const dot = document.getElementById('globalDot');
       const pulse = document.getElementById('globalPulse');
       const statusText = document.getElementById('globalStatusText');
       const tone = anyOffline ? 'var(--warning)' : 'var(--success)';
       dot.style.background = tone;
       pulse.style.background = tone;
+      pulse.style.display = anyOffline ? 'none' : 'inline-flex';
       statusText.textContent = anyOffline ? '部分节点离线' : 'All Systems Operational';
+      statusText.title = '';
 
       const notes = probes.notes_web || {};
       const nd = notes.diagnostics || {};
@@ -1210,8 +1455,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('probeGhCore').textContent = rl.core ? `${rl.core.remaining ?? '--'} / ${rl.core.limit ?? '--'}` : '--';
       document.getElementById('probeGhSearch').textContent = rl.search ? `${rl.search.remaining ?? '--'} / ${rl.search.limit ?? '--'}` : '--';
 
-      const sy = probes.siyuan || {};
       const sb = document.getElementById('probeSyBadge');
+      document.getElementById('probeSySub').textContent = `${sy.endpoint || '127.0.0.1:8081'} · 实时 RPC 探测`;
       if (!sy.configured) {
         sb.textContent = '未配置';
         sb.className = 'badge badge-neutral';
@@ -1220,34 +1465,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('probeSyAuth').textContent = '--';
       } else {
         sb.textContent = sy.ok ? `${sy.latency_ms} ms` : '异常';
+        sb.title = sy.error || '';
         sb.className = `badge ${sy.ok ? 'badge-ok' : 'badge-err'}`;
         document.getElementById('probeSyState').textContent = sy.ok ? '健康' : '不可达';
         document.getElementById('probeSyShares').textContent = sy.ok ? `${sy.share_count ?? 0} 本` : '--';
         document.getElementById('probeSyAuth').textContent = '已隔离';
       }
 
-      const ov = data.overview || {};
-      const kpis = ov.kpis || {};
       const fc = data.firecrawl_pool || {};
-
-      animateValue(document.getElementById('kpiCalls'), kpis.calls || 0, v => Math.round(v).toLocaleString());
-      animateValue(document.getElementById('kpiCredits'), kpis.credits_used || 0, v => String(Math.round(v * 100) / 100));
-      animateValue(document.getElementById('kpiTokens'), kpis.est_total_tokens || 0, fmtCompact);
-      animateValue(document.getElementById('kpiP95'), kpis.p95_ms || 0, v => `${Math.round(v)}ms`);
-
-      document.getElementById('kpiRateBadge').textContent = `${kpis.rpm ?? 0} /min`;
-      document.getElementById('kpiSuccess').textContent = `${kpis.success_rate ?? 100}%`;
-      document.getElementById('kpiSavedBadge').textContent = `省 ${kpis.est_credits_saved ?? 0}`;
       document.getElementById('kpiFcAccounts').textContent = `${fc.total_accounts || 0} 账号剩余`;
       document.getElementById('kpiFcRemaining').textContent = fc.configured ? `${fc.total_remaining_credits ?? '--'} cr` : '未配置';
-      document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
-      document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
-      document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
-      document.getElementById('kpiCacheHits').textContent = `${kpis.cache_hits || 0} 次`;
-      document.getElementById('kpiCacheRate').textContent = `${kpis.cache_rate ?? 0}%`;
-      document.getElementById('bm25Share').textContent = `${kpis.bm25_share ?? 0}%`;
 
-      // GitHub & Cache Overview card
       const coreRem = rl.core?.remaining ?? null;
       const coreLim = rl.core?.limit ?? 5000;
       document.getElementById('ghCoreText').textContent = coreRem !== null ? `${coreRem.toLocaleString()} / ${coreLim.toLocaleString()}` : '--';
@@ -1262,42 +1490,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('cacheSavedTotal').textContent = notes.online ? `${nd.estimated_credits_saved ?? 0} cr` : '--';
       document.getElementById('todayCreditsUsed').textContent = notes.online ? `${nd.today_credits_used ?? 0} cr` : '--';
 
-      // Domains
-      const dom = ov.domains || {};
-      const fcP = dom.firecrawl_pct || 0;
-      const ghP = dom.github_pct || 0;
-      const ntP = dom.notes_pct || 0;
-      document.getElementById('barFc').style.width = fcP + '%';
-      document.getElementById('barGh').style.width = ghP + '%';
-      document.getElementById('barNotes').style.width = ntP + '%';
-      document.getElementById('domainSummary').textContent = `Firecrawl ${fcP}% · GitHub ${ghP}% · Notes ${ntP}%`;
-
-      // Top tools
-      const tools = ov.top_tools || [];
-      const toolEl = document.getElementById('toolList');
-      if (!tools.length) {
-        toolEl.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center;font-size:12px;">当前时间窗口暂无工具调用记录</div>`;
-      } else {
-        const maxC = Math.max(...tools.map(t => t.calls), 1);
-        toolEl.innerHTML = tools.map(t => {
-          const pct = Math.round((t.calls / maxC) * 100);
-          const col = t.domain === 'github' ? 'var(--chart-1)' : t.domain === 'notes' ? 'var(--chart-3)' : 'var(--chart-2)';
-          return `
-            <div>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:5px;">
-                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-                  <span class="mono truncate" style="font-weight:500;">${esc(t.name)}</span>
-                  ${t.is_bm25 ? '<span class="badge badge-neutral" style="padding:0 6px;">BM25</span>' : ''}
-                </div>
-                <span class="num muted" style="flex-shrink:0;"><strong style="color:var(--fg);">${t.calls}</strong> 次 · ~${fmtCompact(t.est_tokens)}</span>
-              </div>
-              <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${col};"></div></div>
-            </div>
-          `;
-        }).join('');
-      }
-
-      // Firecrawl slots
       const slotsEl = document.getElementById('fcSlotsWrap');
       const accounts = fc.accounts || [];
       if (!accounts.length) {
@@ -1325,18 +1517,87 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           `;
         }).join('');
       }
+    }
+
+    function renderOverview(data) {
+      state.overview = data;
+      if (data.host) state.hostLabel = data.host;
+      updateHostLabel();
+
+      const ov = data.overview || {};
+      const kpis = ov.kpis || {};
+
+      animateValue(document.getElementById('kpiCalls'), kpis.calls || 0, v => Math.round(v).toLocaleString());
+      animateValue(document.getElementById('kpiCredits'), kpis.credits_used || 0, v => String(Math.round(v * 100) / 100));
+      animateValue(document.getElementById('kpiTokens'), kpis.est_total_tokens || 0, fmtCompact);
+      animateValue(document.getElementById('kpiP95'), kpis.p95_ms || 0, v => `${Math.round(v)}ms`);
+
+      document.getElementById('kpiRateBadge').textContent = `${kpis.rpm ?? 0} /min`;
+      document.getElementById('kpiSuccess').textContent = `${kpis.success_rate ?? 100}%`;
+      const errCount = Number(kpis.error_requests || 0);
+      const healthEl = document.getElementById('kpiHealthNote');
+      healthEl.textContent = errCount > 0 ? `${errCount} 次异常` : '运行稳定';
+      healthEl.style.color = errCount > 0 ? 'var(--error)' : 'var(--muted)';
+
+      document.getElementById('kpiSavedBadge').textContent = `省 ${kpis.est_credits_saved ?? 0}`;
+      document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
+      document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
+      document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
+      document.getElementById('kpiCacheHits').textContent = `${kpis.cache_hits || 0} 次`;
+      const cacheRateEl = document.getElementById('kpiCacheRate');
+      if (state.service !== 'github' && typeof kpis.web_cache_rate === 'number') {
+        cacheRateEl.textContent = `Web ${kpis.web_cache_rate}%`;
+        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}%`;
+      } else {
+        cacheRateEl.textContent = `${kpis.cache_rate ?? 0}%`;
+        cacheRateEl.title = '';
+      }
+      document.getElementById('bm25Share').textContent = `${kpis.bm25_share ?? 0}%`;
+
+      const dom = ov.domains || {};
+      const fcP = dom.firecrawl_pct || 0;
+      const ghP = dom.github_pct || 0;
+      const ntP = dom.notes_pct || 0;
+      document.getElementById('barFc').style.width = fcP + '%';
+      document.getElementById('barGh').style.width = ghP + '%';
+      document.getElementById('barNotes').style.width = ntP + '%';
+      document.getElementById('domainSummary').textContent = `Firecrawl ${fcP}% · GitHub ${ghP}% · Notes ${ntP}%`;
+
+      const tools = ov.top_tools || [];
+      const toolEl = document.getElementById('toolList');
+      if (!tools.length) {
+        toolEl.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center;font-size:12px;">当前时间窗口暂无工具调用记录</div>`;
+      } else {
+        const maxC = Math.max(...tools.map(t => t.calls), 1);
+        toolEl.innerHTML = tools.map(t => {
+          const pct = Math.round((t.calls / maxC) * 100);
+          const col = t.domain === 'github' ? 'var(--chart-1)' : t.domain === 'notes' ? 'var(--chart-3)' : 'var(--chart-2)';
+          return `
+            <button type="button" class="tool-row-btn" data-tool="${esc(t.name)}" title="点击检索 ${esc(t.name)} 的活动日志">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:5px;">
+                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                  <span class="mono truncate" style="font-weight:500;">${esc(t.name)}</span>
+                  ${t.is_bm25 ? '<span class="badge badge-neutral" style="padding:0 6px;">BM25</span>' : ''}
+                </div>
+                <span class="num muted" style="flex-shrink:0;"><strong style="color:var(--fg);">${t.calls}</strong> 次 · ~${fmtCompact(t.est_tokens)}</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${col};"></div></div>
+            </button>
+          `;
+        }).join('');
+      }
 
       const rangeNames = { '1h': '过去 1 小时', '24h': '过去 24 小时', '7d': '过去 7 天', '30d': '过去 30 天' };
       document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 本地时间 · 悬停或触控查看数值`;
-      drawChart();
+      scheduleDrawChart();
     }
 
-    function getChartPad(width) {
+    function getChartPad(width, yLabelWidth = 0) {
       return {
         top: 16,
         right: width < 480 ? 10 : 16,
         bottom: 26,
-        left: width < 480 ? 38 : 46,
+        left: Math.max(width < 480 ? 40 : 46, Math.ceil(yLabelWidth) + 12),
       };
     }
 
@@ -1360,14 +1621,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const W = rect.width;
       const H = rect.height;
-      const pad = getChartPad(W);
-      const plotW = W - pad.left - pad.right;
-      const plotH = H - pad.top - pad.bottom;
-
       const series = state.overview?.overview?.series || { labels: ['--'], calls: [0], tokens: [0], credits: [0] };
       const labels = getChartLabels(series);
       const data = series[state.metric] && series[state.metric].length ? series[state.metric] : [0];
       const maxVal = Math.max(...data, 1) * 1.15;
+
+      ctx.font = '12px -apple-system, BlinkMacSystemFont, sans-serif';
+      const steps = 4;
+      let maxYLabelW = 0;
+      for (let i = 0; i <= steps; i++) {
+        maxYLabelW = Math.max(maxYLabelW, ctx.measureText(fmtCompact(maxVal * (1 - i / steps))).width);
+      }
+      const pad = getChartPad(W, maxYLabelW);
+      const plotW = Math.max(1, W - pad.left - pad.right);
+      const plotH = Math.max(1, H - pad.top - pad.bottom);
 
       const accent = state.metric === 'calls' ? getCssVar('--chart-1')
                    : state.metric === 'tokens' ? getCssVar('--chart-3')
@@ -1382,7 +1649,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       ctx.strokeStyle = borderCol;
       ctx.lineWidth = 1;
 
-      const steps = 4;
       for (let i = 0; i <= steps; i++) {
         const y = pad.top + (plotH / steps) * i;
         ctx.beginPath();
@@ -1474,12 +1740,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const labels = getChartLabels(series);
       if (!series || !labels.length) return;
       const rect = chartContainer.getBoundingClientRect();
-      const pad = getChartPad(rect.width);
+      const pad = getChartPad(rect.width, 40);
       const plotW = Math.max(1, rect.width - pad.left - pad.right);
       const x = clientX - rect.left;
       const ratio = Math.max(0, Math.min(1, (x - pad.left) / plotW));
       const idx = Math.round(ratio * (labels.length - 1));
-      if (idx !== state.hoverIdx) { state.hoverIdx = idx; drawChart(); }
+      if (idx !== state.hoverIdx) { state.hoverIdx = idx; scheduleDrawChart(); }
       document.getElementById('ttTime').textContent = labels[idx];
       document.getElementById('ttBody').innerHTML = `
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">调用次数</span><strong>${(series.calls[idx] || 0).toLocaleString()}</strong></div>
@@ -1495,71 +1761,194 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function clearChartScrub() {
       state.hoverIdx = -1;
+      state.touchPinned = false;
       tooltip.style.opacity = '0';
-      drawChart();
+      scheduleDrawChart();
     }
 
-    chartContainer.addEventListener('mousemove', (e) => updateChartScrub(e.clientX));
-    chartContainer.addEventListener('mouseleave', clearChartScrub);
+    chartContainer.addEventListener('mousemove', (e) => {
+      state.touchPinned = false;
+      updateChartScrub(e.clientX);
+    });
+    chartContainer.addEventListener('mouseleave', () => {
+      if (!state.touchPinned) clearChartScrub();
+    });
     chartContainer.addEventListener('touchstart', (e) => {
-      if (e.touches && e.touches.length) updateChartScrub(e.touches[0].clientX);
+      if (e.touches && e.touches.length) {
+        state.touchPinned = true;
+        updateChartScrub(e.touches[0].clientX);
+      }
     }, { passive: true });
     chartContainer.addEventListener('touchmove', (e) => {
-      if (e.touches && e.touches.length) updateChartScrub(e.touches[0].clientX);
+      if (e.touches && e.touches.length) {
+        state.touchPinned = true;
+        updateChartScrub(e.touches[0].clientX);
+      }
     }, { passive: true });
-    chartContainer.addEventListener('touchend', clearChartScrub);
+    chartContainer.addEventListener('touchend', () => {
+      state.touchPinned = true;
+    }, { passive: true });
     chartContainer.addEventListener('touchcancel', clearChartScrub);
+    document.addEventListener('touchstart', (e) => {
+      if (state.touchPinned && !chartContainer.contains(e.target)) clearChartScrub();
+    }, { passive: true });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.hoverIdx !== -1) clearChartScrub();
+    });
+
+    function buildLogItemHtml(ev, isFlash = false) {
+      const isErr = ev.status !== 'ok';
+      const badgeCls = isErr ? 'badge-err' : 'badge-ok';
+      const badgeTxt = isErr ? '异常' : '成功';
+      const label = ev.tool_name || ev.rpc_method;
+      const expanded = state.expandedIds.has(ev.id) ? 'expanded' : '';
+      const flashCls = isFlash ? 'new-flash' : '';
+      const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service;
+      const localTime = ev.ts ? fmtLocalEventTime(ev.ts) : ev.time;
+
+      return `
+        <div class="log-item ${flashCls}" data-item-id="${ev.id}">
+          <button type="button" class="log-row" data-id="${ev.id}" aria-expanded="${state.expandedIds.has(ev.id) ? 'true' : 'false'}">
+            <div class="log-left">
+              <span class="badge ${badgeCls}">${badgeTxt}</span>
+              <span class="mono truncate" style="font-weight:600;">${esc(label)}</span>
+              ${ev.cache_hit ? '<span class="badge badge-info">Cached</span>' : ''}
+              ${ev.is_bm25 ? '<span class="badge badge-neutral">BM25</span>' : ''}
+            </div>
+            <div class="log-right num">
+              <span>${esc(svcLabel)}</span>
+              <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
+              <span>${ev.firecrawl_credits ? ev.firecrawl_credits + ' cr' : '0 cr'}</span>
+              <span>${Math.round(ev.latency_ms)}ms</span>
+              <span class="mono log-time">${esc(localTime)}</span>
+            </div>
+          </button>
+          <div class="log-detail ${expanded}" id="detail-${ev.id}">
+            <div class="log-detail-inner">
+              <div class="log-drawer">
+                <div style="display:flex;flex-wrap:wrap;gap:14px;" class="muted">
+                  <span>方法: <strong class="mono" style="color:var(--fg);">${esc(ev.rpc_method)}</strong></span>
+                  <span>HTTP: <strong class="mono" style="color:var(--fg);">${ev.http_status}</strong></span>
+                  <span>Token: <strong class="num" style="color:var(--fg);">输入 ${ev.est_input_tokens} / 输出 ${ev.est_output_tokens}</strong></span>
+                  <span>IP: <strong class="mono" style="color:var(--fg);">${esc(ev.client_ip || 'N/A')}</strong></span>
+                  <span>客户端: <strong style="color:var(--fg);">${esc((ev.client_name + ' ' + ev.client_version).trim() || ev.user_agent || 'N/A')}</strong></span>
+                </div>
+                ${ev.args_preview ? `<div class="mono muted" style="word-break:break-all;">参数: ${esc(ev.args_preview)}</div>` : ''}
+                ${ev.error_summary ? `<div class="mono" style="color:var(--error);word-break:break-all;">错误: ${esc(ev.error_summary)}</div>` : ''}
+                <button type="button" class="btn-pill spring-fast copy-log-btn" data-copy-id="${ev.id}" style="padding:2px 10px;align-self:flex-start;">复制详情</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function updateLogFooter() {
+      const loadMoreBtn = document.getElementById('loadMoreBtn');
+      const infoEl = document.getElementById('logCountInfo');
+      infoEl.textContent = `已加载 ${state.logs.length} 条 · 匹配总计 ${state.totalMatching} 条`;
+      loadMoreBtn.style.display = state.hasMore ? 'inline-flex' : 'none';
+    }
+
+    function renderLogs(flashIds = new Set()) {
+      const listEl = document.getElementById('logList');
+      updateLogFooter();
+
+      if (!state.logs.length) {
+        const hasFilters = state.logFilter !== 'all' || state.logQuery.trim() !== '' || state.service !== 'all';
+        listEl.innerHTML = `
+          <div class="muted" style="padding:32px 0;text-align:center;font-size:12px;">
+            <div>当前筛选条件下暂无活动日志</div>
+            ${hasFilters ? '<button type="button" class="btn-pill spring-fast reset-log-filter-btn" style="margin-top:10px;">重置筛选条件</button>' : ''}
+          </div>
+        `;
+        return;
+      }
+      listEl.innerHTML = state.logs.map(ev => buildLogItemHtml(ev, flashIds.has(ev.id))).join('');
+    }
 
     async function loadLogsInitial() {
+      if (reqCtrls.logs) reqCtrls.logs.abort();
+      const ctrl = new AbortController();
+      reqCtrls.logs = ctrl;
+      const mySeq = ++reqSeq.logs;
       state.pendingLogs = [];
       updatePendingBtn();
       try {
         const url = `./api/logs?limit=20&service=${encodeURIComponent(state.service)}&filter=${encodeURIComponent(state.logFilter)}&q=${encodeURIComponent(state.logQuery)}`;
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) return;
+        const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (mySeq !== reqSeq.logs) return;
         state.logs = data.items || [];
         state.latestId = data.latest_id || (state.logs[0]?.id || 0);
         state.nextBeforeId = data.next_before_id || null;
         state.hasMore = Boolean(data.has_more);
         state.totalMatching = data.total_matching || 0;
         renderLogs();
-      } catch (_) {}
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        showToast('日志加载失败: ' + err.message, 'error');
+      }
     }
 
     async function loadOlderLogs() {
       if (!state.nextBeforeId) return;
+      const btn = document.getElementById('loadMoreBtn');
+      btn.disabled = true;
+      btn.textContent = '加载中...';
       try {
         const url = `./api/logs?limit=30&before_id=${state.nextBeforeId}&service=${encodeURIComponent(state.service)}&filter=${encodeURIComponent(state.logFilter)}&q=${encodeURIComponent(state.logQuery)}`;
         const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const older = data.items || [];
         const existingIds = new Set(state.logs.map(x => x.id));
-        for (const item of older) {
-          if (!existingIds.has(item.id)) state.logs.push(item);
-        }
+        const toAppend = older.filter(item => !existingIds.has(item.id));
+        state.logs.push(...toAppend);
         state.nextBeforeId = data.next_before_id || null;
         state.hasMore = Boolean(data.has_more);
-        state.totalMatching = data.total_matching || state.totalMatching;
-        renderLogs();
-      } catch (_) {}
+        if (typeof data.total_matching === 'number') state.totalMatching = data.total_matching;
+
+        const listEl = document.getElementById('logList');
+        if (!listEl.querySelector('.log-item')) {
+          renderLogs();
+        } else if (toAppend.length) {
+          listEl.insertAdjacentHTML('beforeend', toAppend.map(ev => buildLogItemHtml(ev, false)).join(''));
+          updateLogFooter();
+        } else {
+          updateLogFooter();
+        }
+      } catch (err) {
+        showToast('加载历史记录失败: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '加载更早记录';
+      }
     }
 
     async function pollNewLogs() {
       if (!state.live || document.visibilityState !== 'visible') return;
+      if (reqCtrls.poll) reqCtrls.poll.abort();
+      const ctrl = new AbortController();
+      reqCtrls.poll = ctrl;
+      const mySeq = ++reqSeq.poll;
+      const snapFilterKey = `${state.service}|${state.logFilter}|${state.logQuery}`;
       try {
         const url = `./api/logs?limit=50&after_id=${state.latestId}&service=${encodeURIComponent(state.service)}&filter=${encodeURIComponent(state.logFilter)}&q=${encodeURIComponent(state.logQuery)}`;
-        const res = await fetch(url, { cache: 'no-store' });
+        const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
         if (!res.ok) return;
         const data = await res.json();
+        if (mySeq !== reqSeq.poll || snapFilterKey !== `${state.service}|${state.logFilter}|${state.logQuery}`) return;
         if (data.latest_id && data.latest_id > state.latestId) {
           state.latestId = data.latest_id;
         }
         const incoming = data.items || [];
         if (!incoming.length) return;
 
-        if (state.expandedIds.size > 0 || window.scrollY > 900) {
+        const listEl = document.getElementById('logList');
+        const listTop = listEl.getBoundingClientRect().top;
+        if (state.expandedIds.size > 0 || listTop < -120) {
           const existing = new Set([...state.logs, ...state.pendingLogs].map(x => x.id));
           for (const item of incoming) {
             if (!existing.has(item.id)) state.pendingLogs.unshift(item);
@@ -1568,16 +1957,36 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         } else {
           prependLogs(incoming);
         }
-      } catch (_) {}
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
     }
 
     function prependLogs(incoming) {
       const existing = new Set(state.logs.map(x => x.id));
       const fresh = incoming.filter(x => !existing.has(x.id));
       if (!fresh.length) return;
-      state.logs = [...fresh, ...state.logs].slice(0, DOM_LOG_CAP);
+
+      const hadEmpty = state.logs.length === 0 || !document.getElementById('logList').querySelector('.log-item');
+      const combined = [...fresh, ...state.logs];
+      const trimmed = combined.length > DOM_LOG_CAP;
+      state.logs = combined.slice(0, DOM_LOG_CAP);
       state.totalMatching += fresh.length;
-      renderLogs(new Set(fresh.map(x => x.id)));
+      if (trimmed && state.logs.length) {
+        state.hasMore = true;
+        state.nextBeforeId = state.logs[state.logs.length - 1].id;
+      }
+
+      if (hadEmpty) {
+        renderLogs(new Set(fresh.map(x => x.id)));
+        return;
+      }
+      const listEl = document.getElementById('logList');
+      listEl.insertAdjacentHTML('afterbegin', fresh.map(ev => buildLogItemHtml(ev, true)).join(''));
+      while (listEl.children.length > DOM_LOG_CAP) {
+        listEl.lastElementChild.remove();
+      }
+      updateLogFooter();
     }
 
     function updatePendingBtn() {
@@ -1596,81 +2005,73 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       prependLogs(queued);
     });
 
-    function renderLogs(flashIds = new Set()) {
-      const listEl = document.getElementById('logList');
-      const loadMoreBtn = document.getElementById('loadMoreBtn');
-      const infoEl = document.getElementById('logCountInfo');
-
-      infoEl.textContent = `已加载 ${state.logs.length} 条 · 匹配总计 ${state.totalMatching} 条`;
-      loadMoreBtn.style.display = state.hasMore ? 'inline-flex' : 'none';
-
-      if (!state.logs.length) {
-        listEl.innerHTML = `<div class="muted" style="padding:32px 0;text-align:center;font-size:12px;">当前筛选条件下暂无活动日志</div>`;
+    document.getElementById('logList').addEventListener('click', async (e) => {
+      const resetBtn = e.target.closest('.reset-log-filter-btn');
+      if (resetBtn) {
+        state.logQuery = '';
+        document.getElementById('logSearch').value = '';
+        const allLogBtn = document.querySelector('#logFilterSeg .segmented-btn[data-val="all"]');
+        if (allLogBtn && state.logFilter !== 'all') allLogBtn.click();
+        else loadLogsInitial();
         return;
       }
 
-      listEl.innerHTML = state.logs.map(ev => {
-        const isErr = ev.status !== 'ok';
-        const badgeCls = isErr ? 'badge-err' : 'badge-ok';
-        const badgeTxt = isErr ? '异常' : '成功';
-        const label = ev.tool_name || ev.rpc_method;
-        const expanded = state.expandedIds.has(ev.id) ? 'expanded' : '';
-        const flashCls = flashIds.has(ev.id) ? 'new-flash' : '';
-        const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service;
-        const localTime = ev.ts ? fmtLocalEventTime(ev.ts) : ev.time;
-
-        return `
-          <div class="log-item ${flashCls}">
-            <button class="log-row" data-id="${ev.id}" aria-expanded="${state.expandedIds.has(ev.id) ? 'true' : 'false'}">
-              <div class="log-left">
-                <span class="badge ${badgeCls}">${badgeTxt}</span>
-                <span class="mono truncate" style="font-weight:600;">${esc(label)}</span>
-                ${ev.cache_hit ? '<span class="badge badge-info">Cached</span>' : ''}
-                ${ev.is_bm25 ? '<span class="badge badge-neutral">BM25</span>' : ''}
-              </div>
-              <div class="log-right num">
-                <span>${esc(svcLabel)}</span>
-                <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
-                <span>${ev.firecrawl_credits ? ev.firecrawl_credits + ' cr' : '0 cr'}</span>
-                <span>${Math.round(ev.latency_ms)}ms</span>
-                <span class="mono log-time">${esc(localTime)}</span>
-              </div>
-            </button>
-            <div class="log-detail ${expanded}" id="detail-${ev.id}">
-              <div class="log-detail-inner">
-                <div class="log-drawer">
-                  <div style="display:flex;flex-wrap:wrap;gap:14px;" class="muted">
-                    <span>方法: <strong class="mono" style="color:var(--fg);">${esc(ev.rpc_method)}</strong></span>
-                    <span>HTTP: <strong class="mono" style="color:var(--fg);">${ev.http_status}</strong></span>
-                    <span>Token: <strong class="num" style="color:var(--fg);">输入 ${ev.est_input_tokens} / 输出 ${ev.est_output_tokens}</strong></span>
-                    <span>IP: <strong class="mono" style="color:var(--fg);">${esc(ev.client_ip || 'N/A')}</strong></span>
-                    <span>客户端: <strong style="color:var(--fg);">${esc((ev.client_name + ' ' + ev.client_version).trim() || ev.user_agent || 'N/A')}</strong></span>
-                  </div>
-                  ${ev.args_preview ? `<div class="mono muted" style="word-break:break-all;">参数: ${esc(ev.args_preview)}</div>` : ''}
-                  ${ev.error_summary ? `<div class="mono" style="color:var(--error);word-break:break-all;">错误: ${esc(ev.error_summary)}</div>` : ''}
-                </div>
-              </div>
-            </div>
-          </div>
-        `;
-      }).join('');
-
-      listEl.querySelectorAll('.log-row').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const id = Number(btn.dataset.id);
-          const el = document.getElementById(`detail-${id}`);
-          if (state.expandedIds.has(id)) {
-            state.expandedIds.delete(id);
-            el.classList.remove('expanded');
-            btn.setAttribute('aria-expanded', 'false');
+      const copyBtn = e.target.closest('.copy-log-btn');
+      if (copyBtn) {
+        const id = Number(copyBtn.dataset.copyId);
+        const ev = state.logs.find(x => x.id === id);
+        if (!ev) return;
+        const summary = JSON.stringify({
+          id: ev.id,
+          time: ev.ts ? fmtLocalEventTime(ev.ts) : ev.time,
+          service: ev.service,
+          tool: ev.tool_name || ev.rpc_method,
+          status: ev.status,
+          http_status: ev.http_status,
+          latency_ms: ev.latency_ms,
+          client_ip: ev.client_ip,
+          args: ev.args_preview,
+          error: ev.error_summary,
+        }, null, 2);
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(summary);
+            showToast('已复制日志详情', 'success');
           } else {
-            state.expandedIds.add(id);
-            el.classList.add('expanded');
-            btn.setAttribute('aria-expanded', 'true');
+            showToast('当前环境不支持剪贴板写入', 'warning');
           }
-        });
-      });
-    }
+        } catch (_) {
+          showToast('复制失败', 'error');
+        }
+        return;
+      }
+
+      const btn = e.target.closest('.log-row');
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const el = document.getElementById(`detail-${id}`);
+      if (!el) return;
+      if (state.expandedIds.has(id)) {
+        state.expandedIds.delete(id);
+        el.classList.remove('expanded');
+        btn.setAttribute('aria-expanded', 'false');
+      } else {
+        state.expandedIds.add(id);
+        el.classList.add('expanded');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+    });
+
+    document.getElementById('toolList').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tool-row-btn');
+      if (!btn) return;
+      const toolName = btn.dataset.tool || '';
+      if (!toolName) return;
+      state.logQuery = toolName;
+      document.getElementById('logSearch').value = toolName;
+      loadLogsInitial();
+      document.getElementById('logList').scrollIntoView({ behavior: reducedMotionMq.matches ? 'auto' : 'smooth', block: 'start' });
+    });
 
     document.getElementById('loadMoreBtn').addEventListener('click', loadOlderLogs);
 
@@ -1681,13 +2082,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (state.live) pollNewLogs();
     });
 
-    document.getElementById('refreshQuotaBtn').addEventListener('click', () => loadOverview(true));
-    document.getElementById('refreshQuotaBtn2').addEventListener('click', () => loadOverview(true));
+    document.getElementById('manualRefreshBtn').addEventListener('click', (e) => {
+      loadProbes(true, e.currentTarget);
+      loadOverview(false);
+    });
+    document.getElementById('refreshQuotaBtn').addEventListener('click', (e) => loadProbes(true, e.currentTarget));
+    document.getElementById('refreshQuotaBtn2').addEventListener('click', (e) => loadProbes(true, e.currentTarget));
 
-    initSegmented('serviceSeg', 'serviceThumb', (val) => { state.service = val; loadOverview(); loadLogsInitial(); });
-    initSegmented('rangeSeg', 'rangeThumb', (val) => { state.range = val; loadOverview(); });
-    initSegmented('metricSeg', 'metricThumb', (val) => { state.metric = val; drawChart(); });
-    initSegmented('logFilterSeg', 'logFilterThumb', (val) => { state.logFilter = val; loadLogsInitial(); });
+    initSegmented('serviceSeg', 'serviceThumb', (val) => {
+      state.service = val;
+      clearChartScrub();
+      loadOverview(false);
+      loadLogsInitial();
+    });
+    initSegmented('rangeSeg', 'rangeThumb', (val) => {
+      state.range = val;
+      clearChartScrub();
+      loadOverview(false);
+    });
+    initSegmented('metricSeg', 'metricThumb', (val) => {
+      state.metric = val;
+      scheduleDrawChart();
+    });
+    initSegmented('logFilterSeg', 'logFilterThumb', (val) => {
+      state.logFilter = val;
+      loadLogsInitial();
+    });
 
     document.getElementById('logSearch').addEventListener('input', (e) => {
       state.logQuery = e.target.value;
@@ -1695,20 +2115,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       state.searchTimer = setTimeout(() => loadLogsInitial(), 240);
     });
 
-    window.addEventListener('resize', drawChart);
+    window.addEventListener('resize', scheduleDrawChart);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        loadOverview();
+        loadProbes(false);
+        loadOverview(false);
         if (state.live) pollNewLogs();
       }
     });
 
-    loadOverview();
+    loadOverview(true);
     loadLogsInitial();
     setInterval(pollNewLogs, 3000);
     setInterval(() => {
-      if (document.visibilityState === 'visible') loadOverview();
+      if (document.visibilityState === 'visible') {
+        loadProbes(false);
+        loadOverview(false);
+      }
     }, 20000);
+    setInterval(() => {
+      if (document.visibilityState === 'visible' && state.probedAt) updateHostLabel();
+    }, 5000);
   </script>
 </body>
 </html>
@@ -1719,16 +2146,26 @@ async def page_index(_request: Request) -> HTMLResponse:
     return HTMLResponse(DASHBOARD_HTML)
 
 
+@asynccontextmanager
+async def _dashboard_lifespan(_app: Starlette):
+    try:
+        yield
+    finally:
+        await _close_probe_clients()
+
+
 def create_http_app() -> Starlette:
     routes = [
         Route("/", page_index, methods=["GET"]),
         Route("/healthz", api_healthz, methods=["GET"]),
+        Route("/api/probes", api_probes, methods=["GET"]),
         Route("/api/overview", api_overview, methods=["GET"]),
         Route("/api/logs", api_logs, methods=["GET"]),
     ]
     return Starlette(
         routes=routes,
         middleware=[Middleware(_SecurityHeadersMiddleware)],
+        lifespan=_dashboard_lifespan,
     )
 
 

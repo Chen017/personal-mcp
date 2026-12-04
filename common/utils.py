@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
@@ -39,6 +40,7 @@ _TRACKING_QUERY_KEYS = {
 }
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOW_QUALITY_SCRAPE_RE = re.compile(
     r"(?:cloudflare|just a moment|attention required|checking your browser|"
     r"verify you are human|enable javascript|javascript is required|"
@@ -46,6 +48,51 @@ _LOW_QUALITY_SCRAPE_RE = re.compile(
     r"bot protection|perimeterx|ddos-guard)",
     re.IGNORECASE,
 )
+
+
+def validate_github_slug(value: str, field_name: str = "slug") -> tuple[str, str | None]:
+    """Validate a single GitHub owner or repository slug to prevent path traversal."""
+    cleaned = value.strip()
+    if not cleaned or cleaned in {".", ".."} or not _GITHUB_SLUG_RE.match(cleaned):
+        return (
+            "",
+            f"Invalid GitHub {field_name} '{value}': must match [A-Za-z0-9._-]+ and cannot be '.' or '..'.",
+        )
+    return cleaned, None
+
+
+def validate_http_url(url: str, *, allow_private: bool = False) -> tuple[str, str | None]:
+    """Validate an external HTTP/HTTPS URL and optionally block localhost/private IPs."""
+    cleaned = url.strip()
+    if not cleaned:
+        return "", "url must be a non-empty string."
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError as exc:
+        return "", f"Invalid URL '{cleaned}': {exc}"
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return "", f"Invalid URL scheme '{parts.scheme or '(none)'}': only http and https are allowed."
+    hostname = (parts.hostname or "").strip().rstrip(".").lower()
+    if not hostname:
+        return "", f"Invalid URL '{cleaned}': missing hostname."
+    if not allow_private:
+        if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local"):
+            return "", f"Blocked local/private URL host '{hostname}'."
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            ip = None
+        if ip is not None and (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return "", f"Blocked private/non-routable IP URL host '{hostname}'."
+    return cleaned, None
 
 
 def encode_github_path(path: str) -> str:

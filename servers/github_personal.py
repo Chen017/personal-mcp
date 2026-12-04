@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
@@ -36,6 +37,7 @@ from common.utils import (
     slice_lines,
     truncate_tail,
     truncate_text,
+    validate_github_slug,
 )
 
 load_dotenv()
@@ -187,6 +189,35 @@ def _effective_rate_limit_threshold(limit: int | None) -> int:
     return thresh
 
 
+def _validate_owner_repo(owner: str, repo: str) -> tuple[str, str, str | None]:
+    clean_owner, owner_err = validate_github_slug(owner, "owner")
+    if owner_err:
+        return "", "", owner_err
+    clean_repo, repo_err = validate_github_slug(repo, "repo")
+    if repo_err:
+        return "", "", repo_err
+    return clean_owner, clean_repo, None
+
+
+def _repo_api(owner: str, repo: str) -> str:
+    return f"/repos/{encode_github_segment(owner)}/{encode_github_segment(repo)}"
+
+
+def _validate_ref_name(ref: str, field_name: str = "branch") -> tuple[str, str | None]:
+    clean = ref.strip()
+    if not clean:
+        return "", f"Invalid {field_name}: must not be empty."
+    if clean.startswith("/") or clean.endswith("/") or "//" in clean:
+        return "", f"Invalid {field_name} '{ref}': invalid slash placement."
+    if (
+        ".." in clean.split("/")
+        or any(ch in clean for ch in ("?", "#", "\\", "\x00"))
+        or any(c.isspace() for c in clean)
+    ):
+        return "", f"Invalid {field_name} '{ref}': contains disallowed characters."
+    return clean, None
+
+
 def _encode_ref_path(ref: str) -> str:
     return quote(ref.strip(), safe="/")
 
@@ -245,6 +276,12 @@ def _get_gh_client() -> tuple[httpx.AsyncClient | None, str | None]:
     cached = _loop_clients.get(loop)
     if cached and cached[0] == cache_key and not cached[1].is_closed:
         return cached[1], None
+    if cached and not cached[1].is_closed:
+        old_client = cached[1]
+        try:
+            loop.create_task(old_client.aclose())
+        except RuntimeError:
+            pass
     client = httpx.AsyncClient(
         base_url=base_url,
         headers={
@@ -538,7 +575,7 @@ def _build_change_receipt(
 async def _fetch_tree_index(owner: str, repo: str, tree_sha: str) -> tuple[dict[str, dict], bool]:
     data = await _gh_request(
         "GET",
-        f"/repos/{owner}/{repo}/git/trees/{encode_github_segment(tree_sha)}",
+        f"{_repo_api(owner, repo)}/git/trees/{encode_github_segment(tree_sha)}",
         params={"recursive": "1"},
     )
     index = {e["path"]: e for e in data.get("tree", []) if e.get("type") == "blob" and e.get("path")}
@@ -549,7 +586,7 @@ async def _fetch_file_raw_at_ref(owner: str, repo: str, clean_path: str, ref: st
     encoded_path = encode_github_path(clean_path)
     params = {"ref": ref} if ref else {}
     try:
-        data = await _gh_request("GET", f"/repos/{owner}/{repo}/contents/{encoded_path}", params=params)
+        data = await _gh_request("GET", f"{_repo_api(owner, repo)}/contents/{encoded_path}", params=params)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             return None, f"File '{clean_path}' not found on ref '{ref}'."
@@ -562,7 +599,7 @@ async def _fetch_file_raw_at_ref(owner: str, repo: str, clean_path: str, ref: st
         and (data["content"] or data.get("size") == 0)
     ):
         return base64.b64decode(data["content"]), None
-    return await _gh_raw_bytes(f"/repos/{owner}/{repo}/contents/{encoded_path}", params=params), None
+    return await _gh_raw_bytes(f"{_repo_api(owner, repo)}/contents/{encoded_path}", params=params), None
 
 
 async def _gh_fetch_job_log(owner: str, repo: str, job_id: int) -> tuple[str | None, str | None]:
@@ -571,7 +608,7 @@ async def _gh_fetch_job_log(owner: str, repo: str, job_id: int) -> tuple[str | N
         return None, err or "GitHub client unavailable."
     try:
         resp = await client.get(
-            f"/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
+            f"{_repo_api(owner, repo)}/actions/jobs/{job_id}/logs",
             follow_redirects=False,
         )
         if resp.status_code in {301, 302, 303, 307, 308}:
@@ -612,6 +649,10 @@ async def gh_list_repos(
             "isError": True,
             "error": "Provide an explicit owner or configure GITHUB_DEFAULT_OWNER in .env.",
         }
+    target_owner, owner_err = validate_github_slug(target_owner, "owner")
+    if owner_err:
+        return {"isError": True, "error": owner_err}
+    encoded_owner = encode_github_segment(target_owner)
     try:
         per_page = max(1, min(limit, 100))
         if default_owner and target_owner.lower() == default_owner.lower():
@@ -629,14 +670,14 @@ async def gh_list_repos(
             try:
                 data = await _gh_request(
                     "GET",
-                    f"/users/{target_owner}/repos",
+                    f"/users/{encoded_owner}/repos",
                     params={"sort": "updated", "per_page": per_page},
                 )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 404:
                     data = await _gh_request(
                         "GET",
-                        f"/orgs/{target_owner}/repos",
+                        f"/orgs/{encoded_owner}/repos",
                         params={"sort": "updated", "per_page": per_page},
                     )
                 else:
@@ -668,13 +709,17 @@ async def gh_get_repo_tree(
     """List files and directory structure of a code repository (查看我的仓库或任意 GitHub 仓库的目录结构和文件列表), automatically ignoring .git, node_modules, dist, and lockfiles.
     Keywords: github directory tree files structure browse folder list.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
         if not ref:
-            meta = await _gh_request("GET", f"/repos/{owner}/{repo}")
+            meta = await _gh_request("GET", repo_base)
             ref = meta["default_branch"]
         data = await _gh_request(
             "GET",
-            f"/repos/{owner}/{repo}/git/trees/{encode_github_segment(ref)}",
+            f"{repo_base}/git/trees/{encode_github_segment(ref)}",
             params={"recursive": "1"},
         )
         prefix = path_prefix.strip("/")
@@ -716,11 +761,15 @@ async def gh_get_file_contents(
     Note: returned lines include display-only `N: ` prefixes — omit those line prefixes when calling gh_patch_files.
     Keywords: github read file code source readme view cat content search keyword line.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
         clean_path = path.strip().lstrip("/")
         encoded_path = encode_github_path(clean_path)
         params = {"ref": ref} if ref else {}
-        data = await _gh_request("GET", f"/repos/{owner}/{repo}/contents/{encoded_path}", params=params)
+        data = await _gh_request("GET", f"{repo_base}/contents/{encoded_path}", params=params)
         if isinstance(data, list):
             return _with_rate_limit_warning(
                 {
@@ -739,7 +788,7 @@ async def gh_get_file_contents(
         ):
             raw_bytes = base64.b64decode(data["content"])
         else:
-            raw_bytes = await _gh_raw_bytes(f"/repos/{owner}/{repo}/contents/{encoded_path}", params=params)
+            raw_bytes = await _gh_raw_bytes(f"{repo_base}/contents/{encoded_path}", params=params)
 
         if is_binary_bytes(raw_bytes):
             return _with_rate_limit_warning(
@@ -808,8 +857,17 @@ async def gh_search_code(query: str, repo: str = "", limit: int = 15) -> dict:
     """Search source code across personal or public GitHub repositories with matching code snippets (在我的代码仓库或指定仓库中搜索源码、函数和关键词并返回代码片段; pass repo as 'owner/name').
     Keywords: github search code grep symbol function find snippet match.
     """
+    clean_repo = repo.strip()
+    if clean_repo:
+        if "/" not in clean_repo or clean_repo.count("/") != 1:
+            return {"isError": True, "error": f"Invalid repo '{repo}': expected 'owner/name'."}
+        r_owner, r_name = clean_repo.split("/", 1)
+        r_owner, r_name, slug_err = _validate_owner_repo(r_owner, r_name)
+        if slug_err:
+            return {"isError": True, "error": slug_err}
+        clean_repo = f"{r_owner}/{r_name}"
     try:
-        q = f"{query} repo:{repo}" if repo else query
+        q = f"{query} repo:{clean_repo}" if clean_repo else query
         per_page = max(1, min(limit, 30))
         data = await _gh_request(
             "GET",
@@ -858,19 +916,24 @@ async def gh_create_or_update_file(
     For modifying existing medium/large files, use gh_patch_files instead to avoid output truncation.
     Always ask for explicit user confirmation first. Auto-fetches current sha if omitted.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
+    branch, branch_err = _validate_ref_name(branch, "branch")
+    if branch_err:
+        return {"isError": True, "error": branch_err}
     clean_path, path_err = _validate_repo_path(path)
     if path_err:
         return {"isError": True, "error": path_err}
+    repo_base = _repo_api(owner, repo)
     encoded_path = encode_github_path(clean_path)
     try:
         existing = None
         if not sha or not allow_large_overwrite:
             try:
-                existing = await _gh_request(
-                    "GET", f"/repos/{owner}/{repo}/contents/{encoded_path}", params={"ref": branch}
-                )
+                existing = await _gh_request("GET", f"{repo_base}/contents/{encoded_path}", params={"ref": branch})
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 404:
                     raise
@@ -900,7 +963,7 @@ async def gh_create_or_update_file(
         }
         if sha:
             payload["sha"] = sha
-        res = await _gh_request("PUT", f"/repos/{owner}/{repo}/contents/{encoded_path}", json=payload)
+        res = await _gh_request("PUT", f"{repo_base}/contents/{encoded_path}", json=payload)
         commit_sha = res["commit"]["sha"]
         html_url = res["content"]["html_url"]
         action = "update_file" if sha else "create_file"
@@ -943,8 +1006,14 @@ async def gh_patch_files(
     Repeating a path in file_paths applies multiple sequential patches to that file before committing.
     Always ask for explicit user confirmation first (or pass dry_run=True to preview the diff).
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
+    branch, branch_err = _validate_ref_name(branch, "branch")
+    if branch_err:
+        return {"isError": True, "error": branch_err}
     if not file_paths or len(file_paths) != len(old_strings) or len(file_paths) != len(new_strings):
         return {
             "isError": True,
@@ -971,9 +1040,10 @@ async def gh_patch_files(
             }
         patches.append((clean_path, old_str, new_str))
 
+    repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
     try:
-        ref_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/ref/heads/{encoded_branch}")
+        ref_data = await _gh_request("GET", f"{repo_base}/git/ref/heads/{encoded_branch}")
         parent_commit_sha = ref_data["object"]["sha"]
         expected_sha = expected_head_sha.strip()
         if expected_sha and parent_commit_sha != expected_sha:
@@ -984,7 +1054,7 @@ async def gh_patch_files(
                     f"got '{parent_commit_sha}'. Re-read the target file before patching."
                 ),
             }
-        commit_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/commits/{parent_commit_sha}")
+        commit_data = await _gh_request("GET", f"{repo_base}/git/commits/{parent_commit_sha}")
         base_tree_sha = commit_data["tree"]["sha"]
 
         tree_index: dict[str, dict] = {}
@@ -1107,30 +1177,36 @@ async def gh_patch_files(
                 }
             )
 
-        tree_entries = []
-        for clean_path, final_text, mode in final_files:
-            blob = await _gh_request(
-                "POST",
-                f"/repos/{owner}/{repo}/git/blobs",
-                json={"content": final_text, "encoding": "utf-8"},
-            )
-            tree_entries.append(
-                {
+        blob_sem = asyncio.Semaphore(4)
+
+        async def _create_patch_blob(clean_path: str, final_text: str, mode: str) -> dict[str, str]:
+            async with blob_sem:
+                blob = await _gh_request(
+                    "POST",
+                    f"{repo_base}/git/blobs",
+                    json={"content": final_text, "encoding": "utf-8"},
+                )
+                return {
                     "path": clean_path,
                     "mode": mode,
                     "type": "blob",
                     "sha": blob["sha"],
                 }
+
+        tree_entries = list(
+            await asyncio.gather(
+                *(_create_patch_blob(cp, ft, m) for cp, ft, m in final_files),
             )
+        )
 
         new_tree = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/git/trees",
+            f"{repo_base}/git/trees",
             json={"base_tree": base_tree_sha, "tree": tree_entries},
         )
         new_commit = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/git/commits",
+            f"{repo_base}/git/commits",
             json={
                 "message": message,
                 "tree": new_tree["sha"],
@@ -1139,7 +1215,7 @@ async def gh_patch_files(
         )
         await _gh_request(
             "PATCH",
-            f"/repos/{owner}/{repo}/git/refs/heads/{encoded_branch}",
+            f"{repo_base}/git/refs/heads/{encoded_branch}",
             json={"sha": new_commit["sha"]},
         )
         commit_sha = new_commit["sha"]
@@ -1187,12 +1263,15 @@ async def gh_create_pull_request(
     draft: bool = False,
 ) -> dict:
     """Open a Pull Request on GitHub. Always ask for explicit user confirmation before calling."""
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
     try:
         res = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/pulls",
+            f"{_repo_api(owner, repo)}/pulls",
             json={"title": title, "head": head, "base": base, "body": body, "draft": draft},
         )
         return _with_rate_limit_warning(
@@ -1217,17 +1296,28 @@ async def gh_create_pull_request(
 @mcp.tool(annotations={"title": "Create Branch (Write)", **WRITE_ANNOTATIONS})
 async def gh_create_branch(owner: str, repo: str, new_branch: str, from_branch: str = "") -> dict:
     """Create a new Git branch from default branch or specified base branch. Always confirm with user first."""
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
+    new_branch, new_err = _validate_ref_name(new_branch, "new_branch")
+    if new_err:
+        return {"isError": True, "error": new_err}
+    if from_branch.strip():
+        from_branch, from_err = _validate_ref_name(from_branch, "from_branch")
+        if from_err:
+            return {"isError": True, "error": from_err}
+    repo_base = _repo_api(owner, repo)
     try:
         if not from_branch:
-            meta = await _gh_request("GET", f"/repos/{owner}/{repo}")
+            meta = await _gh_request("GET", repo_base)
             from_branch = meta["default_branch"]
-        ref_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/ref/heads/{_encode_ref_path(from_branch)}")
+        ref_data = await _gh_request("GET", f"{repo_base}/git/ref/heads/{_encode_ref_path(from_branch)}")
         sha = ref_data["object"]["sha"]
         res = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/git/refs",
+            f"{repo_base}/git/refs",
             json={"ref": f"refs/heads/{new_branch}", "sha": sha},
         )
         branch_sha = res["object"]["sha"]
@@ -1262,15 +1352,23 @@ async def gh_push_multiple_files(
     message: str,
     delete_paths: list[str] | None = None,
     allow_large_overwrite: bool = False,
+    expected_head_sha: str = "",
+    dry_run: bool = False,
 ) -> dict:
     """Create, replace, or delete multiple files in a single atomic commit using Git Data API.
     Pass delete_paths to remove or atomically rename/split files in the same commit.
     For partial edits to existing medium/large files, prefer gh_patch_files.
     Note: uses parallel flat lists file_paths & file_contents for strict JSON Schema compatibility.
-    Always ask for explicit user confirmation first.
+    Always ask for explicit user confirmation first (or pass dry_run=True to preview).
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
+    branch, branch_err = _validate_ref_name(branch, "branch")
+    if branch_err:
+        return {"isError": True, "error": branch_err}
     if len(file_paths) != len(file_contents):
         return {
             "isError": True,
@@ -1308,11 +1406,21 @@ async def gh_push_multiple_files(
             "error": f"Paths cannot appear in both file_paths and delete_paths: {sorted(overlap)}.",
         }
 
+    repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
     try:
-        ref_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/ref/heads/{encoded_branch}")
+        ref_data = await _gh_request("GET", f"{repo_base}/git/ref/heads/{encoded_branch}")
         parent_commit_sha = ref_data["object"]["sha"]
-        commit_data = await _gh_request("GET", f"/repos/{owner}/{repo}/git/commits/{parent_commit_sha}")
+        expected_sha = expected_head_sha.strip()
+        if expected_sha and parent_commit_sha != expected_sha:
+            return {
+                "isError": True,
+                "error": (
+                    f"Branch '{branch}' head SHA mismatch: expected '{expected_sha}', "
+                    f"got '{parent_commit_sha}'. Re-fetch branch state before pushing."
+                ),
+            }
+        commit_data = await _gh_request("GET", f"{repo_base}/git/commits/{parent_commit_sha}")
         base_tree_sha = commit_data["tree"]["sha"]
 
         tree_index, tree_truncated = await _fetch_tree_index(owner, repo, base_tree_sha)
@@ -1326,32 +1434,64 @@ async def gh_push_multiple_files(
 
         if not allow_large_overwrite:
             for clean_path, content in zip(clean_updates, file_contents, strict=True):
+                orig_size: int | None = None
                 if clean_path in tree_index:
                     orig_size = int(tree_index[clean_path].get("size") or 0)
-                    if orig_size >= LARGE_FILE_SHRINK_BYTES:
-                        if guard_err := _check_large_overwrite_guard(
-                            clean_path,
-                            orig_bytes=orig_size,
-                            orig_text=None,
-                            new_content=content,
-                        ):
-                            return {"isError": True, "error": guard_err}
+                elif tree_truncated:
+                    try:
+                        meta = await _gh_request(
+                            "GET",
+                            f"{repo_base}/contents/{encode_github_path(clean_path)}",
+                            params={"ref": parent_commit_sha},
+                        )
+                        if isinstance(meta, dict):
+                            orig_size = int(meta.get("size") or 0)
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 404:
+                            raise
+                if orig_size is not None and orig_size >= LARGE_FILE_SHRINK_BYTES:
+                    if guard_err := _check_large_overwrite_guard(
+                        clean_path,
+                        orig_bytes=orig_size,
+                        orig_text=None,
+                        new_content=content,
+                    ):
+                        return {"isError": True, "error": guard_err}
 
-        tree_entries: list[dict] = []
-        for clean_path, content in zip(clean_updates, file_contents, strict=True):
-            blob = await _gh_request(
-                "POST",
-                f"/repos/{owner}/{repo}/git/blobs",
-                json={"content": content, "encoding": "utf-8"},
-            )
-            tree_entries.append(
+        if dry_run:
+            return _with_rate_limit_warning(
                 {
+                    "dry_run": True,
+                    "repo": f"{owner}/{repo}",
+                    "branch": branch,
+                    "base_commit_sha": parent_commit_sha,
+                    "files_to_update": clean_updates,
+                    "files_to_delete": clean_deletes,
+                    "tree_truncated": tree_truncated,
+                }
+            )
+
+        blob_sem = asyncio.Semaphore(4)
+
+        async def _create_push_blob(clean_path: str, content: str) -> dict[str, Any]:
+            async with blob_sem:
+                blob = await _gh_request(
+                    "POST",
+                    f"{repo_base}/git/blobs",
+                    json={"content": content, "encoding": "utf-8"},
+                )
+                return {
                     "path": clean_path,
                     "mode": tree_index.get(clean_path, {}).get("mode", "100644"),
                     "type": "blob",
                     "sha": blob["sha"],
                 }
+
+        tree_entries: list[dict] = list(
+            await asyncio.gather(
+                *(_create_push_blob(cp, ct) for cp, ct in zip(clean_updates, file_contents, strict=True)),
             )
+        )
 
         for clean_del in clean_deletes:
             tree_entries.append(
@@ -1365,12 +1505,12 @@ async def gh_push_multiple_files(
 
         new_tree = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/git/trees",
+            f"{repo_base}/git/trees",
             json={"base_tree": base_tree_sha, "tree": tree_entries},
         )
         new_commit = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/git/commits",
+            f"{repo_base}/git/commits",
             json={
                 "message": message,
                 "tree": new_tree["sha"],
@@ -1379,7 +1519,7 @@ async def gh_push_multiple_files(
         )
         await _gh_request(
             "PATCH",
-            f"/repos/{owner}/{repo}/git/refs/heads/{encoded_branch}",
+            f"{repo_base}/git/refs/heads/{encoded_branch}",
             json={"sha": new_commit["sha"]},
         )
         commit_sha = new_commit["sha"]
@@ -1420,13 +1560,16 @@ async def gh_create_issue(
     labels: list[str] | None = None,
 ) -> dict:
     """Open a new GitHub Issue. Always ask for explicit user confirmation first."""
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
     try:
         payload: dict = {"title": title, "body": body}
         if labels:
             payload["labels"] = labels
-        res = await _gh_request("POST", f"/repos/{owner}/{repo}/issues", json=payload)
+        res = await _gh_request("POST", f"{_repo_api(owner, repo)}/issues", json=payload)
         return _with_rate_limit_warning(
             {
                 "number": res["number"],
@@ -1449,12 +1592,15 @@ async def gh_create_issue(
 @mcp.tool(annotations={"title": "Comment on Issue or PR (Write)", **WRITE_ANNOTATIONS})
 async def gh_comment_issue_or_pr(owner: str, repo: str, issue_number: int, body: str) -> dict:
     """Post a comment on an existing Issue or Pull Request. Always ask for explicit user confirmation first."""
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     if err := _check_write_allowed(owner):
         return {"isError": True, "error": err}
     try:
         res = await _gh_request(
             "POST",
-            f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
+            f"{_repo_api(owner, repo)}/issues/{issue_number}/comments",
             json={"body": body},
         )
         return _with_rate_limit_warning(
@@ -1484,8 +1630,11 @@ async def gh_get_repo_info(owner: str, repo: str) -> dict:
     """Get metadata for a GitHub repository including visibility, stars, language, default branch, and permissions.
     Keywords: github repo info metadata stars license default branch visibility.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
-        r = await _gh_request("GET", f"/repos/{owner}/{repo}")
+        r = await _gh_request("GET", _repo_api(owner, repo))
         return _with_rate_limit_warning(
             {
                 "full_name": r["full_name"],
@@ -1511,9 +1660,12 @@ async def gh_list_branches(owner: str, repo: str, limit: int = 30) -> dict:
     """List branches of a GitHub repository.
     Keywords: github list branches refs heads.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         per_page = max(1, min(limit, 100))
-        data = await _gh_request("GET", f"/repos/{owner}/{repo}/branches", params={"per_page": per_page})
+        data = await _gh_request("GET", f"{_repo_api(owner, repo)}/branches", params={"per_page": per_page})
         branches = [
             {"name": b["name"], "sha": b["commit"]["sha"], "protected": bool(b.get("protected", False))}
             for b in data[:per_page]
@@ -1528,6 +1680,9 @@ async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", 
     """List recent commits for a repository branch/tag/SHA, optionally filtered by file path.
     Keywords: github list commits history log changes author.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         per_page = max(1, min(limit, 100))
         params: dict = {"per_page": per_page}
@@ -1535,7 +1690,7 @@ async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", 
             params["sha"] = ref
         if path:
             params["path"] = path.lstrip("/")
-        data = await _gh_request("GET", f"/repos/{owner}/{repo}/commits", params=params)
+        data = await _gh_request("GET", f"{_repo_api(owner, repo)}/commits", params=params)
         commits = [
             {
                 "sha": c["sha"],
@@ -1557,8 +1712,11 @@ async def gh_get_commit_diff(owner: str, repo: str, sha: str, max_chars: int | N
     """Get changed files and truncated patches for a specific commit SHA or ref (accepts full/short SHA, branch name such as 'main', or 'HEAD').
     Keywords: github commit diff patch changes inspect.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
-        c = await _gh_request("GET", f"/repos/{owner}/{repo}/commits/{encode_github_segment(sha)}")
+        c = await _gh_request("GET", f"{_repo_api(owner, repo)}/commits/{encode_github_segment(sha)}")
         files_out = _apply_diff_budget(c.get("files", []), max_chars)
         return _with_rate_limit_warning(
             {
@@ -1577,10 +1735,13 @@ async def gh_compare_commits(owner: str, repo: str, base: str, head: str, max_ch
     """Compare two branches, tags, or commits (base...head) and show changed files with truncated patches.
     Keywords: github compare branches commits diff ahead behind.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         res = await _gh_request(
             "GET",
-            f"/repos/{owner}/{repo}/compare/{encode_github_segment(base)}...{encode_github_segment(head)}",
+            f"{_repo_api(owner, repo)}/compare/{encode_github_segment(base)}...{encode_github_segment(head)}",
         )
         files_out = _apply_diff_budget(res.get("files", []), max_chars)
         return _with_rate_limit_warning(
@@ -1607,6 +1768,10 @@ async def gh_list_issues(
     """List issues (excluding pull requests) in a GitHub repository.
     Keywords: github list issues bug tickets open closed.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
         target_limit = max(1, min(limit, 100))
         per_page = min(100, max(target_limit * 3, 30))
@@ -1614,7 +1779,7 @@ async def gh_list_issues(
         for page in range(1, 4):
             data = await _gh_request(
                 "GET",
-                f"/repos/{owner}/{repo}/issues",
+                f"{repo_base}/issues",
                 params={"state": state, "per_page": per_page, "page": page},
             )
             if not isinstance(data, list) or not data:
@@ -1648,12 +1813,16 @@ async def gh_get_issue(owner: str, repo: str, issue_number: int) -> dict:
     """Get full details and comments of a GitHub Issue.
     Keywords: github issue detail comments thread body.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
         issue, comments = await asyncio.gather(
-            _gh_request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}"),
+            _gh_request("GET", f"{repo_base}/issues/{issue_number}"),
             _gh_request(
                 "GET",
-                f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                f"{repo_base}/issues/{issue_number}/comments",
                 params={"per_page": 50},
             ),
         )
@@ -1690,11 +1859,14 @@ async def gh_list_pull_requests(
     """List Pull Requests in a GitHub repository.
     Keywords: github list pull requests pr open merged.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         per_page = max(1, min(limit, 100))
         data = await _gh_request(
             "GET",
-            f"/repos/{owner}/{repo}/pulls",
+            f"{_repo_api(owner, repo)}/pulls",
             params={"state": state, "per_page": per_page},
         )
         prs = [
@@ -1728,8 +1900,12 @@ async def gh_get_pull_request_detail(
     """Get Pull Request metadata, description, changed files with truncated patches, and review/discussion comments.
     Keywords: github pull request pr detail files diff patch reviews comments feedback discussion.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
-        pr = await _gh_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
+        pr = await _gh_request("GET", f"{repo_base}/pulls/{pr_number}")
         head_sha = (pr.get("head") or {}).get("sha", "")
         out: dict = {
             "number": pr["number"],
@@ -1754,7 +1930,7 @@ async def gh_get_pull_request_detail(
             try:
                 runs_data = await _gh_request(
                     "GET",
-                    f"/repos/{owner}/{repo}/actions/runs",
+                    f"{repo_base}/actions/runs",
                     params={"head_sha": head_sha, "per_page": 10},
                 )
                 return [
@@ -1772,18 +1948,14 @@ async def gh_get_pull_request_detail(
 
         tasks: dict[str, Any] = {"ci_runs": _fetch_ci_runs_best_effort()}
         if include_files:
-            tasks["files"] = _gh_request(
-                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/files", params={"per_page": 100}
-            )
+            tasks["files"] = _gh_request("GET", f"{repo_base}/pulls/{pr_number}/files", params={"per_page": 100})
         if include_comments:
-            tasks["reviews"] = _gh_request(
-                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews", params={"per_page": 100}
-            )
+            tasks["reviews"] = _gh_request("GET", f"{repo_base}/pulls/{pr_number}/reviews", params={"per_page": 100})
             tasks["review_comments"] = _gh_request(
-                "GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/comments", params={"per_page": 100}
+                "GET", f"{repo_base}/pulls/{pr_number}/comments", params={"per_page": 100}
             )
             tasks["issue_comments"] = _gh_request(
-                "GET", f"/repos/{owner}/{repo}/issues/{pr_number}/comments", params={"per_page": 100}
+                "GET", f"{repo_base}/issues/{pr_number}/comments", params={"per_page": 100}
             )
 
         keys = list(tasks.keys())
@@ -1848,9 +2020,12 @@ async def gh_list_releases(owner: str, repo: str, limit: int = 10) -> dict:
     """List releases and release assets for a GitHub repository.
     Keywords: github releases tags versions changelog assets.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         per_page = max(1, min(limit, 50))
-        data = await _gh_request("GET", f"/repos/{owner}/{repo}/releases", params={"per_page": per_page})
+        data = await _gh_request("GET", f"{_repo_api(owner, repo)}/releases", params={"per_page": per_page})
         releases = [
             {
                 "tag_name": rel["tag_name"],
@@ -1876,11 +2051,14 @@ async def gh_list_workflow_runs(owner: str, repo: str, limit: int = 10) -> dict:
     """List recent GitHub Actions workflow runs and their CI/CD status (pass run id to gh_get_workflow_run_jobs for step status and failure logs).
     Keywords: github actions workflow runs ci cd build status.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         per_page = max(1, min(limit, 50))
         data = await _gh_request(
             "GET",
-            f"/repos/{owner}/{repo}/actions/runs",
+            f"{_repo_api(owner, repo)}/actions/runs",
             params={"per_page": per_page},
         )
         runs = [
@@ -1914,10 +2092,13 @@ async def gh_get_workflow_run_jobs(
     """Inspect jobs, step results, and trailing failure logs for a specific GitHub Actions workflow run ID.
     Keywords: github actions workflow run jobs steps failure logs ci cd error debug traceback.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
     try:
         data = await _gh_request(
             "GET",
-            f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
+            f"{_repo_api(owner, repo)}/actions/runs/{run_id}/jobs",
             params={"per_page": 100},
         )
         raw_jobs = data.get("jobs", [])
@@ -1979,8 +2160,12 @@ async def gh_get_archive_download_url(
     """Generate a direct zip/tarball download URL (including short-lived signed URL for private repos) plus git clone / curl commands.
     Keywords: github download code zip zipball tarball archive clone export repository.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
-        meta = await _gh_request("GET", f"/repos/{owner}/{repo}")
+        meta = await _gh_request("GET", repo_base)
         target_ref = ref.strip() or meta["default_branch"]
         is_private = bool(meta.get("private", False))
         encoded_ref = _encode_ref_path(target_ref)
@@ -1992,7 +2177,7 @@ async def gh_get_archive_download_url(
 
         signed_url = ""
         resp = await client.get(
-            f"/repos/{owner}/{repo}/{archive_format}/{encoded_ref}",
+            f"{repo_base}/{archive_format}/{encoded_ref}",
             follow_redirects=False,
         )
         _record_rate_limit_headers(resp)
@@ -2113,9 +2298,13 @@ async def gh_fetch_directory_bundle(
     """Batch-fetch multiple text source files in parallel (by directory prefix, optional file extensions, or explicit file paths list) in one call for code review.
     Keywords: github download folder batch read multiple files bundle directory paths extensions.
     """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    repo_base = _repo_api(owner, repo)
     try:
         if not ref:
-            meta = await _gh_request("GET", f"/repos/{owner}/{repo}")
+            meta = await _gh_request("GET", repo_base)
             ref = meta["default_branch"]
 
         prefix = path.strip("/")
@@ -2141,7 +2330,7 @@ async def gh_fetch_directory_bundle(
         else:
             tree_data = await _gh_request(
                 "GET",
-                f"/repos/{owner}/{repo}/git/trees/{encode_github_segment(ref)}",
+                f"{repo_base}/git/trees/{encode_github_segment(ref)}",
                 params={"recursive": "1"},
             )
             tree_truncated = bool(tree_data.get("truncated", False))
@@ -2165,7 +2354,7 @@ async def gh_fetch_directory_bundle(
             async with sem:
                 try:
                     raw = await _gh_raw_bytes(
-                        f"/repos/{owner}/{repo}/contents/{encode_github_path(file_path)}",
+                        f"{repo_base}/contents/{encode_github_path(file_path)}",
                         params={"ref": ref},
                     )
                     return file_path, raw, None
@@ -2269,12 +2458,34 @@ async def internal_status(request: Request) -> JSONResponse:
     )
 
 
+async def _close_loop_clients(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    target_loop = loop or asyncio.get_running_loop()
+    cached = _loop_clients.pop(target_loop, None)
+    if cached and not cached[1].is_closed:
+        try:
+            await cached[1].aclose()
+        except Exception:
+            pass
+
+
 def create_http_app():
-    return mcp.http_app(
+    app = mcp.http_app(
         path="/mcp",
         stateless_http=True,
         middleware=[Middleware(MCPTelemetryMiddleware, service_name="github")],
     )
+    inner_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _wrapped_lifespan(starlette_app: Any):
+        async with inner_lifespan(starlette_app):
+            try:
+                yield
+            finally:
+                await _close_loop_clients()
+
+    app.router.lifespan_context = _wrapped_lifespan
+    return app
 
 
 if __name__ == "__main__":
