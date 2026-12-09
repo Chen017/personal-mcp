@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import time
 from pathlib import Path
 
@@ -713,3 +714,64 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
     parsed_fallback = _inspect_jsonrpc_response(text_only_payload, 200)
     assert parsed_fallback["firecrawl_credits"] == 1.0
     assert parsed_fallback["cache_hit"] is False
+
+
+@pytest.mark.asyncio
+async def test_dashboard_adaptive_icons_light_and_dark() -> None:
+    dash_app = dashboard.create_http_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=dash_app),
+        base_url="http://127.0.0.1:8103",
+    ) as client:
+        r_home = await client.get("/")
+        assert r_home.status_code == 200
+        assert '<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)"' in r_home.text
+        assert '<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)"' in r_home.text
+        assert 'href="./icon-light.svg" media="(prefers-color-scheme: light)"' in r_home.text
+        assert 'href="./icon-dark.svg" media="(prefers-color-scheme: dark)"' in r_home.text
+        assert 'id="faviconAdaptive" rel="icon" type="image/svg+xml" sizes="any" href="./favicon.svg"' in r_home.text
+        assert 'id="appleTouchIcon" rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png"' in r_home.text
+        assert "function syncThemeIcons()" in r_home.text
+        assert 'stroke="var(--fg)"' in r_home.text
+        assert 'fill="var(--success)"' in r_home.text
+
+        r_light = await client.get("/icon-light.svg")
+        assert r_light.status_code == 200
+        assert "image/svg+xml" in (r_light.headers.get("content-type") or "")
+        assert r_light.headers.get("cache-control") == "private, max-age=3600"
+        assert r_light.headers.get("x-content-type-options") == "nosniff"
+        assert r_light.headers.get("referrer-policy") == "no-referrer"
+        assert "noindex" in (r_light.headers.get("x-robots-tag") or "")
+        for token in ("#ffffff", "#1d1d1f", "#0071e3", "#28cd41", "#ff9500", "#30b0c7"):
+            assert token in r_light.text
+
+        r_dark = await client.get("/icon-dark.svg")
+        assert r_dark.status_code == 200
+        assert "image/svg+xml" in (r_dark.headers.get("content-type") or "")
+        assert r_dark.headers.get("cache-control") == "private, max-age=3600"
+        for token in ("#242426", "#f5f5f7", "#0a84ff", "#30d158", "#ff9f0a", "#64d2ff"):
+            assert token in r_dark.text
+
+        r_adaptive = await client.get("/favicon.svg")
+        assert r_adaptive.status_code == 200
+        assert "image/svg+xml" in (r_adaptive.headers.get("content-type") or "")
+        assert "prefers-color-scheme: dark" in r_adaptive.text
+        assert "#1d1d1f" in r_adaptive.text
+        assert "#f5f5f7" in r_adaptive.text
+
+        r_apple_light = await client.get("/apple-touch-icon.png")
+        r_apple_dark = await client.get("/apple-touch-icon-dark.png")
+        for resp in (r_apple_light, r_apple_dark):
+            assert resp.status_code == 200
+            assert "image/png" in (resp.headers.get("content-type") or "")
+            assert resp.headers.get("cache-control") == "private, max-age=3600"
+            assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+            width, height = struct.unpack(">II", resp.content[16:24])
+            assert (width, height) == (180, 180)
+        assert r_apple_light.content != r_apple_dark.content
+
+        r_ico = await client.get("/favicon.ico")
+        assert r_ico.status_code == 200
+        assert "image/x-icon" in (r_ico.headers.get("content-type") or "")
+        assert r_ico.headers.get("cache-control") == "private, max-age=3600"
+        assert r_ico.content.startswith(b"\x00\x00\x01\x00\x01\x00")

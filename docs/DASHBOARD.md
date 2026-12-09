@@ -35,7 +35,9 @@ All dashboard API paths use relative URLs (`./api/...`) from the capability root
 
 | Endpoint | Method | Purpose |
 | :--- | :---: | :--- |
-| `/` | `GET` | Self-contained single-page Apple Motion UI HTML (zero external CDNs, OS `prefers-color-scheme` theme, CSP & `X-Frame-Options: DENY`). |
+| `/` | `GET` | Self-contained single-page Apple Motion UI HTML (zero external CDNs, OS `prefers-color-scheme` theme & icon sync, CSP & `X-Frame-Options: DENY`). |
+| `/icon-light.svg`, `/icon-dark.svg`, `/favicon.svg` | `GET` | Light, dark, and `prefers-color-scheme` adaptive SVG favicons (`Cache-Control: private, max-age=3600`). |
+| `/apple-touch-icon.png`, `/apple-touch-icon-dark.png`, `/favicon.ico` | `GET` | Pure-Python rendered `180×180` full-bleed Apple Touch Icons (light/dark) and `32×32` `.ico` fallback (`Cache-Control: private, max-age=3600`). |
 | `/healthz` | `GET` | Lightweight process health check (`{"ok": true, "service": "dashboard"}`) used by `deploy.sh`. |
 | `/api/probes` | `GET` | Concurrent public MCP handshake & internal status/quota probes (8s TTL cache + in-flight coalescing; `?refresh=1` forces live refresh). |
 | `/api/overview` | `GET` | Query params: `range` (`1h`/`24h`/`7d`/`30d`), `service` (`all`/`notes_web`/`github`), `include_probes` (`0` for fast SQL-only KPI/series switching, default `1`), `refresh_quota` (`1`). Returns `overview` (`kpis` with `tools/call`-scoped latencies/tokens and `web_cache_rate`, `series` with raw Unix `timestamps`, `domains`, `top_tools`). |

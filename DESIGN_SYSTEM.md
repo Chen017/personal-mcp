@@ -35,6 +35,12 @@ Use semantic CSS custom properties on `:root` rather than hardcoded inline hex v
 | `--error` | `#ff3b30` | `#ff453a` | Offline probes & errors |
 | `--chart-3` | `#30b0c7` | `#64d2ff` | SiYuan Notes & Token series |
 
+### Adaptive Brand Icon & Favicons
+
+- **Unified Telemetry Emblem (`64×64`)**: Combines the `"M"` telemetry pulse stroke (`#1d1d1f` light / `#f5f5f7` dark), `--primary` vertical area wash, live `--success` probe beacon (`.dot-core` + halo), and 3-domain segmented indicator (`--chart-2` Firecrawl, `--chart-1` GitHub, `--chart-3` SiYuan Notes).
+- **Light & Dark Theme Parity**: Served as self-contained `./icon-light.svg`, `./icon-dark.svg`, CSS-adaptive `./favicon.svg`, full-bleed `180×180` `./apple-touch-icon.png` / `./apple-touch-icon-dark.png`, and `./favicon.ico` (all relative URLs, zero external assets), paired with `<meta name="theme-color">` (`#f5f5f7` light / `#000000` dark) and a `matchMedia('(prefers-color-scheme: dark)')` icon sync listener (`syncThemeIcons()`).
+- **Header Brand Tile (`.brand-icon`)**: Uses the same tile-less inline SVG bound directly to `--fg`, `--primary`, `--success`, and `--chart-1..3` tokens inside the `36px` (`32px` mobile) `--card-solid` hairline container.
+
 ### Typography & Geometry
 
 - **Font Stack**: `-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif` (system-native SF Pro on Apple devices; zero webfont requests).

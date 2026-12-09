@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 import re
+import struct
 import time
+import zlib
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -16,7 +20,7 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from common.guard import extract_json_objects_from_response, get_dashboard_probe_token
@@ -450,9 +454,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex,nofollow" />
   <title>Personal MCP · Probe & Analytics</title>
+  <link rel="icon" type="image/svg+xml" href="./icon-light.svg" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/svg+xml" href="./icon-dark.svg" media="(prefers-color-scheme: dark)" />
+  <link id="faviconAdaptive" rel="icon" type="image/svg+xml" sizes="any" href="./favicon.svg" />
+  <link id="appleTouchIcon" rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <style>
     :root {
       --bg: #f5f5f7;
@@ -553,7 +563,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .brand-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
     .brand-icon {
-      width: 36px; height: 36px; border-radius: 12px;
+      width: 36px; height: 36px; border-radius: 12px; overflow: hidden;
       display: flex; align-items: center; justify-content: center;
       border: 1px solid var(--card-border); background: var(--card-solid);
       box-shadow: 0 1px 2px rgba(0,0,0,0.05); flex-shrink: 0;
@@ -853,10 +863,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="container header-inner">
       <div class="brand-row">
         <div class="brand-icon">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
-            <path d="M2 17l10 5 10-5"/>
-            <path d="M2 12l10 5 10-5"/>
+          <svg width="100%" height="100%" viewBox="6 6 52 52" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="brandWash" x1="0" y1="20" x2="0" y2="42" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" style="stop-color:var(--primary);stop-opacity:0.24" />
+                <stop offset="100%" style="stop-color:var(--primary);stop-opacity:0" />
+              </linearGradient>
+            </defs>
+            <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39 L 49 42 L 15 42 Z" fill="url(#brandWash)" />
+            <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39" stroke="var(--fg)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="49.5" cy="14.5" r="5.5" fill="var(--success)" opacity="0.24" />
+            <circle cx="49.5" cy="14.5" r="3" fill="var(--success)" />
+            <rect x="15" y="47.5" width="10" height="3.5" rx="1.75" fill="var(--chart-2)" />
+            <rect x="27" y="47.5" width="10" height="3.5" rx="1.75" fill="var(--chart-1)" />
+            <rect x="39" y="47.5" width="10" height="3.5" rx="1.75" fill="var(--chart-3)" />
           </svg>
         </div>
         <div style="min-width:0;">
@@ -1192,10 +1212,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         drawChart();
       });
     }
+    function syncThemeIcons() {
+      const isDark = darkMq.matches;
+      const fav = document.getElementById('faviconAdaptive');
+      const apple = document.getElementById('appleTouchIcon');
+      if (fav) fav.setAttribute('href', isDark ? './icon-dark.svg' : './icon-light.svg');
+      if (apple) apple.setAttribute('href', isDark ? './apple-touch-icon-dark.png' : './apple-touch-icon.png');
+    }
+    function handleThemeChange() {
+      syncThemeIcons();
+      scheduleDrawChart();
+    }
+    syncThemeIcons();
     if (typeof darkMq.addEventListener === 'function') {
-      darkMq.addEventListener('change', scheduleDrawChart);
+      darkMq.addEventListener('change', handleThemeChange);
     } else if (typeof darkMq.addListener === 'function') {
-      darkMq.addListener(scheduleDrawChart);
+      darkMq.addListener(handleThemeChange);
     }
 
     function getCssVar(name) {
@@ -2142,8 +2174,345 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 """
 
 
+ICON_LIGHT_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="2" x2="0" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#f2f2f7" />
+    </linearGradient>
+    <linearGradient id="areaWash" x1="0" y1="20" x2="0" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0071e3" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#0071e3" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#tileBg)" stroke="#d8d8de" stroke-width="1.5" />
+  <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39 L 49 42 L 15 42 Z" fill="url(#areaWash)" />
+  <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39" stroke="#1d1d1f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="49.5" cy="14.5" r="5.5" fill="#28cd41" opacity="0.22" />
+  <circle cx="49.5" cy="14.5" r="3" fill="#28cd41" />
+  <rect x="15" y="47.5" width="10" height="3.5" rx="1.75" fill="#ff9500" />
+  <rect x="27" y="47.5" width="10" height="3.5" rx="1.75" fill="#0071e3" />
+  <rect x="39" y="47.5" width="10" height="3.5" rx="1.75" fill="#30b0c7" />
+</svg>
+"""
+
+ICON_DARK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="2" x2="0" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242426" />
+      <stop offset="100%" stop-color="#141416" />
+    </linearGradient>
+    <linearGradient id="areaWash" x1="0" y1="20" x2="0" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0a84ff" stop-opacity="0.30" />
+      <stop offset="100%" stop-color="#0a84ff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#tileBg)" stroke="#38383a" stroke-width="1.5" />
+  <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39 L 49 42 L 15 42 Z" fill="url(#areaWash)" />
+  <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39" stroke="#f5f5f7" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="49.5" cy="14.5" r="5.5" fill="#30d158" opacity="0.26" />
+  <circle cx="49.5" cy="14.5" r="3" fill="#30d158" />
+  <rect x="15" y="47.5" width="10" height="3.5" rx="1.75" fill="#ff9f0a" />
+  <rect x="27" y="47.5" width="10" height="3.5" rx="1.75" fill="#0a84ff" />
+  <rect x="39" y="47.5" width="10" height="3.5" rx="1.75" fill="#64d2ff" />
+</svg>
+"""
+
+ICON_ADAPTIVE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    :root {
+      --tile-top: #ffffff;
+      --tile-bot: #f2f2f7;
+      --tile-border: #d8d8de;
+      --ink: #1d1d1f;
+      --wash: #0071e3;
+      --wash-op: 0.20;
+      --beacon: #28cd41;
+      --halo-op: 0.22;
+      --seg-1: #ff9500;
+      --seg-2: #0071e3;
+      --seg-3: #30b0c7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --tile-top: #242426;
+        --tile-bot: #141416;
+        --tile-border: #38383a;
+        --ink: #f5f5f7;
+        --wash: #0a84ff;
+        --wash-op: 0.30;
+        --beacon: #30d158;
+        --halo-op: 0.26;
+        --seg-1: #ff9f0a;
+        --seg-2: #0a84ff;
+        --seg-3: #64d2ff;
+      }
+    }
+    .tile { fill: url(#tileBg); stroke: var(--tile-border); }
+    .wash-top { stop-color: var(--wash); stop-opacity: var(--wash-op); }
+    .wash-bot { stop-color: var(--wash); stop-opacity: 0; }
+    .tile-top { stop-color: var(--tile-top); }
+    .tile-bot { stop-color: var(--tile-bot); }
+    .m-stroke { stroke: var(--ink); }
+    .beacon-halo { fill: var(--beacon); opacity: var(--halo-op); }
+    .beacon-core { fill: var(--beacon); }
+    .seg-1 { fill: var(--seg-1); }
+    .seg-2 { fill: var(--seg-2); }
+    .seg-3 { fill: var(--seg-3); }
+  </style>
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="2" x2="0" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="tile-top" />
+      <stop offset="100%" class="tile-bot" />
+    </linearGradient>
+    <linearGradient id="areaWash" x1="0" y1="20" x2="0" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="wash-top" />
+      <stop offset="100%" class="wash-bot" />
+    </linearGradient>
+  </defs>
+  <rect class="tile" x="2" y="2" width="60" height="60" rx="15" stroke-width="1.5" />
+  <path d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39 L 49 42 L 15 42 Z" fill="url(#areaWash)" />
+  <path class="m-stroke" d="M 15 39 L 23 20 L 32 32 L 41 20 L 49 39" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <circle class="beacon-halo" cx="49.5" cy="14.5" r="5.5" />
+  <circle class="beacon-core" cx="49.5" cy="14.5" r="3" />
+  <rect class="seg-1" x="15" y="47.5" width="10" height="3.5" rx="1.75" />
+  <rect class="seg-2" x="27" y="47.5" width="10" height="3.5" rx="1.75" />
+  <rect class="seg-3" x="39" y="47.5" width="10" height="3.5" rx="1.75" />
+</svg>
+"""
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _dist_point_to_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq == 0.0:
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _blend_over(
+    dst_r: float, dst_g: float, dst_b: float, dst_a: float, src: tuple[int, int, int], src_a: float
+) -> tuple[float, float, float, float]:
+    if src_a <= 0.0:
+        return dst_r, dst_g, dst_b, dst_a
+    if src_a >= 1.0:
+        return float(src[0]), float(src[1]), float(src[2]), 1.0
+    inv = 1.0 - src_a
+    out_a = src_a + dst_a * inv
+    if out_a <= 1e-6:
+        return 0.0, 0.0, 0.0, 0.0
+    out_r = (src[0] * src_a + dst_r * dst_a * inv) / out_a
+    out_g = (src[1] * src_a + dst_g * dst_a * inv) / out_a
+    out_b = (src[2] * src_a + dst_b * dst_a * inv) / out_a
+    return out_r, out_g, out_b, out_a
+
+
+@lru_cache(maxsize=6)
+def _render_icon_png(size: int, *, dark: bool = False, rounded: bool = False) -> bytes:
+    """Render the unified 64x64 telemetry emblem directly to an anti-aliased RGBA PNG."""
+    if dark:
+        bg_top = (36, 36, 38)
+        bg_bot = (20, 20, 22)
+        border_col = (56, 56, 58)
+        ink_col = (245, 245, 247)
+        wash_col = (10, 132, 255)
+        wash_op = 0.30
+        beacon_col = (48, 209, 88)
+        halo_op = 0.26
+        segs = ((20.0, (255, 159, 10)), (32.0, (10, 132, 255)), (44.0, (100, 210, 255)))
+    else:
+        bg_top = (255, 255, 255)
+        bg_bot = (242, 242, 247)
+        border_col = (216, 216, 222)
+        ink_col = (29, 29, 31)
+        wash_col = (0, 113, 227)
+        wash_op = 0.20
+        beacon_col = (40, 205, 65)
+        halo_op = 0.22
+        segs = ((20.0, (255, 149, 0)), (32.0, (0, 113, 227)), (44.0, (48, 176, 199)))
+
+    m_segments = (
+        (15.0, 39.0, 23.0, 20.0),
+        (23.0, 20.0, 32.0, 32.0),
+        (32.0, 32.0, 41.0, 20.0),
+        (41.0, 20.0, 49.0, 39.0),
+    )
+
+    scale = 64.0 / float(size)
+    aa = scale
+    half_aa = 0.5 * aa
+    raw = bytearray()
+
+    for py in range(size):
+        raw.append(0)  # PNG filter type 0 (None)
+        y = (py + 0.5) * scale
+        if rounded:
+            grad_t = (y - 2.0) / 60.0
+        else:
+            grad_t = y / 64.0
+        if grad_t < 0.0:
+            grad_t = 0.0
+        elif grad_t > 1.0:
+            grad_t = 1.0
+        bg_r = bg_top[0] + (bg_bot[0] - bg_top[0]) * grad_t
+        bg_g = bg_top[1] + (bg_bot[1] - bg_top[1]) * grad_t
+        bg_b = bg_top[2] + (bg_bot[2] - bg_top[2]) * grad_t
+
+        in_wash_y = 19.5 <= y <= 42.5
+        in_m_y = 17.0 <= y <= 42.0
+        in_beacon_y = 8.5 <= y <= 20.5
+        in_seg_y = 47.0 <= y <= 51.5
+
+        for px in range(size):
+            x = (px + 0.5) * scale
+            if rounded:
+                qx = abs(x - 32.0) - 15.0
+                qy = abs(y - 32.0) - 15.0
+                sdf = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - 15.0
+                fill_cov = (half_aa - sdf) / aa
+                if fill_cov < 0.0:
+                    fill_cov = 0.0
+                elif fill_cov > 1.0:
+                    fill_cov = 1.0
+                border_cov = (0.75 + half_aa - abs(sdf)) / aa
+                if border_cov < 0.0:
+                    border_cov = 0.0
+                elif border_cov > 1.0:
+                    border_cov = 1.0
+                if fill_cov <= 0.0 and border_cov <= 0.0:
+                    raw.extend((0, 0, 0, 0))
+                    continue
+                r, g, b, a = bg_r, bg_g, bg_b, fill_cov
+            else:
+                border_cov = 0.0
+                r, g, b, a = bg_r, bg_g, bg_b, 1.0
+
+            # 1) Telemetry Area Wash
+            if in_wash_y and 14.5 <= x <= 49.5:
+                if x <= 23.0:
+                    y_top = 39.0 - (x - 15.0) * (19.0 / 8.0)
+                elif x <= 32.0:
+                    y_top = 20.0 + (x - 23.0) * (12.0 / 9.0)
+                elif x <= 41.0:
+                    y_top = 32.0 - (x - 32.0) * (12.0 / 9.0)
+                else:
+                    y_top = 20.0 + (x - 41.0) * (19.0 / 8.0)
+
+                x_cov = min((x - 15.0 + half_aa) / aa, (49.0 - x + half_aa) / aa, 1.0)
+                y_cov = min((y - y_top + half_aa) / aa, (42.0 - y + half_aa) / aa, 1.0)
+                if x_cov > 0.0 and y_cov > 0.0:
+                    wt = 1.0 - (y - 20.0) / 22.0
+                    if wt < 0.0:
+                        wt = 0.0
+                    elif wt > 1.0:
+                        wt = 1.0
+                    w_alpha = min(x_cov, y_cov) * wash_op * wt
+                    r, g, b, a = _blend_over(r, g, b, a, wash_col, w_alpha)
+
+            # 2) "M" Telemetry Pulse Stroke
+            if in_m_y and 12.0 <= x <= 52.0:
+                min_d = 999.0
+                for ax, ay, bx, by in m_segments:
+                    d = _dist_point_to_segment(x, y, ax, ay, bx, by)
+                    if d < min_d:
+                        min_d = d
+                m_cov = (2.5 + half_aa - min_d) / aa
+                if m_cov > 0.0:
+                    if m_cov > 1.0:
+                        m_cov = 1.0
+                    r, g, b, a = _blend_over(r, g, b, a, ink_col, m_cov)
+
+            # 3) Live Probe Beacon (halo + core)
+            if in_beacon_y and 43.5 <= x <= 55.5:
+                bd = math.hypot(x - 49.5, y - 14.5)
+                halo_cov = (5.5 + half_aa - bd) / aa
+                if halo_cov > 0.0:
+                    if halo_cov > 1.0:
+                        halo_cov = 1.0
+                    r, g, b, a = _blend_over(r, g, b, a, beacon_col, halo_cov * halo_op)
+                core_cov = (3.0 + half_aa - bd) / aa
+                if core_cov > 0.0:
+                    if core_cov > 1.0:
+                        core_cov = 1.0
+                    r, g, b, a = _blend_over(r, g, b, a, beacon_col, core_cov)
+
+            # 4) 3-Domain Segmented Bar
+            if in_seg_y and 14.5 <= x <= 49.5:
+                dy = y - 49.25
+                for cx, scol in segs:
+                    dx = max(abs(x - cx) - 3.25, 0.0)
+                    sd = math.hypot(dx, dy) - 1.75
+                    s_cov = (half_aa - sd) / aa
+                    if s_cov > 0.0:
+                        if s_cov > 1.0:
+                            s_cov = 1.0
+                        r, g, b, a = _blend_over(r, g, b, a, scol, s_cov)
+
+            if rounded and border_cov > 0.0:
+                r, g, b, a = _blend_over(r, g, b, a, border_col, border_cov)
+
+            raw.append(min(255, max(0, round(r))))
+            raw.append(min(255, max(0, round(g))))
+            raw.append(min(255, max(0, round(b))))
+            raw.append(min(255, max(0, round(a * 255.0))))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+@lru_cache(maxsize=1)
+def _render_favicon_ico() -> bytes:
+    """Wrap a 32x32 PNG icon inside a standard single-entry ICO container."""
+    png = _render_icon_png(32, dark=False, rounded=True)
+    header = struct.pack("<HHHBBBBHHII", 0, 1, 1, 32, 32, 0, 0, 1, 32, len(png), 22)
+    return header + png
+
+
+_ICON_CACHE_HEADERS = {"Cache-Control": "private, max-age=3600"}
+
+
 async def page_index(_request: Request) -> HTMLResponse:
     return HTMLResponse(DASHBOARD_HTML)
+
+
+async def icon_light_svg(_request: Request) -> Response:
+    return Response(ICON_LIGHT_SVG, media_type="image/svg+xml", headers=_ICON_CACHE_HEADERS)
+
+
+async def icon_dark_svg(_request: Request) -> Response:
+    return Response(ICON_DARK_SVG, media_type="image/svg+xml", headers=_ICON_CACHE_HEADERS)
+
+
+async def icon_adaptive_svg(_request: Request) -> Response:
+    return Response(ICON_ADAPTIVE_SVG, media_type="image/svg+xml", headers=_ICON_CACHE_HEADERS)
+
+
+async def icon_apple_light_png(_request: Request) -> Response:
+    return Response(
+        _render_icon_png(180, dark=False, rounded=False), media_type="image/png", headers=_ICON_CACHE_HEADERS
+    )
+
+
+async def icon_apple_dark_png(_request: Request) -> Response:
+    return Response(
+        _render_icon_png(180, dark=True, rounded=False), media_type="image/png", headers=_ICON_CACHE_HEADERS
+    )
+
+
+async def icon_favicon_ico(_request: Request) -> Response:
+    return Response(_render_favicon_ico(), media_type="image/x-icon", headers=_ICON_CACHE_HEADERS)
 
 
 @asynccontextmanager
@@ -2158,6 +2527,12 @@ def create_http_app() -> Starlette:
     routes = [
         Route("/", page_index, methods=["GET"]),
         Route("/healthz", api_healthz, methods=["GET"]),
+        Route("/icon-light.svg", icon_light_svg, methods=["GET"]),
+        Route("/icon-dark.svg", icon_dark_svg, methods=["GET"]),
+        Route("/favicon.svg", icon_adaptive_svg, methods=["GET"]),
+        Route("/apple-touch-icon.png", icon_apple_light_png, methods=["GET"]),
+        Route("/apple-touch-icon-dark.png", icon_apple_dark_png, methods=["GET"]),
+        Route("/favicon.ico", icon_favicon_ico, methods=["GET"]),
         Route("/api/probes", api_probes, methods=["GET"]),
         Route("/api/overview", api_overview, methods=["GET"]),
         Route("/api/logs", api_logs, methods=["GET"]),
