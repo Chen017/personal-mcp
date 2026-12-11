@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  Self-hosted dual <strong>FastMCP</strong> servers (Personal Notes + Firecrawl Web + GitHub) with <strong>BM25 tool folding</strong>, <strong>Stateless Streamable HTTP</strong>, and an independent <strong>Apple Motion Probe &amp; Analytics Dashboard</strong>, built for Google Gemini Custom Apps and standard MCP clients.
+  Self-hosted triple <strong>FastMCP</strong> servers (Personal Notes + Firecrawl Web + GitHub + Travel SerpApi) with <strong>BM25 tool folding</strong>, <strong>Stateless Streamable HTTP</strong>, and an independent <strong>Apple Motion Probe &amp; Analytics Dashboard</strong>, built for Google Gemini Custom Apps and standard MCP clients.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@ Connecting personal tools to cloud AI clients (such as Gemini Web & iOS Custom A
 2. **Router isolation & tool bloat**: Exposing 30–40+ tools across multiple connectors bloats context schemas and lowers selection accuracy, while splitting closely related knowledge/web tools prevents fallback scraping inside the same conversation.
 3. **Unbounded page dumps & unsafe write delegation**: Raw web scrapes or large files blow up context windows, while hiding mutating tools behind a generic proxy strips `destructiveHint=True` confirmation prompts.
 
-This repository solves those with two isolated, stateless FastMCP servers behind capability URLs and reverse-proxy log redaction.
+This repository solves those with three isolated, stateless FastMCP servers behind capability URLs and reverse-proxy log redaction.
 
 ---
 
@@ -39,6 +39,7 @@ This repository solves those with two isolated, stateless FastMCP servers behind
                       Reverse Proxy (Nginx / Caddy + TLS)
                   ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (access_log off)
                   ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (access_log off)
+                  ├── /<SECRET_PATH_TRAVEL>/mcp ──► 127.0.0.1:8104/mcp (access_log off)
                   └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
                                         │
           ┌─────────────────────────────┼─────────────────────────────┐
@@ -64,6 +65,7 @@ This repository solves those with two isolated, stateless FastMCP servers behind
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | **Personal Notes Web** (`servers.notes_web`) | `127.0.0.1:8101` | **8** | **17** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_crawl`, `web_crawl_status`, `web_batch_scrape`, `web_extract_structured`, `web_scrape_pdf`, `web_interact_start`, `web_interact_action`, `web_interact_stop`, `web_check_credit_usage` |
 | **GitHub Personal** (`servers.github_personal`) | `127.0.0.1:8102` | **13** | **26** | **4 Read**: `gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`<br>**7 Write (`destructiveHint=True`)**: `gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **15 Read / Download**: `gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_fetch_directory_bundle` |
+| **Travel SerpApi** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 Read (`readOnlyHint=True`)**: `flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 Read / Diagnostics**: `hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 
 ---
 
@@ -89,17 +91,18 @@ This repository solves those with two isolated, stateless FastMCP servers behind
 curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/deploy.sh | bash
 ```
 
-The idempotent script installs `uv`, syncs Python dependencies into `/opt/personal-mcp`, creates `.env` (`chmod 600`) with generated random secrets on first run, installs and starts `mcp-notes-web.service`, `mcp-github.service`, and `mcp-dashboard.service`, verifies HTTP `200` on ports `8101`, `8102`, and `8103/healthz`, and prints ready-to-use Nginx/Caddy snippets. Re-run `bash /opt/personal-mcp/deploy/deploy.sh` anytime to pull updates without overwriting `.env`.
+The idempotent script installs `uv`, syncs Python dependencies into `/opt/personal-mcp`, creates `.env` (`chmod 600`) with generated random secrets on first run, installs and starts `mcp-notes-web.service`, `mcp-github.service`, `mcp-travel.service`, and `mcp-dashboard.service`, verifies HTTP `200` on ports `8101`, `8102`, `8104`, and `8103/healthz`, and prints ready-to-use Nginx/Caddy snippets. Re-run `bash /opt/personal-mcp/deploy/deploy.sh` anytime to pull updates without overwriting `.env`.
 
 ### 2. Configure Secrets & Reverse Proxy
 
 1. Edit `/opt/personal-mcp/.env` (see [.env.example](.env.example)):
    - Set `GITHUB_PAT`, `GITHUB_DEFAULT_OWNER`, and `GITHUB_ALLOWED_WRITE_OWNERS`.
    - Set `FIRECRAWL_API_KEY` (or comma-separated `FIRECRAWL_API_KEYS` for automatic multi-account failover).
+   - Set `SERPAPI_API_KEY` (and optional `TRAVEL_DEFAULT_CURRENCY`, `TRAVEL_DEFAULT_GL`, `TRAVEL_DEFAULT_HL`) for Google Flights & Google Hotels live search.
    - Optionally set `NOTES_RPC_URL`, `NOTES_INTERNAL_TOKEN`, `NOTES_SITE_DOMAIN`, and `BLOG_SITE_DOMAIN` if integrating a SiYuan Share instance.
 2. Restart services:
    ```bash
-   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard
+   sudo systemctl restart mcp-notes-web mcp-github mcp-travel mcp-dashboard
    ```
 3. Configure HTTPS reverse proxy using [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf), [deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example), or the 1Panel OpenResty guide in [docs/1PANEL.md](docs/1PANEL.md).
 4. Follow the step-by-step client guide in [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) to register both Custom Apps, sync schemas in Developer Mode, and apply the Saved Info routing cards.

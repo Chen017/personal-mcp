@@ -34,6 +34,7 @@ Use semantic CSS custom properties on `:root` rather than hardcoded inline hex v
 | `--warning` / `--chart-2` | `#ff9500` | `#ff9f0a` | Partial degradation & Firecrawl series |
 | `--error` | `#ff3b30` | `#ff453a` | Offline probes & errors |
 | `--chart-3` | `#30b0c7` | `#64d2ff` | SiYuan Notes & Token series |
+| `--chart-4` | `#af52de` | `#bf5af2` | Travel & SerpApi domain, quota bar & series |
 
 ### Adaptive Brand Icon & Favicons
 
@@ -84,7 +85,7 @@ All movement must explain state changes or spatial continuity:
 - **Breakpoints & Mobile Ergonomics**:
   - **Mobile (`< 640px`, tested at `~360px–390px`)**: Compact non-sticky header (`position: relative; padding-top: env(safe-area-inset-top, 0px)`), single-row brand + compact status pill, full-width segmented filter tracks (`#serviceSeg`, `#rangeSeg`, `#metricSeg`, `#logFilterSeg`) synced via `ResizeObserver` + `orientationchange`, 2-column compact KPI grid (`14px` card padding, `16px` radius, `24px` KPI numerals, min `12px` labels), single-column probes and cache summary grid, `16px` full-width `.search-input` preventing iOS Safari focus-zoom, `44px` minimum mobile `.log-row` tap targets with 2-row stacked layout (`.log-time` right-aligned on row 2), and safe-area-aware `.toast-pill` (`env(safe-area-inset-bottom)`).
   - **Touch Hover Guard**: Wrap pointer-only `:hover` lifts/highlights inside `@media (hover: hover)` so mobile taps never leave cards stuck elevated; pair with `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />`.
-  - **Tablet (`>= 768px`)**: 3-column probe strip and sticky frosted header (`header.apple-glass`).
+  - **Tablet (`>= 768px`)**: 2×2 four-node probe grid (`.grid-probes`: Notes & Web, GitHub, Travel & SerpApi, SiYuan Share) and sticky frosted header (`header.apple-glass`).
   - **Desktop (`>= 1024px`)**: 4-column KPI strip, `8:4` chart-to-tool-distribution split, `6:6` Firecrawl pool & GitHub/cache split.
 - **Keyboard & Screen Reader Semantics**:
   - Visible focus rings (`:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }`) on all tabs, buttons, top-tool drill-down rows, search inputs, and expandable log rows.

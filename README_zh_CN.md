@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  面向 Google Gemini Custom Apps 与标准 MCP 客户端的个人自建双 <strong>FastMCP</strong> 服务端（个人笔记 + Firecrawl v2 网页抓取 + GitHub 全功能读写），支持 <strong>BM25 工具折叠</strong>、<strong>无状态 Streamable HTTP</strong> 与独立 <strong>Apple Motion UI 探针看板</strong>。
+  面向 Google Gemini Custom Apps 与标准 MCP 客户端的个人自建三 <strong>FastMCP</strong> 服务端（个人笔记 + Firecrawl v2 网页抓取 + GitHub 全功能读写 + SerpApi 机票酒店比价），支持 <strong>BM25 工具折叠</strong>、<strong>无状态 Streamable HTTP</strong> 与独立 <strong>Apple Motion UI 探针看板</strong>。
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 2. **工具膨胀与跨能力路由孤岛**：三四十个工具全部平铺会显著拉低模型选择准确率；而把密切相关的笔记和网页抓取拆开，又容易在主站触发访问限制时无法无缝兜底。
 3. **长文本撑爆上下文 & 写操作安全退化**：未截断的网页/代码会快速耗尽上下文；把写操作藏在通用代理之后则会抹平 `destructiveHint=True` 原生二次确认提示。
 
-本项目通过两个物理隔离、无状态运行的 FastMCP 服务与高熵路径鉴权解决上述问题。
+本项目通过三个物理隔离、无状态运行的 FastMCP 服务与高熵路径鉴权解决上述问题。
 
 ---
 
@@ -39,6 +39,7 @@
                       反向代理 (Nginx / Caddy + TLS)
                   ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (关闭访问日志)
                   ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (关闭访问日志)
+                  ├── /<SECRET_PATH_TRAVEL>/mcp ──► 127.0.0.1:8104/mcp (关闭访问日志)
                   └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
                                         │
           ┌─────────────────────────────┼─────────────────────────────┐
@@ -64,6 +65,7 @@
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | **Personal Notes Web** (`servers.notes_web`) | `127.0.0.1:8101` | **8** | **17** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_crawl`, `web_crawl_status`, `web_batch_scrape`, `web_extract_structured`, `web_scrape_pdf`, `web_interact_start`, `web_interact_action`, `web_interact_stop`, `web_check_credit_usage` |
 | **GitHub Personal** (`servers.github_personal`) | `127.0.0.1:8102` | **13** | **26** | **4 读**：`gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`<br>**7 写 (`destructiveHint=True`)**：`gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **15 只读/下载**：`gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_fetch_directory_bundle` |
+| **Travel SerpApi** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 只读 (`readOnlyHint=True`)**：`flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 只读/诊断**：`hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 
 ---
 
@@ -89,17 +91,18 @@
 curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/deploy.sh | bash
 ```
 
-脚本为幂等设计：自动安装 `uv`、同步 `/opt/personal-mcp` 依赖、首次生成 `.env`（`chmod 600`）与随机密钥、安装并启动 `mcp-notes-web.service`、`mcp-github.service` 和 `mcp-dashboard.service`、完成 `8101`/`8102`/`8103/healthz` 本地健康检查，并直接打印带真实路径的 Nginx/Caddy 配置模板。后续拉取最新代码，重跑 `bash /opt/personal-mcp/deploy/deploy.sh` 即可，已有 `.env` 不会被覆盖。
+脚本为幂等设计：自动安装 `uv`、同步 `/opt/personal-mcp` 依赖、首次生成 `.env`（`chmod 600`）与随机密钥、安装并启动 `mcp-notes-web.service`、`mcp-github.service`、`mcp-travel.service` 和 `mcp-dashboard.service`、完成 `8101`/`8102`/`8104`/`8103/healthz` 本地健康检查，并直接打印带真实路径的 Nginx/Caddy 配置模板。后续拉取最新代码，重跑 `bash /opt/personal-mcp/deploy/deploy.sh` 即可，已有 `.env` 不会被覆盖。
 
 ### 2. 配置密钥与反向代理
 
 1. 编辑 `/opt/personal-mcp/.env`（参考 [.env.example](.env.example)）：
    - 填写 `GITHUB_PAT`、`GITHUB_DEFAULT_OWNER` 与 `GITHUB_ALLOWED_WRITE_OWNERS`；
    - 填写 `FIRECRAWL_API_KEY`（或使用逗号分隔的 `FIRECRAWL_API_KEYS` 启用多账号自动切号）；
+   - 填写 `SERPAPI_API_KEY`（及可选默认参数 `TRAVEL_DEFAULT_CURRENCY`/`TRAVEL_DEFAULT_GL`/`TRAVEL_DEFAULT_HL`）以启用 Google Flights / Hotels 实时检索；
    - 如需接入思源分享后端，填写 `NOTES_RPC_URL`、`NOTES_INTERNAL_TOKEN`、`NOTES_SITE_DOMAIN` 与 `BLOG_SITE_DOMAIN`。
 2. 重启服务生效：
    ```bash
-   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard
+   sudo systemctl restart mcp-notes-web mcp-github mcp-travel mcp-dashboard
    ```
 3. 参考 [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf)、[deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example) 或 1Panel 专项指南 [docs/1PANEL.md](docs/1PANEL.md) 配置 HTTPS 反向代理。
 4. 按照 [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) 中的完整教程生成最小权限 GitHub PAT、注册 Gemini Custom Apps、在 Developer Mode 同步 Schema 并配置路由卡片。
