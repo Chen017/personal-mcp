@@ -399,14 +399,24 @@ def _diagnose_patch_miss(buf: str, target_old: str, *, max_candidates: int = 2) 
         return []
 
     def _format_window(start_idx: int, end_idx: int, score: float, reason: str) -> dict:
-        snippet = "\n".join(f"{i + 1}: {buf_lines[i]}" for i in range(start_idx, end_idx))
-        return {
+        display_end = min(len(buf_lines), start_idx + min(len(target_lines), 40))
+        effective_end = max(end_idx, display_end)
+        snippet = "\n".join(f"{i + 1}: {buf_lines[i]}" for i in range(start_idx, effective_end))
+        out: dict = {
             "start_line": start_idx + 1,
-            "end_line": end_idx,
+            "end_line": effective_end,
             "similarity": round(score, 2),
             "reason": reason,
-            "snippet": truncate_text(snippet, max_chars=600),
+            "snippet": truncate_text(snippet, max_chars=2000),
         }
+        compare_len = min(len(target_lines), effective_end - start_idx)
+        for offset in range(compare_len):
+            if buf_lines[start_idx + offset] != target_lines[offset]:
+                out["first_mismatch_line"] = start_idx + offset + 1
+                out["expected_line"] = truncate_text(target_lines[offset], max_chars=160)
+                out["actual_line"] = truncate_text(buf_lines[start_idx + offset], max_chars=160)
+                break
+        return out
 
     # Fast O(n) pass: exact line match after stripping leading/trailing whitespace
     stripped_target = [ln.strip() for ln in target_lines]
@@ -1089,7 +1099,8 @@ async def gh_patch_files(
                 "mode": tree_index.get(clean_path, {}).get("mode", "100644"),
             }
 
-        for clean_path, old_str, new_str in patches:
+        patch_errors: list[dict] = []
+        for patch_idx, (clean_path, old_str, new_str) in enumerate(patches):
             st = file_states[clean_path]
             target_old = old_str.replace("\r\n", "\n") if st["nl_style"] in {"\r\n", "\n"} else old_str
             target_new = new_str.replace("\r\n", "\n") if st["nl_style"] in {"\r\n", "\n"} else new_str
@@ -1101,22 +1112,50 @@ async def gh_patch_files(
                     err_msg += " Hint: remove the 'N: ' line-number prefixes copied from gh_get_file_contents."
                 if st["nl_style"] == "mixed":
                     err_msg += " Hint: target file has mixed CRLF/LF line endings."
-                err_out: dict = {"isError": True, "error": err_msg}
+                item_err: dict = {"patch_index": patch_idx, "path": clean_path, "error": err_msg}
                 closest = _diagnose_patch_miss(buf, target_old)
                 if closest:
-                    err_out["closest_matches"] = closest
-                return err_out
+                    item_err["closest_matches"] = closest
+                patch_errors.append(item_err)
+                continue
             if count > 1:
-                return {
-                    "isError": True,
-                    "error": (
-                        f"Ambiguous patch target in '{clean_path}': matched {count} locations. "
-                        "Include more surrounding context lines so old_string matches exactly once."
-                    ),
-                    "match_locations": _locate_patch_matches(buf, target_old),
-                }
+                patch_errors.append(
+                    {
+                        "patch_index": patch_idx,
+                        "path": clean_path,
+                        "error": (
+                            f"Ambiguous patch target in '{clean_path}': matched {count} locations. "
+                            "Include more surrounding context lines so old_string matches exactly once."
+                        ),
+                        "match_locations": _locate_patch_matches(buf, target_old),
+                    }
+                )
+                continue
             st["work_text"] = buf.replace(target_old, target_new, 1)
             st["edits"] += 1
+
+        if patch_errors:
+            first_err = patch_errors[0]
+            if len(patch_errors) == 1:
+                err_out: dict = {"isError": True, "error": first_err["error"]}
+                if "closest_matches" in first_err:
+                    err_out["closest_matches"] = first_err["closest_matches"]
+                if "match_locations" in first_err:
+                    err_out["match_locations"] = first_err["match_locations"]
+                return err_out
+            err_out = {
+                "isError": True,
+                "error": (
+                    f"{len(patch_errors)} patches failed validation on branch '{branch}' "
+                    f"(0 files modified). First error: {first_err['error']}"
+                ),
+                "patch_errors": patch_errors,
+            }
+            if "closest_matches" in first_err:
+                err_out["closest_matches"] = first_err["closest_matches"]
+            if "match_locations" in first_err:
+                err_out["match_locations"] = first_err["match_locations"]
+            return err_out
 
         final_files: list[tuple[str, str, str]] = []
         files_summary: list[dict] = []

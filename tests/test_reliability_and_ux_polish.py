@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -1474,3 +1475,89 @@ async def test_audit_remediation_url_guard_single_flight_stats_and_ledger_jobs(
         assert notes_web._firecrawl_burst_ledger.get_today_credits() == 5
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
+
+
+def test_diagnose_patch_miss_wide_snippet_and_first_mismatch_line() -> None:
+    """Fuzzy miss diagnostics should avoid 600-char truncation and pinpoint the first differing line."""
+    lines = [f"const item_{i:02d} = 'value_{i:02d}_padding_for_realistic_line_length';" for i in range(1, 36)]
+    buf = "\n".join(lines)
+    target_lines = list(lines[2:32])  # 30 lines (> 600 chars)
+    target_lines[10] = "const item_13 = 'WRONG_EXPECTED_VALUE';"
+    target = "\n".join(target_lines)
+
+    matches = github_personal._diagnose_patch_miss(buf, target)
+    assert matches
+    top = matches[0]
+    assert top["reason"] == "closest_fuzzy_match"
+    assert top["start_line"] == 3
+    assert top["end_line"] == 32
+    assert len(top["snippet"]) > 600
+    assert "32: const item_32" in top["snippet"]
+    assert top["first_mismatch_line"] == 13
+    assert "WRONG_EXPECTED_VALUE" in top["expected_line"]
+    assert "value_13_padding" in top["actual_line"]
+
+
+@pytest.mark.asyncio
+async def test_gh_patch_files_collects_multiple_patch_errors_atomically(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-file gh_patch_files should collect all validation failures in one response with 0 writes."""
+    monkeypatch.setenv("GITHUB_PAT", "ghp_test_token")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+
+    write_calls: list[str] = []
+    files = {
+        "a.py": "def alpha():\n    return 1\n",
+        "b.py": "def beta():\n    return 1\n\ndef gamma():\n    return 1\n",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            write_calls.append(f"{request.method} {request.url.path}")
+            return httpx.Response(500, json={"message": "unexpected write"})
+        path = request.url.path
+        if path == "/repos/alice/demo/git/ref/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "head_sha_1"}})
+        if path == "/repos/alice/demo/git/commits/head_sha_1":
+            return httpx.Response(200, json={"tree": {"sha": "tree_sha_1"}})
+        if path == "/repos/alice/demo/git/trees/tree_sha_1":
+            return httpx.Response(
+                200,
+                json={"tree": [{"path": k, "type": "blob", "mode": "100644"} for k in files]},
+            )
+        for name, content in files.items():
+            if path == f"/repos/alice/demo/contents/{name}":
+                encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+                return httpx.Response(200, json={"encoding": "base64", "content": encoded, "size": len(content)})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            res = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "main",
+                        "file_paths": ["a.py", "b.py"],
+                        "old_strings": ["def alpha():\n    return 999", "    return 1"],
+                        "new_strings": ["def alpha():\n    return 2", "    return 2"],
+                        "message": "multi fail",
+                    },
+                )
+            )
+            assert res["isError"] is True
+            assert "2 patches failed validation" in res["error"]
+            assert len(res["patch_errors"]) == 2
+            assert res["patch_errors"][0]["patch_index"] == 0
+            assert res["patch_errors"][0]["path"] == "a.py"
+            assert res["patch_errors"][0]["closest_matches"][0]["first_mismatch_line"] == 2
+            assert res["patch_errors"][1]["patch_index"] == 1
+            assert res["patch_errors"][1]["path"] == "b.py"
+            assert [loc["line"] for loc in res["patch_errors"][1]["match_locations"]] == [2, 5]
+            assert res["closest_matches"][0]["first_mismatch_line"] == 2
+            assert write_calls == []
+    finally:
+        github_personal.set_test_transport(None)
