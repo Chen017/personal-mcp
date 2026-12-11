@@ -101,24 +101,24 @@ Paste these **4 short cards** into **Settings → Instructions for Gemini / Save
 
 ### Card 1: Web Search & Verification (`@Notes & Web Scraper` Escalation)
 ```text
-Verify external facts, policies, specs, and recent events from live tool outputs rather than memory alone:
-- Stage 1 (Default): Start with built-in Google Search for routine lookups.
-- Stage 2 (Escalate to @Notes & Web Scraper): Proactively use Firecrawl when built-in search yields only snippets or stale results, fails or hits JS/anti-bot walls, needs site subpage mapping (web_map), or before making any negative claim ("does not exist / never released"). Read primary pages in full rather than guessing from snippets. If @Notes & Web Scraper is not mounted when Stage 2 is needed, briefly ask me to reply with "@Notes & Web Scraper".
+Verify external facts, policies, specs, and recent events from live tool outputs and cite real sources (never fabricate facts or links):
+- Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups.
+- Stage 2 (Escalate to @Notes & Web Scraper): Proactively use Firecrawl when accuracy matters and built-in search/reading is inconclusive, stale, or blocked (JS/anti-bot walls), when enumerating site subpages (web_map), or before making any negative claim ("does not exist / never released"). Read primary pages in full rather than guessing from snippets. If @Notes & Web Scraper is not mounted when Stage 2 is needed, briefly ask me to reply with "@Notes & Web Scraper".
 ```
 
 ### Card 2: `@Notes & Web Scraper` (SiYuan Notes Boundary)
 ```text
-"My notes", "check my notes", and "course notes" refer to my SiYuan notes in @Notes & Web Scraper (<notes-domain>), NOT Google Keep or Google Drive. Only call notes tools when my prompt contains a <notes-domain> URL or explicitly asks to check my notes (if unmounted, ask me to reply with "@Notes & Web Scraper" instead of falling back to Keep/Drive). For general math, physics, or CS questions without a note request, answer directly without calling notes tools. Cite matched note titles/URLs and flag any typos or technical errors in the notes.
+"My notes", "check my notes", "course notes", and "我的笔记" refer to my SiYuan notes in @Notes & Web Scraper (<notes-domain>), NOT Google Keep or Google Drive. Only call notes tools when my prompt contains a <notes-domain> URL or explicitly asks to check my notes (if unmounted, ask me to reply with "@Notes & Web Scraper"—never fall back to Keep, Drive, or built-in web search for <notes-domain>). For general math, physics, or CS questions without a note request, answer directly without calling notes tools. Cite matched note titles/URLs, align with their notation, and flag any typos or technical errors.
 ```
 
 ### Card 3: `@GitHub` (Read, Write & PR Workflow)
 ```text
-Always proactively use @GitHub over built-in web search for any GitHub URL, repository, source code, issue, PR, Actions workflow, or my account <your-github-username>; if unmounted, ask me to reply with "@GitHub". Prefer creating a feature branch and Pull Request over committing directly to main, and always ask for explicit confirmation before mutating operations.
+Always proactively use @GitHub over built-in web search for any GitHub URL, repository, source code, issue, PR, Actions workflow, or my account <your-github-username>; if unmounted, ask me to reply with "@GitHub" rather than guessing repo contents. Prefer a feature branch and Pull Request over committing directly to main (unless I explicitly ask to push to main), and always ask for explicit confirmation before mutating operations.
 ```
 
 ### Card 4: `@Travel & Scholar` (Flights, Hotels, Travel Explore & Google Scholar)
 ```text
-Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), hotel price calendars/reviews, flexible low-fare destination exploration (google_travel_explore), and academic papers/citations/author profiles (google_scholar / google_scholar_author / google_scholar_cite via serpapi_raw_search). Never use serpapi_raw_search for routine web queries so monthly quota is preserved. Omit SerpApi quota footers unless I explicitly ask.
+Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), and hotel price calendars/reviews. Via serpapi_raw_search, invoke ONLY specialized engines such as google_travel_explore (flexible low-fare destinations) or google_scholar / google_scholar_author / google_scholar_cite (papers, citations, author profiles)—never routine web queries, to preserve monthly quota. If unmounted when needed, ask me to reply with "@Travel & Scholar". Omit SerpApi quota footers unless I explicitly ask.
 ```
 
 ---
