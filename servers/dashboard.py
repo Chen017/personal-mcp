@@ -31,10 +31,12 @@ load_dotenv()
 _test_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "notes_web": None,
     "github": None,
+    "travel": None,
 }
 _test_mcp_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "notes_web": None,
     "github": None,
+    "travel": None,
 }
 _probe_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[int, httpx.AsyncClient]]] = (
     WeakKeyDictionary()
@@ -49,15 +51,19 @@ def set_test_probe_transports(
     *,
     notes_web: httpx.AsyncBaseTransport | None = None,
     github: httpx.AsyncBaseTransport | None = None,
+    travel: httpx.AsyncBaseTransport | None = None,
     notes_web_mcp: httpx.AsyncBaseTransport | None = None,
     github_mcp: httpx.AsyncBaseTransport | None = None,
+    travel_mcp: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Test hook to inject mock transports for internal and MCP handshake probes."""
     global _probe_snapshot_cache
     _test_probe_transports["notes_web"] = notes_web
     _test_probe_transports["github"] = github
+    _test_probe_transports["travel"] = travel
     _test_mcp_probe_transports["notes_web"] = notes_web_mcp
     _test_mcp_probe_transports["github"] = github_mcp
+    _test_mcp_probe_transports["travel"] = travel_mcp
     _probe_clients.clear()
     _probe_snapshot_cache = None
     _probe_in_flight.clear()
@@ -69,6 +75,10 @@ def _notes_status_url() -> str:
 
 def _github_status_url() -> str:
     return os.getenv("GITHUB_INTERNAL_STATUS_URL", "http://127.0.0.1:8102/internal/status").strip()
+
+
+def _travel_status_url() -> str:
+    return os.getenv("TRAVEL_INTERNAL_STATUS_URL", "http://127.0.0.1:8104/internal/status").strip()
 
 
 def _get_probe_client(name: str) -> httpx.AsyncClient:
@@ -197,7 +207,12 @@ def _is_allowed_public_host(host_only: str) -> bool:
 
 
 def _resolve_mcp_probe_target(service_name: str, request: Request) -> tuple[str, str]:
-    secret_env = "SECRET_PATH_NOTES" if service_name == "notes_web" else "SECRET_PATH_GITHUB"
+    service_targets = {
+        "notes_web": ("SECRET_PATH_NOTES", 8101),
+        "github": ("SECRET_PATH_GITHUB", 8102),
+        "travel": ("SECRET_PATH_TRAVEL", 8104),
+    }
+    secret_env, local_port = service_targets.get(service_name, ("SECRET_PATH_GITHUB", 8102))
     secret_path = os.getenv(secret_env, "").strip().strip("/")
     explicit_base = os.getenv("MCP_PUBLIC_BASE_URL", "").strip().rstrip("/")
 
@@ -209,7 +224,6 @@ def _resolve_mcp_probe_target(service_name: str, request: Request) -> tuple[str,
         if host_only and _is_allowed_public_host(host_only):
             return f"https://{host_header}/{secret_path}/mcp", "public"
 
-    local_port = 8101 if service_name == "notes_web" else 8102
     return f"http://127.0.0.1:{local_port}/mcp", "local"
 
 
@@ -294,12 +308,22 @@ def _has_test_transports() -> bool:
 async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[str, Any]:
     notes_mcp_url, notes_mode = _resolve_mcp_probe_target("notes_web", request)
     gh_mcp_url, gh_mode = _resolve_mcp_probe_target("github", request)
+    travel_mcp_url, travel_mode = _resolve_mcp_probe_target("travel", request)
 
-    notes_mcp_probe, gh_mcp_probe, notes_probe, gh_probe = await asyncio.gather(
+    (
+        notes_mcp_probe,
+        gh_mcp_probe,
+        travel_mcp_probe,
+        notes_probe,
+        gh_probe,
+        travel_probe,
+    ) = await asyncio.gather(
         _probe_mcp_endpoint("notes_web", notes_mcp_url, notes_mode),
         _probe_mcp_endpoint("github", gh_mcp_url, gh_mode),
+        _probe_mcp_endpoint("travel", travel_mcp_url, travel_mode),
         _probe_service("notes_web", _notes_status_url(), refresh=refresh_quota),
         _probe_service("github", _github_status_url(), refresh=refresh_quota),
+        _probe_service("travel", _travel_status_url(), refresh=refresh_quota),
     )
 
     siyuan = (
@@ -309,6 +333,11 @@ async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[
         notes_probe.get("firecrawl_pool")
         if isinstance(notes_probe.get("firecrawl_pool"), dict)
         else {"configured": False, "total_accounts": 0, "total_remaining_credits": 0, "accounts": []}
+    )
+    serpapi_account = (
+        travel_probe.get("serpapi_account")
+        if isinstance(travel_probe.get("serpapi_account"), dict)
+        else {"configured": False, "ok": False}
     )
 
     return {
@@ -332,6 +361,17 @@ async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[
                 "rate_limits": gh_probe.get("rate_limits") or {},
                 "error": gh_mcp_probe.get("error") or gh_probe.get("error", ""),
             },
+            "travel": {
+                "online": bool(travel_mcp_probe.get("online")),
+                "latency_ms": travel_mcp_probe.get("latency_ms"),
+                "probe_mode": travel_mcp_probe.get("mode", "local"),
+                "tools_count": travel_mcp_probe.get("tools_count", 0),
+                "uptime_seconds": travel_probe.get("uptime_seconds", 0),
+                "git_commit": travel_probe.get("git_commit", "unknown"),
+                "cache": travel_probe.get("cache") or {},
+                "serpapi_account": serpapi_account,
+                "error": travel_mcp_probe.get("error") or travel_probe.get("error", ""),
+            },
             "siyuan": siyuan,
         },
         "firecrawl_pool": firecrawl_pool,
@@ -342,7 +382,9 @@ async def _collect_probes(request: Request, *, refresh_quota: bool = False) -> d
     global _probe_snapshot_cache
     bypass_cache = refresh_quota or _has_test_transports()
     cache_key = (
-        f"{_resolve_mcp_probe_target('notes_web', request)[0]}|{_resolve_mcp_probe_target('github', request)[0]}"
+        f"{_resolve_mcp_probe_target('notes_web', request)[0]}|"
+        f"{_resolve_mcp_probe_target('github', request)[0]}|"
+        f"{_resolve_mcp_probe_target('travel', request)[0]}"
     )
     now_mono = time.monotonic()
 
@@ -646,8 +688,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       gap: 18px;
     }
 
-    .grid-3 { display: grid; grid-template-columns: 1fr; gap: 14px; }
-    @media (min-width: 768px) { .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .grid-probes { display: grid; grid-template-columns: 1fr; gap: 14px; }
+    @media (min-width: 768px) { .grid-probes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
     .grid-kpi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     @media (min-width: 1024px) { .grid-kpi { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
@@ -797,7 +839,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       #manualRefreshBtn { flex-shrink: 0; min-height: 36px; padding: 6px 14px; }
 
       main.container { padding-top: 16px; padding-bottom: calc(36px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
-      .grid-3, .grid-kpi, .grid-12 { gap: 10px; }
+      .grid-probes, .grid-kpi, .grid-12 { gap: 10px; }
       .apple-card, .apple-card-static { padding: 14px; border-radius: 16px; }
       .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
       .kpi-val { font-size: 24px; margin: 8px 0 6px; }
@@ -900,6 +942,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">全部服务</button>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="notes_web">Notes & Web</button>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="github">GitHub</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="travel">Travel</button>
         </div>
 
         <div class="segmented-track" id="rangeSeg" role="tablist" aria-label="时间范围">
@@ -918,7 +961,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <main class="container">
 
     <!-- Section 1: Probe Nodes -->
-    <section class="grid-3 stagger-in" style="animation-delay: 40ms;">
+    <section class="grid-probes stagger-in" style="animation-delay: 40ms;">
       <div class="apple-card">
         <div class="card-head">
           <div style="min-width:0;">
@@ -946,6 +989,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div><div class="muted">运行时长</div><div class="probe-val num" id="probeGhUp">--</div></div>
           <div><div class="muted">Core 配额</div><div class="probe-val num" id="probeGhCore">--</div></div>
           <div><div class="muted">Search 配额</div><div class="probe-val num" id="probeGhSearch">--</div></div>
+        </div>
+      </div>
+
+      <div class="apple-card">
+        <div class="card-head">
+          <div style="min-width:0;">
+            <h2 class="card-title truncate">Travel & SerpApi</h2>
+            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeTravelSub">127.0.0.1:8104 · --</div>
+          </div>
+          <span id="probeTravelBadge" class="badge badge-neutral">-- ms</span>
+        </div>
+        <div class="probe-meta">
+          <div><div class="muted">运行时长</div><div class="probe-val num" id="probeTravelUp">--</div></div>
+          <div><div class="muted">缓存命中</div><div class="probe-val num" id="probeTravelCache">--</div></div>
+          <div><div class="muted">月度余量</div><div class="probe-val num" id="probeTravelQuota">--</div></div>
         </div>
       </div>
 
@@ -1041,18 +1099,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
         <div style="padding-top:14px;margin-top:14px;border-top:1px solid var(--border);">
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:8px;">
-            <span class="muted" style="font-weight:500;">Token & 调用归属分布 (Notes / Firecrawl / GitHub)</span>
-            <span class="muted num" id="domainSummary">Firecrawl 0% · GitHub 0% · Notes 0%</span>
+            <span class="muted" style="font-weight:500;">Token & 调用归属分布 (Notes / Firecrawl / GitHub / Travel)</span>
+            <span class="muted num" id="domainSummary">Firecrawl 0% · GitHub 0% · Notes 0% · Travel 0%</span>
           </div>
           <div class="domain-bar">
             <div id="barFc" class="spring-smooth" style="width:0%;background:var(--chart-2);"></div>
             <div id="barGh" class="spring-smooth" style="width:0%;background:var(--chart-1);"></div>
             <div id="barNotes" class="spring-smooth" style="width:0%;background:var(--chart-3);"></div>
+            <div id="barTravel" class="spring-smooth" style="width:0%;background:var(--chart-4);"></div>
           </div>
           <div class="domain-legend">
             <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Web</span>
             <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub Personal</span>
             <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
+            <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & SerpApi</span>
           </div>
         </div>
       </div>
@@ -1089,7 +1149,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div style="display:flex;flex-direction:column;gap:12px;">
           <div class="card-head">
             <div>
-              <h2 class="card-title">GitHub 配额与缓存概览</h2>
+              <h2 class="card-title">GitHub / SerpApi 配额与缓存概览</h2>
               <p class="muted" style="margin:2px 0 0;font-size:12px;">API 速率剩余与本地缓存零额度节省情况</p>
             </div>
             <button id="refreshQuotaBtn2" class="btn-pill spring-fast" style="padding:4px 11px;">刷新状态</button>
@@ -1109,6 +1169,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="num" style="font-weight:600;" id="ghSearchText">-- / --</span>
             </div>
             <div class="progress-track"><div id="ghSearchBar" class="progress-fill" style="width:0%;background:var(--chart-3);"></div></div>
+          </div>
+
+          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
+              <span style="font-weight:600;">SerpApi 月度配额</span>
+              <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
+            </div>
+            <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
           </div>
         </div>
 
@@ -1450,7 +1518,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const probes = data.probes || {};
       const sy = probes.siyuan || {};
       const syOffline = Boolean(sy.configured) && !sy.ok;
-      const anyOffline = !probes.notes_web?.online || !probes.github?.online || syOffline;
+      const travel = probes.travel || {};
+      const travelAcc = travel.serpapi_account || {};
+      const anyOffline = !probes.notes_web?.online || !probes.github?.online || !travel.online || syOffline;
       const dot = document.getElementById('globalDot');
       const pulse = document.getElementById('globalPulse');
       const statusText = document.getElementById('globalStatusText');
@@ -1487,6 +1557,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('probeGhCore').textContent = rl.core ? `${rl.core.remaining ?? '--'} / ${rl.core.limit ?? '--'}` : '--';
       document.getElementById('probeGhSearch').textContent = rl.search ? `${rl.search.remaining ?? '--'} / ${rl.search.limit ?? '--'}` : '--';
 
+      const tCache = travel.cache || {};
+      const tMode = travel.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
+      const tTools = travel.tools_count ? `${travel.tools_count} 工具` : 'MCP';
+      document.getElementById('probeTravelSub').textContent = `${tMode} · ${tTools} · ${travel.git_commit || '--'}`;
+      const tb = document.getElementById('probeTravelBadge');
+      if (travel.online) {
+        tb.textContent = travelAcc.configured === false ? `${travel.latency_ms} ms · 未配置` : `${travel.latency_ms} ms`;
+        tb.title = travelAcc.configured === false ? '服务在线，但未配置 SERPAPI_API_KEY' : (travel.error || '完整 TCP+TLS+MCP 握手往返耗时');
+        tb.className = `badge ${travelAcc.configured === false ? 'badge-warn' : 'badge-ok'}`;
+      } else {
+        tb.textContent = '离线';
+        tb.title = travel.error || '服务不可达';
+        tb.className = 'badge badge-err';
+      }
+      document.getElementById('probeTravelUp').textContent = travel.online ? fmtUptime(travel.uptime_seconds) : '--';
+      document.getElementById('probeTravelCache').textContent = travel.online ? `${Math.round((tCache.hit_rate || 0) * 100)}%` : '--';
+      if (!travel.online) {
+        document.getElementById('probeTravelQuota').textContent = '--';
+      } else if (travelAcc.configured === false) {
+        document.getElementById('probeTravelQuota').textContent = '未配置';
+      } else if (travelAcc.ok && typeof travelAcc.total_searches_left === 'number') {
+        document.getElementById('probeTravelQuota').textContent = `${travelAcc.total_searches_left} / ${travelAcc.searches_per_month ?? '--'}`;
+      } else {
+        document.getElementById('probeTravelQuota').textContent = '--';
+      }
+
       const sb = document.getElementById('probeSyBadge');
       document.getElementById('probeSySub').textContent = `${sy.endpoint || '127.0.0.1:8081'} · 实时 RPC 探测`;
       if (!sy.configured) {
@@ -1517,6 +1613,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const searchLim = rl.search?.limit ?? 30;
       document.getElementById('ghSearchText').textContent = searchRem !== null ? `${searchRem} / ${searchLim}` : '--';
       document.getElementById('ghSearchBar').style.width = searchRem !== null && searchLim > 0 ? `${Math.round((searchRem / searchLim) * 100)}%` : '0%';
+
+      const serpLeft = typeof travelAcc.total_searches_left === 'number' ? travelAcc.total_searches_left : null;
+      const serpLim = typeof travelAcc.searches_per_month === 'number' && travelAcc.searches_per_month > 0 ? travelAcc.searches_per_month : null;
+      if (travelAcc.configured === false) {
+        document.getElementById('serpQuotaText').textContent = '未配置';
+        document.getElementById('serpQuotaBar').style.width = '0%';
+      } else if (serpLeft !== null && serpLim !== null) {
+        document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`;
+        document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
+      } else {
+        document.getElementById('serpQuotaText').textContent = '--';
+        document.getElementById('serpQuotaBar').style.width = '0%';
+      }
 
       document.getElementById('cacheEntries').textContent = notes.online ? `${nd.cache_entries ?? 0} 条` : '--';
       document.getElementById('cacheSavedTotal').textContent = notes.online ? `${nd.estimated_credits_saved ?? 0} cr` : '--';
@@ -1577,7 +1686,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
       document.getElementById('kpiCacheHits').textContent = `${kpis.cache_hits || 0} 次`;
       const cacheRateEl = document.getElementById('kpiCacheRate');
-      if (state.service !== 'github' && typeof kpis.web_cache_rate === 'number') {
+      if (state.service !== 'github' && state.service !== 'travel' && typeof kpis.web_cache_rate === 'number') {
         cacheRateEl.textContent = `Web ${kpis.web_cache_rate}%`;
         cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}%`;
       } else {
@@ -1590,10 +1699,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const fcP = dom.firecrawl_pct || 0;
       const ghP = dom.github_pct || 0;
       const ntP = dom.notes_pct || 0;
+      const trP = dom.travel_pct || 0;
       document.getElementById('barFc').style.width = fcP + '%';
       document.getElementById('barGh').style.width = ghP + '%';
       document.getElementById('barNotes').style.width = ntP + '%';
-      document.getElementById('domainSummary').textContent = `Firecrawl ${fcP}% · GitHub ${ghP}% · Notes ${ntP}%`;
+      document.getElementById('barTravel').style.width = trP + '%';
+      document.getElementById('domainSummary').textContent = `Firecrawl ${fcP}% · GitHub ${ghP}% · Notes ${ntP}% · Travel ${trP}%`;
 
       const tools = ov.top_tools || [];
       const toolEl = document.getElementById('toolList');
@@ -1603,7 +1714,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const maxC = Math.max(...tools.map(t => t.calls), 1);
         toolEl.innerHTML = tools.map(t => {
           const pct = Math.round((t.calls / maxC) * 100);
-          const col = t.domain === 'github' ? 'var(--chart-1)' : t.domain === 'notes' ? 'var(--chart-3)' : 'var(--chart-2)';
+          const col = t.domain === 'github' ? 'var(--chart-1)' : t.domain === 'notes' ? 'var(--chart-3)' : t.domain === 'travel' ? 'var(--chart-4)' : 'var(--chart-2)';
           return `
             <button type="button" class="tool-row-btn" data-tool="${esc(t.name)}" title="点击检索 ${esc(t.name)} 的活动日志">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:5px;">
@@ -1668,7 +1779,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const plotW = Math.max(1, W - pad.left - pad.right);
       const plotH = Math.max(1, H - pad.top - pad.bottom);
 
-      const accent = state.metric === 'calls' ? getCssVar('--chart-1')
+      const accent = state.metric === 'calls' ? (state.service === 'travel' ? getCssVar('--chart-4') : getCssVar('--chart-1'))
                    : state.metric === 'tokens' ? getCssVar('--chart-3')
                    : getCssVar('--chart-2');
       const borderCol = getCssVar('--border');
@@ -1835,7 +1946,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const label = ev.tool_name || ev.rpc_method;
       const expanded = state.expandedIds.has(ev.id) ? 'expanded' : '';
       const flashCls = isFlash ? 'new-flash' : '';
-      const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service;
+      const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service === 'travel' ? 'Travel' : ev.service;
       const localTime = ev.ts ? fmtLocalEventTime(ev.ts) : ev.time;
 
       return `
