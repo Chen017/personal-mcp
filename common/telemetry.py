@@ -326,9 +326,21 @@ class TelemetryStore:
                     SUM(CASE WHEN rpc_method = 'tools/call' AND is_bm25 = 1 THEN 1 ELSE 0 END) AS bm25_calls,
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_input_tokens ELSE 0 END) AS est_in_tokens,
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_output_tokens ELSE 0 END) AS est_out_tokens,
-                    SUM(firecrawl_credits) AS credits_used,
+                    SUM(
+                        CASE
+                            WHEN firecrawl_credits > 0 THEN firecrawl_credits
+                            WHEN domain = 'travel' AND rpc_method = 'tools/call' AND status IN ('ok', 'alert') AND cache_hit = 0 AND tool_name != '' AND tool_name != 'serpapi_check_account' THEN 1
+                            ELSE 0
+                        END
+                    ) AS credits_used,
                     SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits,
-                    SUM(CASE WHEN cache_hit = 1 AND domain = 'firecrawl' THEN (CASE WHEN tool_name = 'web_search' THEN 2 ELSE 1 END) ELSE 0 END) AS est_credits_saved
+                    SUM(
+                        CASE
+                            WHEN cache_hit = 1 AND domain = 'firecrawl' THEN (CASE WHEN tool_name = 'web_search' THEN 2 ELSE 1 END)
+                            WHEN cache_hit = 1 AND domain = 'travel' AND rpc_method = 'tools/call' AND tool_name != 'serpapi_check_account' THEN 1
+                            ELSE 0
+                        END
+                    ) AS est_credits_saved
                 FROM events
                 WHERE {where_sql}
                 """,
@@ -341,7 +353,13 @@ class TelemetryStore:
                     MIN(?, MAX(0, CAST((ts - ?) / ? AS INTEGER))) AS b_idx,
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN 1 ELSE 0 END) AS b_calls,
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_input_tokens + est_output_tokens ELSE 0 END) AS b_tokens,
-                    SUM(firecrawl_credits) AS b_credits
+                    SUM(
+                        CASE
+                            WHEN firecrawl_credits > 0 THEN firecrawl_credits
+                            WHEN domain = 'travel' AND rpc_method = 'tools/call' AND status IN ('ok', 'alert') AND cache_hit = 0 AND tool_name != '' AND tool_name != 'serpapi_check_account' THEN 1
+                            ELSE 0
+                        END
+                    ) AS b_credits
                 FROM events
                 WHERE {where_sql}
                 GROUP BY b_idx

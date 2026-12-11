@@ -41,7 +41,7 @@ All dashboard API paths use relative URLs (`./api/...`) from the capability root
 | `/apple-touch-icon.png`, `/apple-touch-icon-dark.png`, `/favicon.ico` | `GET` | Pure-Python rendered `180×180` full-bleed Apple Touch Icons (light/dark) and `32×32` `.ico` fallback (`Cache-Control: private, max-age=3600`). |
 | `/healthz` | `GET` | Lightweight process health check (`{"ok": true, "service": "dashboard"}`) used by `deploy.sh`. |
 | `/api/probes` | `GET` | Concurrent public MCP handshake & internal status/quota probes (8s TTL cache + in-flight coalescing; `?refresh=1` forces live refresh). |
-| `/api/overview` | `GET` | Query params: `range` (`1h`/`24h`/`7d`/`30d`), `service` (`all`/`notes_web`/`github`/`travel`), `include_probes` (`0` for fast SQL-only KPI/series switching, default `1`), `refresh_quota` (`1`). Returns `overview` (`kpis` with `tools/call`-scoped latencies/tokens and `web_cache_rate`, `series` with raw Unix `timestamps`, `domains`, `top_tools`). |
+| `/api/overview` | `GET` | Query params: `range` (`1h`/`24h`/`7d`/`30d`), `service` (`all`/`notes_web`/`github`/`travel`), `include_probes` (`0` for fast SQL-only KPI/series switching, default `1`), `refresh_quota` (`1`). Returns `overview` (`kpis` with `tools/call`-scoped latencies/tokens, combined Firecrawl + SerpApi `credits_used`/`est_credits_saved`, and `web_cache_rate`; `series` with raw Unix `timestamps` and combined `credits`; `domains`; `top_tools`). |
 | `/api/logs` | `GET` | Query params: `limit` (`1..100`, default `20`), `before_id`, `after_id` (skips `COUNT(*)`), `service`, `filter` (`all`/`call`/`error`), `q`. Supports 3s `after_id` live polling and `before_id` history pagination. |
 
 ---

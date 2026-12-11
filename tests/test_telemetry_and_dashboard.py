@@ -387,6 +387,16 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="probeTravelBadge"' in r_home.text
         assert 'id="serpQuotaBar"' in r_home.text
         assert 'id="barTravel"' in r_home.text
+        assert "API Credits" in r_home.text
+        assert "Firecrawl Credits" not in r_home.text
+        assert "All Systems Operational" not in r_home.text
+        assert "含 BM25 展开" not in r_home.text
+        assert "BM25 隐藏工具触发占比" not in r_home.text
+        assert "Token & 调用归属分布" not in r_home.text
+        assert "5 分钟缓存探测" not in r_home.text
+        assert "API 速率剩余与本地缓存零额度节省情况" not in r_home.text
+        assert "首屏展示最新 20 条" not in r_home.text
+        assert "probeNotesUp" not in r_home.text
         assert "backdrop-filter: blur(18px)" not in r_home.text.split(".toast-pill")[0]
         assert "AbortController" in r_home.text
         assert "listEl.getBoundingClientRect().top" in r_home.text
@@ -838,15 +848,47 @@ def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> 
         cache_hit=True,
         ts=now - 30,
     )
+    # serpapi_check_account hits /account.json (0 search quota cost)
+    store.record_event(
+        service="travel",
+        rpc_method="tools/call",
+        tool_name="serpapi_check_account",
+        status="ok",
+        latency_ms=40.0,
+        est_input_tokens=10,
+        est_output_tokens=100,
+        cache_hit=False,
+        ts=now - 10,
+    )
     ov = store.get_overview(range_key="1h", service="travel", now=now)
-    assert ov["kpis"]["calls"] == 2
+    assert ov["kpis"]["calls"] == 3
     assert ov["kpis"]["cache_hits"] == 1
-    assert ov["kpis"]["est_credits_saved"] == 0
-    assert ov["domains"]["calls"]["travel"] == 2
+    assert ov["kpis"]["credits_used"] == 1
+    assert ov["kpis"]["est_credits_saved"] == 1
+    assert sum(ov["series"]["credits"]) == 1
+    assert ov["domains"]["calls"]["travel"] == 3
     assert ov["domains"]["travel_pct"] == 100
     assert ov["domains"]["firecrawl_pct"] == 0
 
+    # Combined Firecrawl + SerpApi credits in 'all' overview
+    store.record_event(
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_scrape",
+        status="ok",
+        latency_ms=500.0,
+        est_input_tokens=40,
+        est_output_tokens=600,
+        firecrawl_credits=2.0,
+        cache_hit=False,
+        ts=now - 5,
+    )
+    ov_all = store.get_overview(range_key="1h", service="all", now=now)
+    assert ov_all["kpis"]["credits_used"] == 3
+    assert ov_all["kpis"]["est_credits_saved"] == 1
+    assert sum(ov_all["series"]["credits"]) == 3
+
     logs = store.get_logs(limit=10, service="travel")["items"]
-    assert len(logs) == 2
+    assert len(logs) == 3
     assert {item["domain"] for item in logs} == {"travel"}
     store.close()

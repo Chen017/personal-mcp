@@ -688,8 +688,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       gap: 18px;
     }
 
-    .grid-probes { display: grid; grid-template-columns: 1fr; gap: 14px; }
-    @media (min-width: 768px) { .grid-probes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .grid-probes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (min-width: 1024px) { .grid-probes { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; } }
+    .probe-card { padding: 12px 14px; border-radius: 16px; }
+    .probe-card .card-head { align-items: center; gap: 8px; }
+    .probe-card .card-title { font-size: 13px; }
 
     .grid-kpi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     @media (min-width: 1024px) { .grid-kpi { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
@@ -841,6 +844,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       main.container { padding-top: 16px; padding-bottom: calc(36px + env(safe-area-inset-bottom, 0px)); gap: 12px; }
       .grid-probes, .grid-kpi, .grid-12 { gap: 10px; }
       .apple-card, .apple-card-static { padding: 14px; border-radius: 16px; }
+      .probe-card { padding: 10px 12px; border-radius: 14px; }
       .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
       .kpi-val { font-size: 24px; margin: 8px 0 6px; }
       .kpi-foot { gap: 4px 8px; line-height: 1.35; }
@@ -924,15 +928,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div style="min-width:0;">
           <div class="title-row">
             <h1>Personal MCP</h1>
-            <span class="status-pill spring-fast">
-              <span class="dot-wrap">
-                <span id="globalPulse" class="dot-pulse"></span>
-                <span id="globalDot" class="dot-core"></span>
-              </span>
-              <span id="globalStatusText">探测中...</span>
+            <span id="globalStatusDot" class="dot-wrap" title="探测中...">
+              <span id="globalPulse" class="dot-pulse"></span>
+              <span id="globalDot" class="dot-core"></span>
             </span>
           </div>
-          <p class="subtitle truncate" id="hostLabel">实时探针与用量控制台</p>
+          <p class="subtitle truncate" id="hostLabel">最后探测 --</p>
         </div>
       </div>
 
@@ -962,63 +963,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- Section 1: Probe Nodes -->
     <section class="grid-probes stagger-in" style="animation-delay: 40ms;">
-      <div class="apple-card">
+      <div class="apple-card probe-card">
         <div class="card-head">
-          <div style="min-width:0;">
-            <h2 class="card-title truncate">Personal Notes Web</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeNotesSub">127.0.0.1:8101 · --</div>
-          </div>
+          <h2 class="card-title truncate">Personal Notes Web</h2>
           <span id="probeNotesBadge" class="badge badge-neutral">-- ms</span>
         </div>
-        <div class="probe-meta">
-          <div><div class="muted">运行时长</div><div class="probe-val num" id="probeNotesUp">--</div></div>
-          <div><div class="muted">缓存命中</div><div class="probe-val num" id="probeNotesCache">--</div></div>
-          <div><div class="muted">交互会话</div><div class="probe-val num" id="probeNotesInteract">--</div></div>
-        </div>
       </div>
 
-      <div class="apple-card">
+      <div class="apple-card probe-card">
         <div class="card-head">
-          <div style="min-width:0;">
-            <h2 class="card-title truncate">GitHub Personal</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeGhSub">127.0.0.1:8102 · --</div>
-          </div>
+          <h2 class="card-title truncate">GitHub Personal</h2>
           <span id="probeGhBadge" class="badge badge-neutral">-- ms</span>
         </div>
-        <div class="probe-meta">
-          <div><div class="muted">运行时长</div><div class="probe-val num" id="probeGhUp">--</div></div>
-          <div><div class="muted">Core 配额</div><div class="probe-val num" id="probeGhCore">--</div></div>
-          <div><div class="muted">Search 配额</div><div class="probe-val num" id="probeGhSearch">--</div></div>
-        </div>
       </div>
 
-      <div class="apple-card">
+      <div class="apple-card probe-card">
         <div class="card-head">
-          <div style="min-width:0;">
-            <h2 class="card-title truncate">Travel & SerpApi</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeTravelSub">127.0.0.1:8104 · --</div>
-          </div>
+          <h2 class="card-title truncate">Travel & SerpApi</h2>
           <span id="probeTravelBadge" class="badge badge-neutral">-- ms</span>
         </div>
-        <div class="probe-meta">
-          <div><div class="muted">运行时长</div><div class="probe-val num" id="probeTravelUp">--</div></div>
-          <div><div class="muted">缓存命中</div><div class="probe-val num" id="probeTravelCache">--</div></div>
-          <div><div class="muted">月度余量</div><div class="probe-val num" id="probeTravelQuota">--</div></div>
-        </div>
       </div>
 
-      <div class="apple-card">
+      <div class="apple-card probe-card">
         <div class="card-head">
-          <div style="min-width:0;">
-            <h2 class="card-title truncate">SiYuan Share 后端</h2>
-            <div class="muted mono truncate" style="font-size:12px;margin-top:2px;" id="probeSySub">127.0.0.1:8081 · 实时 RPC 探测</div>
-          </div>
+          <h2 class="card-title truncate">SiYuan Share 后端</h2>
           <span id="probeSyBadge" class="badge badge-neutral">--</span>
-        </div>
-        <div class="probe-meta">
-          <div><div class="muted">连通状态</div><div class="probe-val" id="probeSyState">--</div></div>
-          <div><div class="muted">公开笔记本</div><div class="probe-val num" id="probeSyShares">--</div></div>
-          <div><div class="muted">内部鉴权</div><div class="probe-val" id="probeSyAuth">--</div></div>
         </div>
       </div>
     </section>
@@ -1039,12 +1008,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">Firecrawl Credits</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">API Credits</span>
           <span id="kpiSavedBadge" class="badge badge-warn num">省 0</span>
         </div>
         <div class="kpi-val num" id="kpiCredits">0</div>
         <div class="kpi-foot">
-          <span id="kpiFcAccounts">剩余账号</span>
+          <span id="kpiFcAccounts">0 firecrawl账号剩余</span>
           <strong class="num" id="kpiFcRemaining">--</strong>
         </div>
       </div>
@@ -1079,7 +1048,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="card-head" style="flex-wrap:wrap;">
           <div>
             <h2 class="card-title">时间轴趋势与速率</h2>
-            <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 本地时间</p>
+            <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时</p>
           </div>
           <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
             <div class="segmented-thumb" id="metricThumb"></div>
@@ -1098,10 +1067,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div style="padding-top:14px;margin-top:14px;border-top:1px solid var(--border);">
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:8px;">
-            <span class="muted" style="font-weight:500;">Token & 调用归属分布 (Notes / Firecrawl / GitHub / Travel)</span>
-            <span class="muted num" id="domainSummary">Firecrawl 0% · GitHub 0% · Notes 0% · Travel 0%</span>
-          </div>
           <div class="domain-bar">
             <div id="barFc" class="spring-smooth" style="width:0%;background:var(--chart-2);"></div>
             <div id="barGh" class="spring-smooth" style="width:0%;background:var(--chart-1);"></div>
@@ -1117,17 +1082,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="apple-card-static col-4" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+      <div class="apple-card-static col-4" style="display:flex;flex-direction:column;gap:14px;">
         <div>
           <div class="card-head" style="margin-bottom:12px;">
             <h2 class="card-title">热门工具分布</h2>
-            <span class="muted" style="font-size:12px;">含 BM25 展开</span>
           </div>
           <div id="toolList" style="display:flex;flex-direction:column;gap:12px;"></div>
-        </div>
-        <div style="padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12px;">
-          <span class="muted">BM25 隐藏工具触发占比</span>
-          <strong class="num" id="bm25Share">0%</strong>
         </div>
       </div>
     </section>
@@ -1135,11 +1095,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <!-- Section 4: Key Pool + GitHub & Cache Overview -->
     <section class="grid-12 stagger-in" style="animation-delay: 220ms;">
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Firecrawl 多账号 Key 池</h2>
-            <p class="muted" style="margin:2px 0 0;font-size:12px;">5 分钟缓存探测 · 自动切号状态实时可见</p>
-          </div>
+        <div class="card-head" style="align-items:center;">
+          <h2 class="card-title">Firecrawl 多账号 Key 池</h2>
           <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新余额</button>
         </div>
         <div id="fcSlotsWrap" style="display:flex;flex-direction:column;gap:10px;"></div>
@@ -1147,11 +1104,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
         <div style="display:flex;flex-direction:column;gap:12px;">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">GitHub / SerpApi 配额与缓存概览</h2>
-              <p class="muted" style="margin:2px 0 0;font-size:12px;">API 速率剩余与本地缓存零额度节省情况</p>
-            </div>
+          <div class="card-head" style="align-items:center;">
+            <h2 class="card-title">GitHub / SerpApi 配额与缓存概览</h2>
             <button id="refreshQuotaBtn2" class="btn-pill spring-fast" style="padding:4px 11px;">刷新状态</button>
           </div>
 
@@ -1199,19 +1153,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- Section 5: Live Activity Log -->
     <section class="apple-card-static stagger-in" style="animation-delay: 280ms;">
-      <div class="card-head" style="flex-wrap:wrap;">
-        <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h2 class="card-title">实时活动日志</h2>
-            <button id="liveToggleBtn" class="btn-pill spring-fast" style="padding:2px 10px;font-size:12px;">
-              <span id="liveDot" style="width:7px;height:7px;border-radius:999px;background:var(--success);display:inline-block;"></span>
-              <span id="liveLabel">Live 3s</span>
-            </button>
-            <button id="pendingLogsBtn" class="badge badge-info spring-fast" style="display:none;border:0;cursor:pointer;padding:3px 10px;">
-              有新动态 · 点击查看
-            </button>
-          </div>
-          <p class="muted" style="margin:3px 0 0;font-size:12px;">首屏展示最新 20 条（DOM 上限 100 条），支持后端全量搜索与分页加载</p>
+      <div class="card-head" style="flex-wrap:wrap;align-items:center;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h2 class="card-title">实时活动日志</h2>
+          <button id="liveToggleBtn" class="btn-pill spring-fast" style="padding:2px 10px;font-size:12px;">
+            <span id="liveDot" style="width:7px;height:7px;border-radius:999px;background:var(--success);display:inline-block;"></span>
+            <span id="liveLabel">Live 3s</span>
+          </button>
+          <button id="pendingLogsBtn" class="badge badge-info spring-fast" style="display:none;border:0;cursor:pointer;padding:3px 10px;">
+            有新动态 · 点击查看
+          </button>
         </div>
 
         <div class="log-toolbar">
@@ -1439,23 +1390,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function updateHostLabel() {
       const el = document.getElementById('hostLabel');
       if (!state.probedAt) {
-        el.textContent = state.hostLabel ? `${state.hostLabel} · 实时探针与用量控制台` : '实时探针与用量控制台';
+        el.textContent = '最后探测 --';
         return;
       }
       const agoSec = Math.max(0, Math.round(Date.now() / 1000 - state.probedAt));
       const agoText = agoSec < 60 ? `${agoSec}s 前` : `${Math.floor(agoSec / 60)}m 前`;
-      el.textContent = `${state.hostLabel || ''} · 最后探测 ${fmtLocalClock(state.probedAt)} (${agoText})`;
+      el.textContent = `最后探测 ${fmtLocalClock(state.probedAt)} (${agoText})`;
     }
 
     function setProbeErrorState(errMsg) {
       const dot = document.getElementById('globalDot');
       const pulse = document.getElementById('globalPulse');
-      const statusText = document.getElementById('globalStatusText');
+      const statusWrap = document.getElementById('globalStatusDot');
       dot.style.background = 'var(--error)';
       pulse.style.background = 'var(--error)';
       pulse.style.display = 'none';
-      statusText.textContent = '探测异常';
-      statusText.title = errMsg || '探针接口不可达';
+      if (statusWrap) statusWrap.title = errMsg || '探测异常';
     }
 
     async function loadProbes(refreshQuota = false, triggerBtn = null) {
@@ -1523,44 +1473,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const anyOffline = !probes.notes_web?.online || !probes.github?.online || !travel.online || syOffline;
       const dot = document.getElementById('globalDot');
       const pulse = document.getElementById('globalPulse');
-      const statusText = document.getElementById('globalStatusText');
+      const statusWrap = document.getElementById('globalStatusDot');
       const tone = anyOffline ? 'var(--warning)' : 'var(--success)';
       dot.style.background = tone;
       pulse.style.background = tone;
       pulse.style.display = anyOffline ? 'none' : 'inline-flex';
-      statusText.textContent = anyOffline ? '部分节点离线' : 'All Systems Operational';
-      statusText.title = '';
+      if (statusWrap) statusWrap.title = anyOffline ? '部分节点离线' : '服务运行正常';
 
       const notes = probes.notes_web || {};
       const nd = notes.diagnostics || {};
-      const nMode = notes.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
-      const nTools = notes.tools_count ? `${notes.tools_count} 工具` : 'MCP';
-      document.getElementById('probeNotesSub').textContent = `${nMode} · ${nTools} · ${nd.git_commit || '--'}`;
       const nb = document.getElementById('probeNotesBadge');
       nb.textContent = notes.online ? `${notes.latency_ms} ms` : '离线';
       nb.title = notes.error || '完整 TCP+TLS+MCP 握手往返耗时';
       nb.className = `badge ${notes.online ? 'badge-ok' : 'badge-err'}`;
-      document.getElementById('probeNotesUp').textContent = notes.online ? fmtUptime(nd.uptime_seconds) : '--';
-      document.getElementById('probeNotesCache').textContent = notes.online ? `${Math.round((nd.cache_hit_rate || 0) * 100)}%` : '--';
-      document.getElementById('probeNotesInteract').textContent = notes.online ? `${nd.active_interact_sessions || 0} 活跃` : '--';
 
       const gh = probes.github || {};
       const rl = gh.rate_limits || {};
-      const gMode = gh.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
-      const gTools = gh.tools_count ? `${gh.tools_count} 工具` : 'MCP';
-      document.getElementById('probeGhSub').textContent = `${gMode} · ${gTools} · ${gh.git_commit || '--'}`;
       const gb = document.getElementById('probeGhBadge');
       gb.textContent = gh.online ? `${gh.latency_ms} ms` : '离线';
       gb.title = gh.error || '完整 TCP+TLS+MCP 握手往返耗时';
       gb.className = `badge ${gh.online ? 'badge-ok' : 'badge-err'}`;
-      document.getElementById('probeGhUp').textContent = gh.online ? fmtUptime(gh.uptime_seconds) : '--';
-      document.getElementById('probeGhCore').textContent = rl.core ? `${rl.core.remaining ?? '--'} / ${rl.core.limit ?? '--'}` : '--';
-      document.getElementById('probeGhSearch').textContent = rl.search ? `${rl.search.remaining ?? '--'} / ${rl.search.limit ?? '--'}` : '--';
 
-      const tCache = travel.cache || {};
-      const tMode = travel.probe_mode === 'public' ? '公网全链路' : '本机 MCP';
-      const tTools = travel.tools_count ? `${travel.tools_count} 工具` : 'MCP';
-      document.getElementById('probeTravelSub').textContent = `${tMode} · ${tTools} · ${travel.git_commit || '--'}`;
       const tb = document.getElementById('probeTravelBadge');
       if (travel.online) {
         tb.textContent = travelAcc.configured === false ? `${travel.latency_ms} ms · 未配置` : `${travel.latency_ms} ms`;
@@ -1571,38 +1504,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         tb.title = travel.error || '服务不可达';
         tb.className = 'badge badge-err';
       }
-      document.getElementById('probeTravelUp').textContent = travel.online ? fmtUptime(travel.uptime_seconds) : '--';
-      document.getElementById('probeTravelCache').textContent = travel.online ? `${Math.round((tCache.hit_rate || 0) * 100)}%` : '--';
-      if (!travel.online) {
-        document.getElementById('probeTravelQuota').textContent = '--';
-      } else if (travelAcc.configured === false) {
-        document.getElementById('probeTravelQuota').textContent = '未配置';
-      } else if (travelAcc.ok && typeof travelAcc.total_searches_left === 'number') {
-        document.getElementById('probeTravelQuota').textContent = `${travelAcc.total_searches_left} / ${travelAcc.searches_per_month ?? '--'}`;
-      } else {
-        document.getElementById('probeTravelQuota').textContent = '--';
-      }
 
       const sb = document.getElementById('probeSyBadge');
-      document.getElementById('probeSySub').textContent = `${sy.endpoint || '127.0.0.1:8081'} · 实时 RPC 探测`;
       if (!sy.configured) {
         sb.textContent = '未配置';
         sb.className = 'badge badge-neutral';
-        document.getElementById('probeSyState').textContent = '未接入';
-        document.getElementById('probeSyShares').textContent = '--';
-        document.getElementById('probeSyAuth').textContent = '--';
       } else {
         sb.textContent = sy.ok ? `${sy.latency_ms} ms` : '异常';
         sb.title = sy.error || '';
         sb.className = `badge ${sy.ok ? 'badge-ok' : 'badge-err'}`;
-        document.getElementById('probeSyState').textContent = sy.ok ? '健康' : '不可达';
-        document.getElementById('probeSyShares').textContent = sy.ok ? `${sy.share_count ?? 0} 本` : '--';
-        document.getElementById('probeSyAuth').textContent = '已隔离';
       }
 
       const fc = data.firecrawl_pool || {};
-      document.getElementById('kpiFcAccounts').textContent = `${fc.total_accounts || 0} 账号剩余`;
-      document.getElementById('kpiFcRemaining').textContent = fc.configured ? `${fc.total_remaining_credits ?? '--'} cr` : '未配置';
+      const serpLeft = typeof travelAcc.total_searches_left === 'number' ? travelAcc.total_searches_left : null;
+      const serpLim = typeof travelAcc.searches_per_month === 'number' && travelAcc.searches_per_month > 0 ? travelAcc.searches_per_month : null;
+      document.getElementById('kpiFcAccounts').textContent = `${fc.total_accounts || 0} firecrawl账号剩余`;
+      const fcRemText = fc.configured ? `${fc.total_remaining_credits ?? '--'} cr` : null;
+      const serpRemText = serpLeft !== null ? `${serpLeft} cr` : null;
+      if (fcRemText && serpRemText) {
+        document.getElementById('kpiFcRemaining').textContent = `${fcRemText} + ${serpRemText}`;
+      } else if (fcRemText) {
+        document.getElementById('kpiFcRemaining').textContent = fcRemText;
+      } else if (serpRemText) {
+        document.getElementById('kpiFcRemaining').textContent = serpRemText;
+      } else {
+        document.getElementById('kpiFcRemaining').textContent = '未配置';
+      }
 
       const coreRem = rl.core?.remaining ?? null;
       const coreLim = rl.core?.limit ?? 5000;
@@ -1614,8 +1541,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('ghSearchText').textContent = searchRem !== null ? `${searchRem} / ${searchLim}` : '--';
       document.getElementById('ghSearchBar').style.width = searchRem !== null && searchLim > 0 ? `${Math.round((searchRem / searchLim) * 100)}%` : '0%';
 
-      const serpLeft = typeof travelAcc.total_searches_left === 'number' ? travelAcc.total_searches_left : null;
-      const serpLim = typeof travelAcc.searches_per_month === 'number' && travelAcc.searches_per_month > 0 ? travelAcc.searches_per_month : null;
       if (travelAcc.configured === false) {
         document.getElementById('serpQuotaText').textContent = '未配置';
         document.getElementById('serpQuotaBar').style.width = '0%';
@@ -1693,8 +1618,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         cacheRateEl.textContent = `${kpis.cache_rate ?? 0}%`;
         cacheRateEl.title = '';
       }
-      document.getElementById('bm25Share').textContent = `${kpis.bm25_share ?? 0}%`;
-
       const dom = ov.domains || {};
       const fcP = dom.firecrawl_pct || 0;
       const ghP = dom.github_pct || 0;
@@ -1704,7 +1627,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('barGh').style.width = ghP + '%';
       document.getElementById('barNotes').style.width = ntP + '%';
       document.getElementById('barTravel').style.width = trP + '%';
-      document.getElementById('domainSummary').textContent = `Firecrawl ${fcP}% · GitHub ${ghP}% · Notes ${ntP}% · Travel ${trP}%`;
 
       const tools = ov.top_tools || [];
       const toolEl = document.getElementById('toolList');
@@ -1731,7 +1653,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const rangeNames = { '1h': '过去 1 小时', '24h': '过去 24 小时', '7d': '过去 7 天', '30d': '过去 30 天' };
-      document.getElementById('chartSubtitle').textContent = `${rangeNames[state.range] || '过去 24 小时'} · 本地时间 · 悬停或触控查看数值`;
+      document.getElementById('chartSubtitle').textContent = rangeNames[state.range] || '过去 24 小时';
       scheduleDrawChart();
     }
 
