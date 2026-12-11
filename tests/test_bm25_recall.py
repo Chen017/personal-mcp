@@ -9,7 +9,7 @@ import httpx
 import pytest
 from fastmcp import Client
 
-from servers import github_personal, notes_web
+from servers import github_personal, notes_web, travel_serpapi
 
 
 def _extract_tool_names_from_search_output(result: Any) -> list[str]:
@@ -29,7 +29,7 @@ def _extract_tool_names_from_search_output(result: Any) -> list[str]:
         if candidate not in names:
             names.append(candidate)
     if not names:
-        for match in re.finditer(r"\b((?:notes|web|gh)_[a-z0-9_]+)\b", combined):
+        for match in re.finditer(r"\b((?:notes|web|gh|flights|hotels|serpapi)_[a-z0-9_]+)\b", combined):
             candidate = match.group(1)
             if candidate not in names:
                 names.append(candidate)
@@ -109,6 +109,30 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
         assert schema.get("type") == "object"
         assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
 
+    async with Client(travel_serpapi.mcp) as c3:
+        tools3 = await c3.list_tools()
+    names3 = [t.name for t in tools3]
+    assert len(names3) == 7, f"Expected 7 tools on Server 3, got {len(names3)}: {names3}"
+    assert set(names3) == {
+        "flights_search",
+        "flights_get_return_flights",
+        "flights_get_booking_options",
+        "hotels_search",
+        "hotels_get_property_details",
+        "search_tools",
+        "call_tool",
+    }
+    for tool in tools3:
+        schema = tool.input_schema
+        assert schema.get("type") == "object"
+        assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
+        if tool.name not in {"search_tools", "call_tool"}:
+            ann = tool.annotations
+            assert ann is not None
+            assert ann.read_only_hint is True
+            assert ann.destructive_hint is False
+            assert ann.open_world_hint is True
+
 
 @pytest.mark.asyncio
 async def test_bm25_english_recall_top3() -> None:
@@ -147,6 +171,21 @@ async def test_bm25_english_recall_top3() -> None:
             top3 = ranked[:3]
             assert any(t in top3 for t in expected_any), (
                 f"Server 2 BM25 failed for {query!r}: expected one of {expected_any} in top3, got {ranked}"
+            )
+
+    server3_queries = [
+        ("hotel price calendar cheapest dates daily rates", {"hotels_price_calendar"}),
+        ("hotel guest reviews feedback comments ratings", {"hotels_get_reviews"}),
+        ("serpapi raw search generic engine google maps", {"serpapi_raw_search"}),
+        ("serpapi account quota remaining searches usage", {"serpapi_check_account"}),
+    ]
+    async with Client(travel_serpapi.mcp) as c3:
+        for query, expected_any in server3_queries:
+            res = await c3.call_tool("search_tools", {"query": query})
+            ranked = _extract_tool_names_from_search_output(res)
+            top3 = ranked[:3]
+            assert any(t in top3 for t in expected_any), (
+                f"Server 3 BM25 failed for {query!r}: expected one of {expected_any} in top3, got {ranked}"
             )
 
 
