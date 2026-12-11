@@ -23,6 +23,7 @@ This guide documents repository layout, module ownership, architectural invarian
 │   └── systemd/
 │       ├── mcp-notes-web.service   # Systemd unit for servers.notes_web (:8101)
 │       ├── mcp-github.service      # Systemd unit for servers.github_personal (:8102)
+│       ├── mcp-travel.service      # Systemd unit for servers.travel_serpapi (:8104)
 │       └── mcp-dashboard.service   # Systemd unit for servers.dashboard (:8103)
 ├── docs/
 │   ├── 1PANEL.md                   # Production 1Panel + OpenResty + Cloudflare deployment guide
@@ -32,11 +33,13 @@ This guide documents repository layout, module ownership, architectural invarian
 ├── servers/
 │   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (5) + Firecrawl v2 (12)
 │   ├── github_personal.py          # Server 2: GitHub REST API wrapper (26)
-│   └── dashboard.py                # Server 3: Independent probe & analytics dashboard (:8103)
+│   ├── travel_serpapi.py           # Server 3: Travel & SerpApi Google Flights/Hotels wrapper (9)
+│   └── dashboard.py                # Server 4: Independent probe & analytics dashboard (:8103)
 ├── tests/
 │   ├── test_bm25_recall.py              # Tool counts, annotations, BM25 recall, mock integration & HTTP smoke
 │   ├── test_firecrawl_key_pool.py       # Multi-key sticky failover, cooldowns, and job affinity
 │   ├── test_reliability_and_ux_polish.py# Burst ledger, single-flight, quality guard, URL encoding & receipts
+│   ├── test_travel_serpapi.py           # Travel & SerpApi mock integration, validation, cache & single-flight
 │   ├── test_telemetry_and_dashboard.py  # SQLite WAL, token estimation, middleware, public probes & dashboard UI
 │   └── test_repo_hygiene.py             # Markdown link checks, LF enforcement, and PII/desensitization guard
 ├── AGENTS.md
@@ -58,6 +61,7 @@ This guide documents repository layout, module ownership, architectural invarian
 | :--- | :--- |
 | [servers/notes_web.py](../servers/notes_web.py) | Exposes 8 pinned/BM25 MCP tools over `:8101/mcp` plus `/internal/status` (Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
 | [servers/github_personal.py](../servers/github_personal.py) | Exposes 13 pinned/BM25 MCP tools over `:8102/mcp` plus `/internal/status` (uptime, git SHA, GitHub `core`/`search` rate limits). |
+| [servers/travel_serpapi.py](../servers/travel_serpapi.py) | Exposes 7 pinned/BM25 MCP tools (9 backend) over `:8104/mcp` plus `/internal/status` (uptime, git SHA, LRU cache stats, 300s cached SerpApi `/account.json` snapshot). |
 | [servers/dashboard.py](../servers/dashboard.py) | Independent Starlette UI & API server (`:8103`); executes fresh-connection public MCP `tools/list` handshake probes and serves SQLite metrics/logs. |
 | [common/guard.py](../common/guard.py) | ASGI `MCPTelemetryMiddleware`: tees request/response streams without buffering breakage, unwraps BM25 `call_tool`, isolates `X-MCP-Probe-Token`. |
 | [common/telemetry.py](../common/telemetry.py) | SQLite WAL store (`events`), CJK/ASCII token heuristics, `1h`/`24h`/`7d`/`30d` series aggregation, `after_id`/`before_id` log pagination, retention pruning. |
@@ -89,7 +93,7 @@ Gemini's pre-router evaluates App name, `instructions`, and exposed tool descrip
 
 ### 6. SQLite WAL Telemetry, Public End-to-End Probing & Zero-CDN UI
 - Telemetry writes and dashboard queries share one SQLite WAL file (`common/telemetry.py`) with automatic `90d` / `50,000`-row retention pruning.
-- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`8` / `13` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
+- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`8` / `13` / `7` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
 - Probe tokens are derived from `SECRET_PATH_DASHBOARD` (or `INTERNAL_PROBE_TOKEN`) so `NOTES_INTERNAL_TOKEN` never leaves localhost. See [DASHBOARD.md](DASHBOARD.md) and [DESIGN_SYSTEM.md](../DESIGN_SYSTEM.md) for full details.
 
 ### 7. Versioned Releases & SemVer Tag Contract
@@ -128,7 +132,7 @@ bash -n deploy/deploy.sh
 ## Security Checklist
 
 - Never commit `.env`, `.venv/`, or `data/*.db*`.
-- Keep `access_log off;` (Nginx/OpenResty) or `log_skip` (Caddy) on all three 64-hex capability endpoints so path tokens are never written to disk logs.
+- Keep `access_log off;` (Nginx/OpenResty) or `log_skip` (Caddy) on all four 64-hex capability endpoints so path tokens are never written to disk logs.
 - Keep `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow` on `/<SECRET_PATH_DASHBOARD>/`.
 - Keep `proxy_buffering off;` (Nginx/OpenResty) / `flush_interval -1` (Caddy) for Streamable HTTP streaming compatibility.
 - On the public SiYuan Share virtual host, reject or strip external `X-MCP-Internal-Token` headers.
