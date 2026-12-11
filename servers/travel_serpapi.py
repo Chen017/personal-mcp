@@ -161,7 +161,7 @@ def _resolve_hl(hl: str | None) -> str:
 
 def _build_server_instructions() -> str:
     return """
-Personal Travel & SerpApi MCP server (机票酒店比价 / Google Flights & Google Hotels 实时检索工具):
+Travel & Scholar SerpApi MCP server (机票酒店比价、弹性目的地探索与 Google Scholar 学术检索 / Google Flights, Google Hotels, Travel Explore & Google Scholar):
 Directly search live flights (one-way & round-trip with multi-airport IATA codes, cabin, stops, airline filters, price insights), fetch matching return flights, compare full-platform flight booking options across regions (`gl` such as `cn`/`hk`/`us`/`il` and `currency`), search hotels with live nightly/total rates and filters, and inspect full hotel property details with multi-OTA price comparisons.
 
 Key usage notes:
@@ -179,7 +179,7 @@ Key usage notes:
 SERVER_INSTRUCTIONS = _build_server_instructions()
 
 mcp = FastMCP(
-    name="Travel SerpApi",
+    name="Travel & Scholar",
     instructions=SERVER_INSTRUCTIONS,
     transforms=[
         BM25SearchTransform(

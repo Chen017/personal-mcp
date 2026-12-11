@@ -965,21 +965,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section class="grid-probes stagger-in" style="animation-delay: 40ms;">
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">Personal Notes Web</h2>
+          <h2 class="card-title truncate">Notes & Web Scraper</h2>
           <span id="probeNotesBadge" class="badge badge-neutral">-- ms</span>
         </div>
       </div>
 
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">GitHub Personal</h2>
+          <h2 class="card-title truncate">GitHub</h2>
           <span id="probeGhBadge" class="badge badge-neutral">-- ms</span>
         </div>
       </div>
 
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">Travel & SerpApi</h2>
+          <h2 class="card-title truncate">Travel & Scholar</h2>
           <span id="probeTravelBadge" class="badge badge-neutral">-- ms</span>
         </div>
       </div>
@@ -1075,9 +1075,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="domain-legend">
             <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Web</span>
-            <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub Personal</span>
+            <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub</span>
             <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
-            <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & SerpApi</span>
+            <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & Scholar</span>
           </div>
         </div>
       </div>

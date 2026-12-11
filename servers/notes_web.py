@@ -41,7 +41,7 @@ load_dotenv()
 
 
 def _notes_mcp_name() -> str:
-    return os.getenv("NOTES_MCP_NAME", "Personal Notes Web").strip() or "Personal Notes Web"
+    return os.getenv("NOTES_MCP_NAME", "Notes & Web Scraper").strip() or "Notes & Web Scraper"
 
 
 def _notes_site_domain() -> str:
@@ -62,9 +62,9 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
 2. Webpage, Blog & Remote PDF Reader ({blog_domain}, {notes_domain}, and any external website / 抓取网页、博客文章、解析远程PDF):
    Directly fetch, read, map, crawl, extract structured JSON, parse remote PDFs, and interact with webpages — including {blog_domain}, JS-rendered sites, documentation sites, and external PDFs.
    - `web_search` runs lightweight Firecrawl v2 snippet search (titles/URLs/snippets only, no auto-scraping, clamped to <= 10 results = 2 credits, repeat queries cached locally) for second-opinion verification, time-filtered lookups, and finding primary sources before selectively calling `web_scrape`.
-   - `web_scrape` and `web_scrape_pdf` cache full Markdown locally in memory (TTL ~30 min) and support `offset` pagination + `find_keyword` jumping at zero extra Firecrawl credits.
-   - Multi-page tools (`web_crawl`, `web_batch_scrape`, `web_extract_structured`) use soft confirmation thresholds (`confirm_large=True` to proceed on large batches).
-   - All Firecrawl `web_*` tools return a structured `credit_usage` object (`tool`, `credits_used`, `scope`, `precision`, `cached`, plus a server-computed `burst_summary` with `burst_seq`, `burst_total_credits`, and `burst_breakdown`) so you can report the exact server-counted credit total from the highest `burst_seq` call at the end of your reply.
+   - `web_scrape` and `web_scrape_pdf` cache full Markdown locally in memory (TTL ~30 min) and support `offset` pagination + `find_keyword` jumping at zero extra Firecrawl credits. If `web_scrape` returns `quality_warning`, retry once with `wait_for_ms=3000` or report the anti-bot/login wall honestly.
+   - Multi-page tools (`web_crawl`, `web_batch_scrape`, `web_extract_structured`) use soft confirmation thresholds (always confirm with the user before passing `confirm_large=True`); call `web_interact_stop` immediately after finishing any interactive browser session.
+   - Whenever any Firecrawl `web_*` tool is called in a turn (excluding `web_check_credit_usage`, 0 credits), append one concise summary line at the very end of the final response by reading `credit_usage.burst_summary` from the tool response with the HIGHEST `burst_seq` (copy `burst_total_credits`, `burst_breakdown`, and `today_credits_used`, prefixing `~` if `burst_estimated` is true, and briefly surfacing `notices` if non-empty). Omit this credit line when no Firecrawl `web_*` tool was called.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).

@@ -108,12 +108,13 @@ def _default_diff_chars() -> int:
 def _build_server_instructions() -> str:
     owner_label = _default_owner() or "the configured account"
     return f"""
-Personal GitHub & code repository MCP server for {owner_label} (个人代码仓库 / 我的仓库 / GitHub 仓库 / 项目与主题源码管理工具):
-Directly list personal repositories (public & private), inspect repository directory trees and source code files, search code with snippets, view commits/diffs/issues/PRs/reviews/releases/Actions & failure logs, download repository archives, patch or edit files, delete files, create branches, and submit Pull Requests (支持查看我的仓库、项目文件目录、主题源码、README、分支、提交记录、Issue、PR 与审稿意见、Actions 与失败日志、下载代码、局部补丁修改文件、删除文件与提 PR).
+GitHub & code repository MCP server (default account: {owner_label}; GitHub 公共仓库 / 我的仓库 / 源码阅读、Issue、PR、Actions 与代码修改工具):
+Directly list repositories (public & private), inspect repository directory trees and source code files (use `gh_get_file_contents(find_keyword=...)` on large files), search code with snippets, view commits/diffs/issues/PRs/reviews/releases/Actions & failure logs, download repository archives, patch or edit files, delete files, create branches, and submit Pull Requests.
 
-Ask for explicit user confirmation before calling write/mutating tools (all 7 write tools are directly exposed with destructiveHint=True and return a structured `change_receipt` with summary and direct links):
-- Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (single or multi-file atomic commit).
+Ask for explicit user confirmation before calling write/mutating tools (all 7 write tools are directly exposed with `destructiveHint=True`):
+- Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (pass short unique snippets without `N: ` line-number prefixes).
 - Use `gh_push_multiple_files` to create, update, or delete multiple files (`delete_paths`) in a single atomic commit.
+- Whenever any write tool succeeds (excluding `dry_run=True`), append one concise receipt line at the very end of the reply from its `change_receipt` field (`summary_line` and clickable `html_url`, plus `new_pr_url` or `compare_url` if present), and briefly mention `rate_limit_warning` if returned.
 For hidden read-only & download tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), GitHub Actions workflow runs and failed job logs (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
 - Code download & batch reading: generate zip/tarball download URL (`gh_get_archive_download_url`), fetch multiple files in a directory bundle (`gh_fetch_directory_bundle`).
@@ -123,7 +124,7 @@ For hidden read-only & download tools, always pass ENGLISH keywords to `search_t
 SERVER_INSTRUCTIONS = _build_server_instructions()
 
 mcp = FastMCP(
-    name="GitHub Personal",
+    name="GitHub",
     instructions=SERVER_INSTRUCTIONS,
     transforms=[
         BM25SearchTransform(
