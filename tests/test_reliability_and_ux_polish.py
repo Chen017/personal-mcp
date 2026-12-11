@@ -1704,3 +1704,80 @@ async def test_gh_patch_files_mixed_create_delete_and_include_diff(monkeypatch: 
             assert "+VERSION = 3" in res_diff["diff_preview"]
     finally:
         github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_notes_web_metadata_slimming_and_search_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-notes-web")
+    search_calls = 0
+
+    async def fc_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal search_calls
+        payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if request.method == "POST" and request.url.path == "/v2/scrape":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "creditsUsed": 1,
+                    "data": {
+                        "markdown": "A" * 1800 + "B" * 1800,
+                        "metadata": {
+                            "title": "Clean Title",
+                            "sourceURL": payload.get("url", ""),
+                            "ogImage": "https://cdn.example.com/huge-og.png",
+                            "twitterCard": "summary_large_image",
+                            "favicon": "https://example.com/favicon.ico",
+                            "viewport": "width=device-width, initial-scale=1",
+                        },
+                    },
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v2/search":
+            search_calls += 1
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "creditsUsed": 2,
+                    "data": [{"title": "Result 1", "url": "https://example.com/r1", "description": "Snippet"}],
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 1) First page keeps slimmed metadata (SEO noise dropped), offset>0 omits metadata
+            r_p1 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": "https://example.com/long-post", "max_chars": 1500},
+                )
+            )
+            assert r_p1["metadata"] == {"title": "Clean Title", "sourceURL": "https://example.com/long-post"}
+            assert r_p1["truncated"] is True
+
+            r_p2 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": "https://example.com/long-post", "offset": r_p1["next_offset"], "max_chars": 1500},
+                )
+            )
+            assert r_p2["cached"] is True
+            assert "metadata" not in r_p2
+
+            # 2) web_search deduplicates concurrent identical calls and warns on invalid country
+            s1, s2 = await asyncio.gather(
+                client.call_tool("web_search", {"query": "fastmcp test", "country": "China"}),
+                client.call_tool("web_search", {"query": "fastmcp test", "country": "China"}),
+            )
+            p_s1 = _parse_payload(s1)
+            p_s2 = _parse_payload(s2)
+            assert search_calls == 1
+            assert "warning" in p_s1 and "China" in p_s1["warning"]
+            assert sorted([p_s1["credit_usage"]["credits_used"], p_s2["credit_usage"]["credits_used"]]) == [0, 2]
+            assert any(p.get("deduped_in_flight") is True for p in (p_s1, p_s2))
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)
