@@ -87,11 +87,13 @@ if [ ! -f "$ENV_FILE" ]; then
     SECRET_NOTES="$(openssl rand -hex 32)"
     SECRET_GITHUB="$(openssl rand -hex 32)"
     SECRET_DASHBOARD="$(openssl rand -hex 32)"
+    SECRET_TRAVEL="$(openssl rand -hex 32)"
 
     sed -i "s|replace_with_same_64_hex_as_php_config|${INTERNAL_TOKEN}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_1|${SECRET_NOTES}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_2|${SECRET_GITHUB}|g" "$ENV_FILE"
     sed -i "s|replace_with_64_hex_chars_3|${SECRET_DASHBOARD}|g" "$ENV_FILE"
+    sed -i "s|replace_with_64_hex_chars_4|${SECRET_TRAVEL}|g" "$ENV_FILE"
 
     if [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -r /dev/tty ]; then
         printf "Enter your GitHub username (GITHUB_DEFAULT_OWNER, leave blank to fill later): " > /dev/tty
@@ -100,11 +102,14 @@ if [ ! -f "$ENV_FILE" ]; then
         IFS= read -r INPUT_FC < /dev/tty || true
         printf "Enter GITHUB_PAT (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_GH < /dev/tty || true
-        if [ -n "${INPUT_OWNER:-}" ] || [ -n "${INPUT_FC:-}" ] || [ -n "${INPUT_GH:-}" ]; then
+        printf "Enter SERPAPI_API_KEY (leave blank to fill later): " > /dev/tty
+        IFS= read -r INPUT_SERPAPI < /dev/tty || true
+        if [ -n "${INPUT_OWNER:-}" ] || [ -n "${INPUT_FC:-}" ] || [ -n "${INPUT_GH:-}" ] || [ -n "${INPUT_SERPAPI:-}" ]; then
             MCP_ENV_FILE="$ENV_FILE" \
             MCP_INPUT_OWNER="${INPUT_OWNER:-}" \
             MCP_INPUT_FC="${INPUT_FC:-}" \
             MCP_INPUT_GH="${INPUT_GH:-}" \
+            MCP_INPUT_SERPAPI="${INPUT_SERPAPI:-}" \
             "${INSTALL_DIR}/.venv/bin/python" -c '
 import os, pathlib
 p = pathlib.Path(os.environ["MCP_ENV_FILE"])
@@ -117,6 +122,8 @@ if os.environ.get("MCP_INPUT_FC"):
     updates["FIRECRAWL_API_KEY"] = os.environ["MCP_INPUT_FC"]
 if os.environ.get("MCP_INPUT_GH"):
     updates["GITHUB_PAT"] = os.environ["MCP_INPUT_GH"]
+if os.environ.get("MCP_INPUT_SERPAPI"):
+    updates["SERPAPI_API_KEY"] = os.environ["MCP_INPUT_SERPAPI"]
 out = []
 for ln in lines:
     k = ln.split("=", 1)[0] if "=" in ln and not ln.lstrip().startswith("#") else None
@@ -134,6 +141,11 @@ else
         printf "\nSECRET_PATH_DASHBOARD=%s\n" "$SECRET_DASHBOARD" >> "$ENV_FILE"
         echo "    Added missing SECRET_PATH_DASHBOARD to ${ENV_FILE}."
     fi
+    if ! grep -qE "^SECRET_PATH_TRAVEL=" "$ENV_FILE"; then
+        SECRET_TRAVEL="$(openssl rand -hex 32)"
+        printf "\nSECRET_PATH_TRAVEL=%s\n" "$SECRET_TRAVEL" >> "$ENV_FILE"
+        echo "    Added missing SECRET_PATH_TRAVEL to ${ENV_FILE}."
+    fi
     chmod 600 "$ENV_FILE"
 fi
 
@@ -141,7 +153,7 @@ run_as_user mkdir -p "${INSTALL_DIR}/data"
 run_as_user chmod 700 "${INSTALL_DIR}/data"
 
 echo "==> [5/6] Installing and starting systemd services..."
-for svc in mcp-notes-web.service mcp-github.service mcp-dashboard.service; do
+for svc in mcp-notes-web.service mcp-github.service mcp-travel.service mcp-dashboard.service; do
     SRC="${INSTALL_DIR}/deploy/systemd/${svc}"
     DST="/etc/systemd/system/${svc}"
     TMP_SVC="$(mktemp)"
@@ -151,8 +163,8 @@ for svc in mcp-notes-web.service mcp-github.service mcp-dashboard.service; do
 done
 
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable mcp-notes-web mcp-github mcp-dashboard
-$SUDO systemctl restart mcp-notes-web mcp-github mcp-dashboard
+$SUDO systemctl enable mcp-notes-web mcp-github mcp-travel mcp-dashboard
+$SUDO systemctl restart mcp-notes-web mcp-github mcp-travel mcp-dashboard
 
 get_env_val() {
     local key="$1"
@@ -195,6 +207,7 @@ check_endpoint() {
 
 check_endpoint "Personal Notes Web" 8101 "mcp-notes-web"
 check_endpoint "GitHub Personal" 8102 "mcp-github"
+check_endpoint "Travel SerpApi" 8104 "mcp-travel"
 
 check_dashboard() {
     local code="000"
@@ -215,6 +228,7 @@ check_dashboard
 
 SECRET_NOTES_VAL="$(get_env_val SECRET_PATH_NOTES)"
 SECRET_GITHUB_VAL="$(get_env_val SECRET_PATH_GITHUB)"
+SECRET_TRAVEL_VAL="$(get_env_val SECRET_PATH_TRAVEL)"
 FC_VAL="$(get_env_val FIRECRAWL_API_KEY)"
 FC_MULTI_VAL="$(get_env_val FIRECRAWL_API_KEYS)"
 GH_VAL="$(get_env_val GITHUB_PAT)"
@@ -225,7 +239,7 @@ echo "======================================================================"
 echo " Deployment succeeded! Summary & Next Steps:"
 echo "======================================================================"
 echo "1) Service status:"
-echo "   sudo systemctl status mcp-notes-web mcp-github mcp-dashboard"
+echo "   sudo systemctl status mcp-notes-web mcp-github mcp-travel mcp-dashboard"
 echo ""
 NEEDS_FC=0
 if [ -z "$FC_MULTI_VAL" ] && [[ "$FC_VAL" == *"xxxx"* || -z "$FC_VAL" ]]; then
@@ -234,7 +248,7 @@ fi
 if [ "$NEEDS_FC" = "1" ] || [[ "$GH_VAL" == *"xxxx"* || "$OWNER_VAL" == "your-github-username" ]]; then
     echo "2) IMPORTANT - Fill remaining placeholders in ${ENV_FILE}, then restart:"
     echo "   nano ${ENV_FILE}"
-    echo "   sudo systemctl restart mcp-notes-web mcp-github mcp-dashboard"
+    echo "   sudo systemctl restart mcp-notes-web mcp-github mcp-travel mcp-dashboard"
     echo ""
 fi
 SHOW_SECRETS=0
@@ -252,6 +266,7 @@ if [ "$SHOW_SECRETS" = "1" ]; then
     echo "4) Capability URLs (replace mcp.example.com with your domain):"
     echo "   - Personal Notes Web: https://mcp.example.com/${SECRET_NOTES_VAL}/mcp"
     echo "   - GitHub Personal:    https://mcp.example.com/${SECRET_GITHUB_VAL}/mcp"
+    echo "   - Travel SerpApi:     https://mcp.example.com/${SECRET_TRAVEL_VAL}/mcp"
     echo "   - Probe Dashboard:    https://mcp.example.com/${SECRET_DASHBOARD_VAL}/"
     echo ""
     if command -v caddy >/dev/null 2>&1; then
@@ -259,6 +274,7 @@ if [ "$SHOW_SECRETS" = "1" ]; then
         echo "----------------------------------------------------------------------"
         sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
             -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            -e "s|<SECRET_PATH_TRAVEL>|${SECRET_TRAVEL_VAL}|g" \
             -e "s|<SECRET_PATH_DASHBOARD>|${SECRET_DASHBOARD_VAL}|g" \
             "${INSTALL_DIR}/deploy/caddy/Caddyfile.example"
     elif command -v nginx >/dev/null 2>&1; then
@@ -266,6 +282,7 @@ if [ "$SHOW_SECRETS" = "1" ]; then
         echo "----------------------------------------------------------------------"
         sed -e "s|<SECRET_PATH_NOTES>|${SECRET_NOTES_VAL}|g" \
             -e "s|<SECRET_PATH_GITHUB>|${SECRET_GITHUB_VAL}|g" \
+            -e "s|<SECRET_PATH_TRAVEL>|${SECRET_TRAVEL_VAL}|g" \
             -e "s|<SECRET_PATH_DASHBOARD>|${SECRET_DASHBOARD_VAL}|g" \
             "${INSTALL_DIR}/deploy/nginx/mcp.example.com.conf"
     else
