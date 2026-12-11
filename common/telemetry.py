@@ -45,7 +45,9 @@ def estimate_tokens(text: str | None) -> int:
 
 
 def classify_domain(service: str, tool_name: str) -> str:
-    """Classify an MCP call into firecrawl, notes, github, or system."""
+    """Classify an MCP call into firecrawl, notes, github, travel, or system."""
+    if service == "travel" or tool_name.startswith(("flights_", "hotels_", "serpapi_")):
+        return "travel"
     if service == "github" or tool_name.startswith("gh_"):
         return "github"
     if tool_name.startswith("notes_"):
@@ -307,9 +309,9 @@ class TelemetryStore:
         start_ts = end_ts - window_sec
         bucket_sec = window_sec / bucket_count
 
-        where_clauses = ["ts >= ?", "ts <= ?", "service IN ('notes_web', 'github')"]
+        where_clauses = ["ts >= ?", "ts <= ?", "service IN ('notes_web', 'github', 'travel')"]
         params: list[Any] = [start_ts, end_ts]
-        if service in {"notes_web", "github"}:
+        if service in {"notes_web", "github", "travel"}:
             where_clauses.append("service = ?")
             params.append(service)
         where_sql = " AND ".join(where_clauses)
@@ -326,7 +328,7 @@ class TelemetryStore:
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_output_tokens ELSE 0 END) AS est_out_tokens,
                     SUM(firecrawl_credits) AS credits_used,
                     SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits,
-                    SUM(CASE WHEN cache_hit = 1 THEN (CASE WHEN tool_name = 'web_search' THEN 2 ELSE 1 END) ELSE 0 END) AS est_credits_saved
+                    SUM(CASE WHEN cache_hit = 1 AND domain = 'firecrawl' THEN (CASE WHEN tool_name = 'web_search' THEN 2 ELSE 1 END) ELSE 0 END) AS est_credits_saved
                 FROM events
                 WHERE {where_sql}
                 """,
@@ -422,8 +424,8 @@ class TelemetryStore:
         cache_hits = int(kpi_row["cache_hits"] or 0) if kpi_row else 0
         est_credits_saved = int(kpi_row["est_credits_saved"] or 0) if kpi_row else 0
 
-        domain_tokens: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0}
-        domain_calls: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0}
+        domain_tokens: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0, "travel": 0}
+        domain_calls: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0, "travel": 0}
         for dr in domain_rows:
             dom = str(dr["domain"] or "")
             if dom in domain_calls:
@@ -441,12 +443,22 @@ class TelemetryStore:
 
         dom_weight_total = sum(domain_tokens.values()) or sum(domain_calls.values())
         dom_source = domain_tokens if sum(domain_tokens.values()) > 0 else domain_calls
+        dom_keys = ("firecrawl", "github", "notes", "travel")
         if dom_weight_total > 0:
-            fc_pct = round(dom_source["firecrawl"] / dom_weight_total * 100)
-            gh_pct = round(dom_source["github"] / dom_weight_total * 100)
-            nt_pct = max(0, 100 - fc_pct - gh_pct)
+            exact = {k: (dom_source[k] / dom_weight_total) * 100.0 for k in dom_keys}
+            floors = {k: math.floor(exact[k]) for k in dom_keys}
+            rem = 100 - sum(floors.values())
+            by_frac = sorted(dom_keys, key=lambda k: (exact[k] - floors[k], dom_source[k]), reverse=True)
+            for k in by_frac[:rem]:
+                floors[k] += 1
+            fc_pct, gh_pct, nt_pct, tr_pct = (
+                floors["firecrawl"],
+                floors["github"],
+                floors["notes"],
+                floors["travel"],
+            )
         else:
-            fc_pct = gh_pct = nt_pct = 0
+            fc_pct = gh_pct = nt_pct = tr_pct = 0
 
         formatted_tools = [
             {
@@ -496,6 +508,7 @@ class TelemetryStore:
                 "firecrawl_pct": fc_pct,
                 "github_pct": gh_pct,
                 "notes_pct": nt_pct,
+                "travel_pct": tr_pct,
                 "calls": domain_calls,
                 "tokens": domain_tokens,
             },
@@ -514,10 +527,10 @@ class TelemetryStore:
         include_total: bool = True,
     ) -> dict[str, Any]:
         clamped_limit = max(1, min(int(limit), 100))
-        where_clauses: list[str] = ["e.service IN ('notes_web', 'github')"]
+        where_clauses: list[str] = ["e.service IN ('notes_web', 'github', 'travel')"]
         params: list[Any] = []
 
-        if service in {"notes_web", "github"}:
+        if service in {"notes_web", "github", "travel"}:
             where_clauses.append("e.service = ?")
             params.append(service)
 
@@ -569,7 +582,7 @@ class TelemetryStore:
                 else None
             )
             latest_row = self._conn.execute(
-                "SELECT MAX(id) AS max_id FROM events WHERE service IN ('notes_web', 'github')"
+                "SELECT MAX(id) AS max_id FROM events WHERE service IN ('notes_web', 'github', 'travel')"
             ).fetchone()
 
         has_more = len(rows) > clamped_limit

@@ -6,7 +6,7 @@ Repository engineering contract for **Personal MCP Suite**.
 
 - **Branch**: `main`
 - **Runtime**: Python `>= 3.11`, managed with `uv` (`uv.lock` committed)
-- **Servers**: Three local HTTP services managed via `systemd` (`127.0.0.1:8101` `servers.notes_web`, `127.0.0.1:8102` `servers.github_personal`, `127.0.0.1:8103` `servers.dashboard`)
+- **Servers**: Four local HTTP services managed via `systemd` (`127.0.0.1:8101` `servers.notes_web`, `127.0.0.1:8102` `servers.github_personal`, `127.0.0.1:8104` `servers.travel_serpapi`, `127.0.0.1:8103` `servers.dashboard`)
 - **MCP Framework**: `fastmcp >= 3.4` (`stateless_http=True`, `BM25SearchTransform` Markdown output)
 - **Telemetry & Dashboard**: Shared SQLite WAL store (`common/telemetry.py`) + streaming-safe ASGI middleware (`common/guard.py`) + zero-CDN single-page Apple Motion UI (`servers/dashboard.py`)
 
@@ -20,7 +20,7 @@ Repository engineering contract for **Personal MCP Suite**.
 ## Root Structure
 
 - `common/` — shared utilities (`utils.py`), SQLite WAL telemetry (`telemetry.py`), ASGI telemetry middleware (`guard.py`)
-- `servers/` — FastMCP servers (`notes_web.py`, `github_personal.py`) and independent probe dashboard (`dashboard.py`)
+- `servers/` — FastMCP servers (`notes_web.py`, `github_personal.py`, `travel_serpapi.py`) and independent probe dashboard (`dashboard.py`)
 - `deploy/` — idempotent installer (`deploy.sh`), `systemd` unit files, `nginx` / `caddy` reverse proxy templates
 - `docs/` — [MAINTENANCE.md](docs/MAINTENANCE.md), [DASHBOARD.md](docs/DASHBOARD.md), [1PANEL.md](docs/1PANEL.md), [GEMINI_SETUP.md](docs/GEMINI_SETUP.md)
 - `tests/` — pytest unit, mock integration, ASGI HTTP smoke, dashboard/telemetry, and repository hygiene tests

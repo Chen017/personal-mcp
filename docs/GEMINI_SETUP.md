@@ -1,6 +1,6 @@
 # Gemini Setup & Usage Guide
 
-This guide walks through generating credentials, connecting both FastMCP servers to **Google Gemini (Web / iOS)**, and verifying end-to-end routing behavior.
+This guide walks through generating credentials, connecting all three FastMCP servers to **Google Gemini (Web / iOS)**, and verifying end-to-end routing behavior.
 
 ---
 
@@ -61,6 +61,11 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_NOTES}/mcp" \
 curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_GITHUB}/mcp" \
   -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gh_list_repos","arguments":{"limit":3}}}' | head -c 400; echo ""
+
+# 4) Verify Travel SerpApi (0-quota account check via BM25 call_tool)
+curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_TRAVEL}/mcp" \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"serpapi_check_account","arguments":{}}}}' | head -c 400; echo ""
 ```
 
 ---
@@ -76,16 +81,21 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_GITHUB}/mcp" \
    - **Name**: `GitHub Personal`
    - **MCP Server URL**: `https://mcp.example.com/<SECRET_PATH_GITHUB>/mcp`
    - **Authentication**: `No authentication`
-4. Open `https://gemini.google.com/devmode`, select each app, and click **Sync schema**:
+4. Add **App 3**:
+   - **Name**: `Travel SerpApi`
+   - **MCP Server URL**: `https://mcp.example.com/<SECRET_PATH_TRAVEL>/mcp`
+   - **Authentication**: `No authentication`
+5. Open `https://gemini.google.com/devmode`, select each app, and click **Sync schema**:
    - `Personal Notes Web` should list **8** tools (including `web_search`).
    - `GitHub Personal` should list **13** tools (with `destructiveHint=True` on all 7 write tools).
-5. **Prevent note-tool hijacking**: If you do not store study notes in Google Keep, consider disabling the built-in **Google Keep** extension under Connected Apps so prompts like `"Check my notes..."` are not diverted away from your MCP server. Toggle the custom apps off/on once and refresh the browser tab after syncing schemas.
+   - `Travel SerpApi` should list **7** tools (5 pinned flights/hotels tools + `search_tools` / `call_tool`).
+6. **Prevent note-tool hijacking**: If you do not store study notes in Google Keep, consider disabling the built-in **Google Keep** extension under Connected Apps so prompts like `"Check my notes..."` are not diverted away from your MCP server. Toggle the custom apps off/on once and refresh the browser tab after syncing schemas.
 
 ---
 
 ## 5. Saved Info Routing Cards (Instructions for Gemini)
 
-Paste these four cards into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>`, `<blog-domain>`, and `<your-github-username>` with your values):
+Paste these five cards into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>`, `<blog-domain>`, and `<your-github-username>` with your values):
 
 ### Card 1: `@Personal Notes Web` (Explicit Notes Trigger)
 ```text
@@ -110,6 +120,13 @@ Whenever you invoke any Firecrawl web_* tool from @Personal Notes Web in a turn 
 ### Card 4: Factual Verification & Anti-False-Negative Discipline
 ```text
 For questions involving public external facts, official regulations, application requirements, deadlines, statistics, product specs, time-sensitive events, or community opinions, do not rely solely on internal memory—verify them using actual tool outputs from the current session (built-in web search/reading first, escalating to @Personal Notes Web web_search/web_scrape when built-in search is inconclusive) and cite the real sources. Never fabricate facts, links, or tool outputs. Before concluding that something does not exist, was not released, or has no official record, perform a second-opinion verification via @Personal Notes Web (or briefly ask me to reply with "@Personal Notes Web" if not mounted); only state that no verified evidence was found after verification genuinely fails. This web-verification requirement does not apply when answering directly from @Personal Notes Web course notes (when explicitly requested), @GitHub Personal, or pure logic/math derivation.
+```
+
+---
+
+### Card 5: `@Travel SerpApi` (Live Flights, Hotels & Cross-Region Pricing)
+```text
+For live flight searches, round-trip fare comparisons, airline/OTA booking options, hotel availability, nightly price calendars, or hotel guest reviews, proactively invoke @Travel SerpApi (flights_search, flights_get_return_flights, flights_get_booking_options, hotels_search, hotels_get_property_details). Always pass explicit gl (e.g., cn, hk, us, il) and currency parameters when comparing cross-region prices. For hidden tools (hotels_price_calendar, hotels_get_reviews, serpapi_raw_search, serpapi_check_account), query search_tools with ENGLISH keywords and invoke via call_tool. Do not append SerpApi quota footers unless I explicitly ask to check my SerpApi quota.
 ```
 
 ---

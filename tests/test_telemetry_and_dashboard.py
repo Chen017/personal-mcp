@@ -40,6 +40,9 @@ def test_token_estimation_domain_and_redaction() -> None:
     assert classify_domain("github", "gh_list_repos") == "github"
     assert classify_domain("notes_web", "notes_read_document") == "notes"
     assert classify_domain("notes_web", "web_scrape") == "firecrawl"
+    assert classify_domain("travel", "flights_search") == "travel"
+    assert classify_domain("any", "hotels_price_calendar") == "travel"
+    assert classify_domain("any", "serpapi_raw_search") == "travel"
     assert classify_domain("dashboard", "other") == "system"
 
     preview = sanitize_args_preview({"api_key": "secret123", "token": "abc", "url": "https://example.com"})
@@ -267,6 +270,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
     monkeypatch.setenv("SECRET_PATH_DASHBOARD", "dash_secret_xyz")
     monkeypatch.setenv("SECRET_PATH_NOTES", "notes_secret_123")
     monkeypatch.setenv("SECRET_PATH_GITHUB", "gh_secret_456")
+    monkeypatch.setenv("SECRET_PATH_TRAVEL", "travel_secret_789")
     monkeypatch.delenv("INTERNAL_PROBE_TOKEN", raising=False)
     monkeypatch.setenv("NOTES_INTERNAL_TOKEN", "super-secret-notes-tok")
 
@@ -337,8 +341,26 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                 },
             }
         ),
+        travel=_MockProbe(
+            {
+                "ok": True,
+                "service": "travel",
+                "uptime_seconds": 120,
+                "git_commit": "abc1234",
+                "cache": {"entries": 3, "hits": 2, "misses": 3, "hit_rate": 0.4},
+                "serpapi_account": {
+                    "configured": True,
+                    "ok": True,
+                    "plan_name": "Free Plan",
+                    "searches_per_month": 250,
+                    "this_month_usage": 10,
+                    "total_searches_left": 240,
+                },
+            }
+        ),
         notes_web_mcp=_MockMCPHandshake(8, sse=True),
         github_mcp=_MockMCPHandshake(13, sse=False),
+        travel_mcp=_MockMCPHandshake(7, sse=False),
     )
 
     dash_app = dashboard.create_http_app()
@@ -361,6 +383,10 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert "matchMedia('(prefers-color-scheme: dark)')" in r_home.text
         assert 'id="themeBtn"' not in r_home.text
         assert 'id="manualRefreshBtn"' in r_home.text
+        assert 'data-val="travel"' in r_home.text
+        assert 'id="probeTravelBadge"' in r_home.text
+        assert 'id="serpQuotaBar"' in r_home.text
+        assert 'id="barTravel"' in r_home.text
         assert "backdrop-filter: blur(18px)" not in r_home.text.split(".toast-pill")[0]
         assert "AbortController" in r_home.text
         assert "listEl.getBoundingClientRect().top" in r_home.text
@@ -399,17 +425,24 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert ov_data["probes"]["github"]["online"] is True
         assert ov_data["probes"]["github"]["probe_mode"] == "public"
         assert ov_data["probes"]["github"]["tools_count"] == 13
+        assert ov_data["probes"]["travel"]["online"] is True
+        assert ov_data["probes"]["travel"]["probe_mode"] == "public"
+        assert ov_data["probes"]["travel"]["tools_count"] == 7
+        assert ov_data["probes"]["travel"]["serpapi_account"]["total_searches_left"] == 240
         assert ov_data["probes"]["siyuan"]["share_count"] == 3
 
         assert ("https://mcp.example.com/notes_secret_123/mcp", derived_tok) in seen_mcp_urls
         assert ("https://mcp.example.com/gh_secret_456/mcp", derived_tok) in seen_mcp_urls
+        assert ("https://mcp.example.com/travel_secret_789/mcp", derived_tok) in seen_mcp_urls
 
         # If MCP handshake fails even when internal status is up, node must report offline
         dashboard.set_test_probe_transports(
             notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
             github=_MockProbe({"ok": True, "rate_limits": {}}),
+            travel=_MockProbe({"ok": True, "serpapi_account": {"configured": False, "ok": False}}),
             notes_web_mcp=_MockMCPHandshake(8, fail=True),
             github_mcp=_MockMCPHandshake(13),
+            travel_mcp=_MockMCPHandshake(7),
         )
         r_fail = await client.get("/api/overview?range=24h&service=all", headers={"Host": "mcp.example.com"})
         assert r_fail.status_code == 200
@@ -426,8 +459,10 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         dashboard.set_test_probe_transports(
             notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
             github=_MockProbe({"ok": True, "rate_limits": {}}),
+            travel=_MockProbe({"ok": True, "serpapi_account": {"configured": False, "ok": False}}),
             notes_web_mcp=_MockMCPHandshake(8, sse=True),
             github_mcp=_MockMCPHandshake(13),
+            travel_mcp=_MockMCPHandshake(7),
         )
         r_probes = await client.get("/api/probes", headers={"Host": "mcp.example.com"})
         assert r_probes.status_code == 200
@@ -775,3 +810,43 @@ async def test_dashboard_adaptive_icons_light_and_dark() -> None:
         assert "image/x-icon" in (r_ico.headers.get("content-type") or "")
         assert r_ico.headers.get("cache-control") == "private, max-age=3600"
         assert r_ico.content.startswith(b"\x00\x00\x01\x00\x01\x00")
+
+
+def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> None:
+    store = TelemetryStore(isolated_telemetry)
+    now = time.time()
+    store.record_event(
+        service="travel",
+        rpc_method="tools/call",
+        tool_name="flights_search",
+        status="ok",
+        latency_ms=320.0,
+        est_input_tokens=60,
+        est_output_tokens=940,
+        cache_hit=False,
+        ts=now - 60,
+    )
+    store.record_event(
+        service="travel",
+        rpc_method="tools/call",
+        tool_name="hotels_price_calendar",
+        is_bm25=True,
+        status="ok",
+        latency_ms=8.0,
+        est_input_tokens=30,
+        est_output_tokens=470,
+        cache_hit=True,
+        ts=now - 30,
+    )
+    ov = store.get_overview(range_key="1h", service="travel", now=now)
+    assert ov["kpis"]["calls"] == 2
+    assert ov["kpis"]["cache_hits"] == 1
+    assert ov["kpis"]["est_credits_saved"] == 0
+    assert ov["domains"]["calls"]["travel"] == 2
+    assert ov["domains"]["travel_pct"] == 100
+    assert ov["domains"]["firecrawl_pct"] == 0
+
+    logs = store.get_logs(limit=10, service="travel")["items"]
+    assert len(logs) == 2
+    assert {item["domain"] for item in logs} == {"travel"}
+    store.close()

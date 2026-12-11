@@ -1,0 +1,738 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from fastmcp import Client
+
+from common.telemetry import get_telemetry_store, reset_telemetry_stores
+from servers import travel_serpapi
+
+
+@pytest.fixture(autouse=True)
+def isolated_travel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_file = tmp_path / "telemetry.db"
+    monkeypatch.setenv("TELEMETRY_DB_PATH", str(db_file))
+    monkeypatch.setenv("SERPAPI_API_KEY", "test_serpapi_secret_key_12345")
+    monkeypatch.setenv("SERPAPI_API_BASE_URL", "https://serpapi.com")
+    monkeypatch.setenv("TRAVEL_DEFAULT_CURRENCY", "CNY")
+    monkeypatch.setenv("TRAVEL_DEFAULT_GL", "cn")
+    monkeypatch.setenv("TRAVEL_DEFAULT_HL", "zh-cn")
+    monkeypatch.setenv("TRAVEL_CACHE_TTL_SECONDS", "1800")
+    monkeypatch.setenv("TRAVEL_CACHE_MAX_ENTRIES", "64")
+    reset_telemetry_stores()
+    travel_serpapi.set_test_transport(None)
+    yield
+    reset_telemetry_stores()
+    travel_serpapi.set_test_transport(None)
+
+
+def _parse_payload(result: Any) -> dict[str, Any]:
+    if getattr(result, "structured_content", None) is not None:
+        return dict(result.structured_content)
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        return data
+    for item in getattr(result, "content", []) or []:
+        txt = getattr(item, "text", None)
+        if isinstance(txt, str):
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                return parsed
+    raise AssertionError(f"Unexpected tool output: {result!r}")
+
+
+@pytest.mark.asyncio
+async def test_flights_search_return_and_booking_options() -> None:
+    captured_queries: list[dict[str, str]] = []
+
+    class _MockSerpTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured_queries.append(qs)
+            assert "no_cache" not in qs
+
+            if qs.get("booking_token") or qs.get("selected_flights_json"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "meta-book"},
+                        "selected_flights": [
+                            {
+                                "flights": [
+                                    {
+                                        "departure_airport": {
+                                            "id": "HKG",
+                                            "name": "Hong Kong",
+                                            "time": "2027-02-15 21:00",
+                                        },
+                                        "arrival_airport": {
+                                            "id": "TLV",
+                                            "name": "Tel Aviv",
+                                            "time": "2027-02-16 03:30",
+                                        },
+                                        "duration": 690,
+                                        "airline": "El Al",
+                                        "flight_number": "LY 76",
+                                        "airplane": "Boeing 787-9",
+                                        "travel_class": "Economy",
+                                        "legroom": "31 in",
+                                    }
+                                ],
+                                "total_duration": 690,
+                                "price": 5200,
+                            }
+                        ],
+                        "baggage_prices": {"together": ["1 free carry-on", "1st checked bag: ¥600"]},
+                        "booking_options": [
+                            {
+                                "together": {
+                                    "book_with": "El Al",
+                                    "airline": True,
+                                    "marketed_as": ["LY 76"],
+                                    "option_title": "Lite",
+                                    "price": 5200,
+                                    "local_prices": [{"currency": "HKD", "price": 5600}],
+                                    "baggage_prices": ["1 carry-on"],
+                                    "extensions": ["Paid seat selection", "No refund"],
+                                    "booking_request": {
+                                        "url": "https://www.google.com/travel/clk/f?u=123",
+                                        "post_data": "BASE64_HUGE_BLOB_" + ("A" * 2000),
+                                    },
+                                }
+                            },
+                            {
+                                "separate_tickets": True,
+                                "departing": {
+                                    "book_with": "Trip.com",
+                                    "airline": False,
+                                    "option_title": "Standard",
+                                    "price": 2600,
+                                    "booking_request": {"url": "https://trip.example/dep", "post_data": "SECRET_POST"},
+                                },
+                                "returning": {
+                                    "book_with": "Booking.com",
+                                    "airline": False,
+                                    "option_title": "Flex",
+                                    "price": 2750,
+                                    "booking_request": {
+                                        "url": "https://booking.example/ret",
+                                        "post_data": "SECRET_POST2",
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                )
+
+            if qs.get("departure_token"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "meta-ret"},
+                        "best_flights": [
+                            {
+                                "flights": [
+                                    {
+                                        "departure_airport": {
+                                            "id": "TLV",
+                                            "name": "Tel Aviv",
+                                            "time": "2027-06-20 22:00",
+                                        },
+                                        "arrival_airport": {
+                                            "id": "HKG",
+                                            "name": "Hong Kong",
+                                            "time": "2027-06-21 13:30",
+                                        },
+                                        "duration": 630,
+                                        "airline": "El Al",
+                                        "flight_number": "LY 75",
+                                        "airplane": "Boeing 787-9",
+                                        "travel_class": "Economy",
+                                        "legroom": "31 in",
+                                    }
+                                ],
+                                "total_duration": 630,
+                                "price": 5200,
+                                "booking_token": "bk_tok_final_1",
+                            }
+                        ],
+                        "other_flights": [],
+                    },
+                )
+
+            return httpx.Response(
+                200,
+                json={
+                    "search_metadata": {"id": "meta-1", "raw_html_file": "https://ignored"},
+                    "price_insights": {
+                        "lowest_price": 4980,
+                        "price_level": "typical",
+                        "typical_price_range": [4500, 6200],
+                        "price_history": [[1700000000, 5000]] * 50,
+                    },
+                    "best_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "name": "Hong Kong", "time": "2027-02-15 21:00"},
+                                    "arrival_airport": {"id": "TLV", "name": "Tel Aviv", "time": "2027-02-16 03:30"},
+                                    "duration": 690,
+                                    "airline": "El Al",
+                                    "airline_logo": "https://logo.ignored/ly.png",
+                                    "flight_number": "LY 76",
+                                    "airplane": "Boeing 787-9",
+                                    "travel_class": "Economy",
+                                    "legroom": "31 in",
+                                }
+                            ],
+                            "total_duration": 690,
+                            "price": 5200,
+                            "type": "Round trip",
+                            "departure_token": "dep_tok_1",
+                        }
+                    ],
+                    "other_flights": [],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_MockSerpTransport())
+
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. Round-trip search with filters & cross-region gl/currency
+        res1 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "hkg,szx",
+                    "destination": "tlv",
+                    "outbound_date": "2027-02-15",
+                    "return_date": "2027-06-20",
+                    "cabin": "business",
+                    "stops": "nonstop",
+                    "sort_by": "duration",
+                    "include_airlines": "LY,CX",
+                    "max_price": 12000,
+                    "currency": "HKD",
+                    "gl": "hk",
+                },
+            )
+        )
+        assert res1["cached"] is False
+        assert "search_metadata" not in res1
+        assert "total_searches_left" not in json.dumps(res1)
+        assert res1["best_flights"][0]["departure_token"] == "dep_tok_1"
+        assert "airline_logo" not in json.dumps(res1)
+        assert res1["price_insights"]["lowest_price"] == 4980
+        assert "price_history" not in res1["price_insights"]
+
+        q0 = captured_queries[0]
+        assert q0["engine"] == "google_flights"
+        assert q0["departure_id"] == "HKG,SZX"
+        assert q0["arrival_id"] == "TLV"
+        assert q0["type"] == "1"
+        assert q0["travel_class"] == "3"
+        assert q0["stops"] == "1"
+        assert q0["sort_by"] == "5"
+        assert q0["include_airlines"] == "LY,CX"
+        assert q0["currency"] == "HKD"
+        assert q0["gl"] == "hk"
+
+        # 2. Return flights step 2
+        res2 = _parse_payload(
+            await client.call_tool(
+                "flights_get_return_flights",
+                {
+                    "departure_token": "dep_tok_1",
+                    "origin": "HKG",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "return_date": "2027-06-20",
+                },
+            )
+        )
+        assert res2["best_flights"][0]["booking_token"] == "bk_tok_final_1"
+        assert captured_queries[1]["departure_token"] == "dep_tok_1"
+        assert captured_queries[1]["currency"] == "CNY"
+        assert captured_queries[1]["gl"] == "cn"
+
+        # 3. Booking options via booking_token (gl="il")
+        res3 = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {"booking_token": "bk_tok_final_1", "gl": "il", "currency": "ILS"},
+            )
+        )
+        raw_res3 = json.dumps(res3)
+        assert "BASE64_HUGE_BLOB" not in raw_res3
+        assert "post_data" not in raw_res3
+        assert res3["booking_options"][0]["together"]["book_with"] == "El Al"
+        assert res3["booking_options"][0]["together"]["booking_url"] == "https://www.google.com/travel/clk/f?u=123"
+        assert res3["booking_options"][1]["separate_tickets"] is True
+        assert res3["booking_options"][1]["departing"]["book_with"] == "Trip.com"
+        assert res3["booking_options"][1]["returning"]["book_with"] == "Booking.com"
+        assert captured_queries[2]["gl"] == "il"
+        assert captured_queries[2]["currency"] == "ILS"
+
+        # 4. Booking options via selected_flights
+        res4 = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "selected_flights": [
+                        {"departure_id": "HKG", "arrival_id": "TLV", "date": "2027-02-15", "flight_number": "LY 76"}
+                    ],
+                    "gl": "us",
+                    "currency": "USD",
+                },
+            )
+        )
+        assert res4["gl"] == "us"
+        assert "selected_flights_json" in captured_queries[3]
+        assert "LY 76" in captured_queries[3]["selected_flights_json"]
+
+
+@pytest.mark.asyncio
+async def test_hotels_search_details_calendar_reviews_raw_and_account() -> None:
+    captured: list[tuple[str, dict[str, str]]] = []
+
+    class _MockHotelsTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured.append((request.url.path, qs))
+
+            if request.url.path == "/account.json":
+                return httpx.Response(
+                    200,
+                    json={
+                        "plan_name": "Free Plan",
+                        "searches_per_month": 250,
+                        "this_month_usage": 42,
+                        "total_searches_left": 208,
+                        "account_rate_limit_per_hour": 100,
+                        "this_hour_searches": 5,
+                    },
+                )
+
+            eng = qs.get("engine")
+            if eng == "google_hotels" and qs.get("property_token"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Haifa Bay Hotel",
+                        "type": "hotel",
+                        "extracted_hotel_class": 4,
+                        "address": "123 Ben Gurion Ave, Haifa",
+                        "check_in_time": "15:00",
+                        "check_out_time": "11:00",
+                        "overall_rating": 4.6,
+                        "reviews": 1240,
+                        "amenities": ["Free Wi-Fi", "Breakfast", "Pool"],
+                        "nearby_places": [{"name": f"Place {i}"} for i in range(8)],
+                        "reviews_breakdown": [
+                            {
+                                "name": "Location",
+                                "description": "Location",
+                                "total_mentioned": 300,
+                                "positive": 270,
+                                "negative": 10,
+                                "neutral": 20,
+                                "category_token": "cat_loc_1",
+                            }
+                        ],
+                        "featured_prices": [
+                            {
+                                "source": "Official Site",
+                                "official": True,
+                                "rate_per_night": {"lowest": "¥880", "extracted_lowest": 880},
+                                "total_rate": {"lowest": "¥2,640", "extracted_lowest": 2640},
+                                "free_cancellation": True,
+                                "free_cancellation_until_date": "2027-02-12",
+                                "link": "https://hotel.example/book",
+                                "rooms": [
+                                    {"name": "Deluxe King", "num_guests": 2, "rate_per_night": {"lowest": "¥880"}}
+                                ],
+                            }
+                        ],
+                        "prices": [
+                            {
+                                "source": "Booking.com",
+                                "official": False,
+                                "rate_per_night": {"lowest": "¥910", "extracted_lowest": 910},
+                                "link": "https://booking.example/haifa",
+                            }
+                        ],
+                    },
+                )
+
+            if eng == "google_hotels":
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_information": {"total_results": 85},
+                        "properties": [
+                            {
+                                "name": "Haifa Bay Hotel",
+                                "type": "hotel",
+                                "extracted_hotel_class": 4,
+                                "rate_per_night": {"lowest": "¥880", "extracted_lowest": 880},
+                                "total_rate": {"lowest": "¥2,640", "extracted_lowest": 2640},
+                                "overall_rating": 4.6,
+                                "reviews": 1240,
+                                "amenities": ["Free cancellation", "Free breakfast", "Wi-Fi"],
+                                "nearby_places": [{"name": "Bahai Gardens"}],
+                                "property_token": "prop_haifa_1",
+                            }
+                        ],
+                        "non_matching_properties": [
+                            {"name": f"Extra Hotel {i}", "property_token": f"ex_{i}"} for i in range(9)
+                        ],
+                        "serpapi_pagination": {"next_page_token": "page_tok_2"},
+                    },
+                )
+
+            if eng == "google_hotels_price_calendar":
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {
+                                "date": f"2027-03-0{i}",
+                                "price": f"¥{p}",
+                                "extracted_price": p,
+                                "extracted_price_before_taxes": p - 80,
+                            }
+                            for i, p in enumerate([920, 780, 810, 690, 950, 740, 800], start=1)
+                        ]
+                    },
+                )
+
+            if eng == "google_hotels_reviews":
+                return httpx.Response(
+                    200,
+                    json={
+                        "reviews": [
+                            {
+                                "source": "Google",
+                                "rating": 5,
+                                "date": "2 weeks ago",
+                                "user": {"name": "Alice"},
+                                "snippet": "Clean rooms and great sea view.",
+                                "likes": 3,
+                            }
+                            for _ in range(5)
+                        ],
+                        "serpapi_pagination": {"next_page_token": "rev_page_2"},
+                        "sources": [{"name": "Google", "source_number": -1}],
+                    },
+                )
+
+            if eng == "google_maps":
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "drop-me"},
+                        "search_parameters": {"api_key": "never-expose"},
+                        "local_results": [{"title": "Technion Campus", "rating": 4.8, "desc": "X" * 1200}],
+                    },
+                )
+
+            return httpx.Response(404, json={"error": "not found"})
+
+    travel_serpapi.set_test_transport(_MockHotelsTransport())
+
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. hotels_search
+        hs = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {
+                    "query": "Haifa",
+                    "check_in_date": "2027-02-16",
+                    "check_out_date": "2027-02-19",
+                    "sort_by": "lowest_price",
+                    "min_rating": "4.5",
+                    "free_cancellation": True,
+                },
+            )
+        )
+        assert hs["query"]["nights"] == 3
+        assert hs["properties"][0]["property_token"] == "prop_haifa_1"
+        assert hs["properties"][0]["free_cancellation"] is True
+        assert hs["properties"][0]["breakfast_included"] is True
+        assert hs["non_matching_total"] == 9
+        assert len(hs["non_matching_properties"]) == 5
+        assert hs["next_page_token"] == "page_tok_2"
+        assert captured[0][1]["sort_by"] == "3"
+        assert captured[0][1]["rating"] == "9"
+        assert captured[0][1]["free_cancellation"] == "true"
+
+        # 2. hotels_get_property_details
+        hd = _parse_payload(
+            await client.call_tool(
+                "hotels_get_property_details",
+                {
+                    "property_token": "prop_haifa_1",
+                    "check_in_date": "2027-02-16",
+                    "check_out_date": "2027-02-19",
+                },
+            )
+        )
+        assert len(hd["nearby_places"]) == 5
+        assert hd["reviews_breakdown"][0]["category_token"] == "cat_loc_1"
+        assert hd["featured_prices"][0]["official"] is True
+        assert hd["prices"][0]["source"] == "Booking.com"
+
+        # 3. hotels_price_calendar via BM25 call_tool
+        cal = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "hotels_price_calendar",
+                    "arguments": {
+                        "property_token": "prop_haifa_1",
+                        "start_date": "2027-03-01",
+                        "end_date": "2027-03-07",
+                    },
+                },
+            )
+        )
+        assert cal["summary"]["min_price"] == 690
+        assert cal["summary"]["max_price"] == 950
+        assert len(cal["summary"]["cheapest_5_days"]) == 5
+        assert cal["summary"]["cheapest_5_days"][0]["date"] == "2027-03-04"
+
+        # 4. hotels_get_reviews via BM25 call_tool
+        revs = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "hotels_get_reviews",
+                    "arguments": {
+                        "property_token": "prop_haifa_1",
+                        "sort_by": "highest_score",
+                        "source_number": -1,
+                        "max_reviews": 3,
+                    },
+                },
+            )
+        )
+        assert revs["returned_count"] == 3
+        assert revs["next_page_token"] == "rev_page_2"
+
+        # 5. serpapi_raw_search via BM25 call_tool (ignores injected api_key & truncates)
+        raw_res = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {
+                        "engine": "google_maps",
+                        "params": {"q": "Technion", "api_key": "attacker_override_key"},
+                        "output": "md",
+                        "max_chars": 600,
+                    },
+                },
+            )
+        )
+        assert raw_res["truncated"] is True
+        assert "[TRUNCATED:" in raw_res["content"]
+        assert "search_metadata" not in raw_res["content"]
+        # Confirm server key was sent, not attacker_override_key
+        raw_qs = [qs for path, qs in captured if qs.get("engine") == "google_maps"][0]
+        assert raw_qs["api_key"] == "test_serpapi_secret_key_12345"
+
+        # 6. serpapi_check_account via BM25 call_tool
+        acc = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {"name": "serpapi_check_account", "arguments": {}},
+            )
+        )
+        assert acc["plan_name"] == "Free Plan"
+        assert acc["total_searches_left"] == 208
+        assert acc["local_cache"]["entries"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_validation_errors_and_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with Client(travel_serpapi.mcp) as client:
+        # Mutual exclusion: include_airlines & exclude_airlines
+        r1 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "HKG",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "include_airlines": "LY",
+                    "exclude_airlines": "CX",
+                },
+            )
+        )
+        assert r1["isError"] is True
+        assert "mutually exclusive" in r1["error"]
+
+        # Return date before outbound date
+        r2 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "HKG",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "return_date": "2027-02-10",
+                },
+            )
+        )
+        assert r2["isError"] is True
+
+        # Booking options: neither or both provided
+        r3 = _parse_payload(await client.call_tool("flights_get_booking_options", {}))
+        assert r3["isError"] is True
+        r4 = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {"booking_token": "tok", "selected_flights": [{"flight_number": "LY 76"}]},
+            )
+        )
+        assert r4["isError"] is True
+
+        # Hotels check_out_date <= check_in_date
+        r5 = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {"query": "Tokyo", "check_in_date": "2027-02-15", "check_out_date": "2027-02-15"},
+            )
+        )
+        assert r5["isError"] is True
+
+        # Missing API key
+        monkeypatch.setenv("SERPAPI_API_KEY", "")
+        r6 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"},
+            )
+        )
+        assert r6["isError"] is True
+        assert "SERPAPI_API_KEY" in r6["error"]
+
+
+@pytest.mark.asyncio
+async def test_lru_cache_single_flight_and_internal_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    search_calls = 0
+    account_calls = 0
+    gate = asyncio.Event()
+
+    class _SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal search_calls, account_calls
+            if request.url.path == "/account.json":
+                account_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "plan_name": "Developer",
+                        "searches_per_month": 5000,
+                        "this_month_usage": 100,
+                        "total_searches_left": 4900,
+                    },
+                )
+            search_calls += 1
+            await gate.wait()
+            return httpx.Response(200, json={"best_flights": [], "other_flights": []})
+
+    travel_serpapi.set_test_transport(_SlowTransport())
+
+    async with Client(travel_serpapi.mcp) as client:
+        # Launch 2 identical concurrent requests -> single-flight deduplicates to 1 HTTP call
+        t1 = asyncio.create_task(
+            client.call_tool("flights_search", {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"})
+        )
+        t2 = asyncio.create_task(
+            client.call_tool("flights_search", {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"})
+        )
+        await asyncio.sleep(0.02)
+        gate.set()
+        p1, p2 = _parse_payload(await t1), _parse_payload(await t2)
+        assert search_calls == 1
+        assert {p1["cached"], p2["cached"]} == {False, True}
+
+        # 3rd identical request hits LRU cache (still 1 HTTP call)
+        p3 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"},
+            )
+        )
+        assert search_calls == 1
+        assert p3["cached"] is True
+
+    # Test /internal/status 300s cache + ?refresh=1 + Stateless HTTP /mcp smoke
+    monkeypatch.setenv("INTERNAL_PROBE_TOKEN", "probe-secret")
+    app = travel_serpapi.create_http_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8104",
+        ) as http_client:
+            s1 = await http_client.get("/internal/status")
+            assert s1.status_code == 200
+            d1 = s1.json()
+            assert d1["ok"] is True
+            assert d1["service"] == "travel"
+            assert d1["serpapi_account"]["total_searches_left"] == 4900
+            assert d1["cache"]["entries"] == 1
+            assert account_calls == 1
+
+            # Cached within 300s
+            s2 = await http_client.get("/internal/status")
+            assert s2.status_code == 200
+            assert account_calls == 1
+
+            # Force refresh
+            s3 = await http_client.get("/internal/status?refresh=1")
+            assert s3.status_code == 200
+            assert account_calls == 2
+
+            # Stateless HTTP MCP tools/list probe (bypassed from telemetry)
+            headers = {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            }
+            r_probe = await http_client.post(
+                "/mcp",
+                headers={**headers, "X-MCP-Probe-Token": "probe-secret"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            assert r_probe.status_code == 200
+
+            # Real MCP tools/call recorded with service="travel", domain="travel", cache_hit=True
+            r_call = await http_client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "flights_search",
+                        "arguments": {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"},
+                    },
+                },
+            )
+            assert r_call.status_code == 200
+
+    store = get_telemetry_store()
+    logs = store.get_logs(limit=10, service="travel")["items"]
+    assert len(logs) == 1
+    assert logs[0]["service"] == "travel"
+    assert logs[0]["domain"] == "travel"
+    assert logs[0]["tool_name"] == "flights_search"
+    assert logs[0]["cache_hit"] is True
