@@ -132,6 +132,13 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
             assert ann.read_only_hint is True
             assert ann.destructive_hint is False
             assert ann.open_world_hint is True
+            props = schema.get("properties") or {}
+            assert props, f"{tool.name} must declare parameter properties"
+            for pname, pspec in props.items():
+                desc = pspec.get("description") if isinstance(pspec, dict) else None
+                assert isinstance(desc, str) and desc.strip(), (
+                    f"{tool.name}.{pname} is missing a non-empty schema description"
+                )
 
 
 @pytest.mark.asyncio

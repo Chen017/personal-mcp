@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -226,7 +227,8 @@ async def test_flights_search_return_and_booking_options() -> None:
         assert res1["cached"] is False
         assert "search_metadata" not in res1
         assert "total_searches_left" not in json.dumps(res1)
-        assert res1["best_flights"][0]["departure_token"] == "dep_tok_1"
+        dep_handle = res1["best_flights"][0]["departure_token"]
+        assert dep_handle.startswith("dt_") and len(dep_handle) == 11
         assert "airline_logo" not in json.dumps(res1)
         assert res1["price_insights"]["lowest_price"] == 4980
         assert "price_history" not in res1["price_insights"]
@@ -243,29 +245,31 @@ async def test_flights_search_return_and_booking_options() -> None:
         assert q0["currency"] == "HKD"
         assert q0["gl"] == "hk"
 
-        # 2. Return flights step 2
+        # 2. Return flights step 2 using compact dt_ handle (auto-fills route/dates/cabin)
         res2 = _parse_payload(
             await client.call_tool(
                 "flights_get_return_flights",
                 {
-                    "departure_token": "dep_tok_1",
-                    "origin": "HKG",
-                    "destination": "TLV",
-                    "outbound_date": "2027-02-15",
-                    "return_date": "2027-06-20",
+                    "departure_token": dep_handle,
                 },
             )
         )
-        assert res2["best_flights"][0]["booking_token"] == "bk_tok_final_1"
+        bk_handle = res2["best_flights"][0]["booking_token"]
+        assert bk_handle.startswith("bt_") and len(bk_handle) == 11
         assert captured_queries[1]["departure_token"] == "dep_tok_1"
+        assert captured_queries[1]["departure_id"] == "HKG,SZX"
+        assert captured_queries[1]["arrival_id"] == "TLV"
+        assert captured_queries[1]["outbound_date"] == "2027-02-15"
+        assert captured_queries[1]["return_date"] == "2027-06-20"
+        assert captured_queries[1]["travel_class"] == "3"
         assert captured_queries[1]["currency"] == "CNY"
         assert captured_queries[1]["gl"] == "cn"
 
-        # 3. Booking options via booking_token (gl="il")
+        # 3. Booking options via compact bt_ handle (auto-injects departure_id/arrival_id/dates/type)
         res3 = _parse_payload(
             await client.call_tool(
                 "flights_get_booking_options",
-                {"booking_token": "bk_tok_final_1", "gl": "il", "currency": "ILS"},
+                {"booking_token": bk_handle, "gl": "il", "currency": "ILS"},
             )
         )
         raw_res3 = json.dumps(res3)
@@ -276,10 +280,18 @@ async def test_flights_search_return_and_booking_options() -> None:
         assert res3["booking_options"][1]["separate_tickets"] is True
         assert res3["booking_options"][1]["departing"]["book_with"] == "Trip.com"
         assert res3["booking_options"][1]["returning"]["book_with"] == "Booking.com"
-        assert captured_queries[2]["gl"] == "il"
-        assert captured_queries[2]["currency"] == "ILS"
+        q2 = captured_queries[2]
+        assert q2["booking_token"] == "bk_tok_final_1"
+        assert q2["departure_id"] == "HKG,SZX"
+        assert q2["arrival_id"] == "TLV"
+        assert q2["outbound_date"] == "2027-02-15"
+        assert q2["return_date"] == "2027-06-20"
+        assert q2["type"] == "1"
+        assert q2["travel_class"] == "3"
+        assert q2["gl"] == "il"
+        assert q2["currency"] == "ILS"
 
-        # 4. Booking options via selected_flights
+        # 4. Booking options via selected_flights (infers departure_id/arrival_id/outbound_date/type=2)
         res4 = _parse_payload(
             await client.call_tool(
                 "flights_get_booking_options",
@@ -293,8 +305,13 @@ async def test_flights_search_return_and_booking_options() -> None:
             )
         )
         assert res4["gl"] == "us"
-        assert "selected_flights_json" in captured_queries[3]
-        assert "LY 76" in captured_queries[3]["selected_flights_json"]
+        q3 = captured_queries[3]
+        assert "selected_flights_json" in q3
+        assert "LY 76" in q3["selected_flights_json"]
+        assert q3["departure_id"] == "HKG"
+        assert q3["arrival_id"] == "TLV"
+        assert q3["outbound_date"] == "2027-02-15"
+        assert q3["type"] == "2"
 
 
 @pytest.mark.asyncio
@@ -736,3 +753,212 @@ async def test_lru_cache_single_flight_and_internal_status(monkeypatch: pytest.M
     assert logs[0]["domain"] == "travel"
     assert logs[0]["tool_name"] == "flights_search"
     assert logs[0]["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_booking_token_base64_fallback_and_expired_handle() -> None:
+    captured_queries: list[dict[str, str]] = []
+
+    class _BookingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured_queries.append(qs)
+            return httpx.Response(
+                200,
+                json={
+                    "selected_flights": [],
+                    "baggage_prices": {"together": ["1 free carry-on"]},
+                    "booking_options": [],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_BookingTransport())
+
+    raw_oneway_payload = json.dumps([None, [[["SZX", "2027-03-10", "TLV", None, "HU", "7957"]]]])
+    raw_oneway_tok = base64.urlsafe_b64encode(raw_oneway_payload.encode("utf-8")).decode("ascii")
+
+    raw_rt_payload = json.dumps(
+        [
+            None,
+            [
+                [["HKG", "2027-02-15", "TLV", None, "LY", "76"]],
+                [["TLV", "2027-06-20", "HKG", None, "LY", "75"]],
+            ],
+        ]
+    )
+    raw_rt_tok = base64.urlsafe_b64encode(raw_rt_payload.encode("utf-8")).decode("ascii")
+
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. Raw Base64 one-way booking_token decoded automatically
+        r1 = _parse_payload(await client.call_tool("flights_get_booking_options", {"booking_token": raw_oneway_tok}))
+        assert "isError" not in r1
+        assert captured_queries[0]["booking_token"] == raw_oneway_tok
+        assert captured_queries[0]["departure_id"] == "SZX"
+        assert captured_queries[0]["arrival_id"] == "TLV"
+        assert captured_queries[0]["outbound_date"] == "2027-03-10"
+        assert captured_queries[0]["type"] == "2"
+
+        # 2. Raw Base64 round-trip booking_token decoded automatically
+        r2 = _parse_payload(await client.call_tool("flights_get_booking_options", {"booking_token": raw_rt_tok}))
+        assert "isError" not in r2
+        assert captured_queries[1]["departure_id"] == "HKG"
+        assert captured_queries[1]["arrival_id"] == "TLV"
+        assert captured_queries[1]["outbound_date"] == "2027-02-15"
+        assert captured_queries[1]["return_date"] == "2027-06-20"
+        assert captured_queries[1]["type"] == "1"
+
+        # 3. Expired/unknown compact handle returns a clear error instead of sending junk to SerpApi
+        r3 = _parse_payload(await client.call_tool("flights_get_booking_options", {"booking_token": "bt_deadbeef"}))
+        assert r3["isError"] is True
+        assert "expired" in r3["error"].lower() or "not found" in r3["error"].lower()
+        assert len(captured_queries) == 2
+
+
+@pytest.mark.asyncio
+async def test_no_results_not_error_and_response_slimming() -> None:
+    class _EdgeCaseTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            if qs.get("include_airlines") == "HU":
+                return httpx.Response(
+                    200,
+                    json={"error": "Google Flights hasn't returned any results for this query."},
+                )
+            if qs.get("engine") == "google_hotels":
+                return httpx.Response(
+                    200,
+                    json={"error": "Google Hotels hasn't returned any results for this query."},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "best_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "name": "HKG", "time": "2027-02-15 21:00"},
+                                    "arrival_airport": {"id": "TLV", "name": "TLV", "time": "2027-02-16 03:30"},
+                                    "duration": 690,
+                                    "airline": "El Al",
+                                    "flight_number": f"LY {i}",
+                                    "legroom": "31 in",
+                                    "extensions": [
+                                        "Average legroom (31 in)",
+                                        "Carbon emissions estimate: 620 kg",
+                                        "Wi-Fi for a fee",
+                                        "In-seat USB outlet",
+                                    ],
+                                }
+                            ],
+                            "total_duration": 690,
+                            "price": 5000 + i * 100,
+                            "booking_token": f"raw_bk_{i}",
+                        }
+                        for i in range(4)
+                    ],
+                    "other_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "name": "HKG", "time": "2027-02-15 10:00"},
+                                    "arrival_airport": {"id": "TLV", "name": "TLV", "time": "2027-02-15 22:00"},
+                                    "duration": 720,
+                                    "airline": "Other Air",
+                                    "flight_number": "OA 1",
+                                }
+                            ],
+                            "total_duration": 720,
+                            "price": None,
+                        },
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "name": "HKG", "time": "2027-02-15 11:00"},
+                                    "arrival_airport": {"id": "TLV", "name": "TLV", "time": "2027-02-15 23:00"},
+                                    "duration": 720,
+                                    "airline": "Other Air",
+                                    "flight_number": "OA 2",
+                                }
+                            ],
+                            "total_duration": 720,
+                            "price": 6100,
+                            "booking_token": "raw_bk_other",
+                        },
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_EdgeCaseTransport())
+
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. No-results flights query returns normal response (not isError)
+        r_empty_f = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "SZX",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "include_airlines": "HU",
+                },
+            )
+        )
+        assert "isError" not in r_empty_f
+        assert r_empty_f["no_results"] is True
+        assert r_empty_f["best_flights"] == []
+        assert r_empty_f["other_flights"] == []
+        assert "hasn't returned any results" in r_empty_f["message"]
+
+        # 2. No-results hotels query returns normal response (not isError)
+        r_empty_h = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {
+                    "query": "Nowhereville",
+                    "check_in_date": "2027-02-16",
+                    "check_out_date": "2027-02-19",
+                },
+            )
+        )
+        assert "isError" not in r_empty_h
+        assert r_empty_h["no_results"] is True
+        assert r_empty_h["properties"] == []
+
+        # 3. max_results truncation + include_unpriced=False filtering + redundant extensions stripped
+        r_slim = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "HKG",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "max_results": 3,
+                },
+            )
+        )
+        assert r_slim["returned_count"] == 3
+        assert r_slim["total_available"] == 5
+        assert r_slim["filtered_unpriced_count"] == 1
+        assert r_slim["truncated"] is True
+        exts = r_slim["best_flights"][0]["flights"][0]["extensions"]
+        assert "Wi-Fi for a fee" in exts
+        assert "In-seat USB outlet" in exts
+        assert not any("legroom" in e.lower() for e in exts)
+        assert not any("carbon emissions" in e.lower() for e in exts)
+
+        # 4. include_unpriced=True keeps null-price flights
+        r_all = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "HKG",
+                    "destination": "TLV",
+                    "outbound_date": "2027-02-15",
+                    "max_results": 10,
+                    "include_unpriced": True,
+                },
+            )
+        )
+        assert r_all.get("filtered_unpriced_count", 0) == 0
+        assert r_all["returned_count"] == 6
+        assert not r_all.get("truncated", False)
