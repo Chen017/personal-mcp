@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
+from pydantic import Field
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -645,9 +646,17 @@ async def _gh_fetch_job_log(owner: str, repo: str, job_id: int) -> tuple[str | N
 
 @mcp.tool(annotations={"title": "List GitHub Repositories", **READ_ANNOTATIONS})
 async def gh_list_repos(
-    owner: str = "",
-    visibility: Literal["all", "public", "private"] = "all",
-    limit: int = 30,
+    owner: Annotated[
+        str,
+        Field(
+            description="GitHub username or organization. Leave empty to list repositories of the authenticated owner."
+        ),
+    ] = "",
+    visibility: Annotated[
+        Literal["all", "public", "private"],
+        Field(description="Filter repositories by visibility: 'all', 'public', or 'private' (default 'all')."),
+    ] = "all",
+    limit: Annotated[int, Field(description="Maximum repositories to return (1-100, default 30).")] = 30,
 ) -> dict:
     """List personal repositories (owned public & private repos of the configured account) or any public GitHub user/org repositories (列出我的个人仓库、代码项目、主题仓库等，含私有仓库).
     Keywords: github list repos repositories projects private public personal.
@@ -710,11 +719,15 @@ async def gh_list_repos(
 
 @mcp.tool(annotations={"title": "Get Repository Tree", **READ_ANNOTATIONS})
 async def gh_get_repo_tree(
-    owner: str,
-    repo: str,
-    ref: str = "",
-    path_prefix: str = "",
-    max_entries: int = 200,
+    owner: Annotated[str, Field(description="Repository owner username or organization (e.g. 'octocat').")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix (e.g. 'my-repo').")],
+    ref: Annotated[
+        str, Field(description="Branch name, tag, or commit SHA. Defaults to the repository's default branch.")
+    ] = "",
+    path_prefix: Annotated[
+        str, Field(description="Optional directory prefix filter (e.g. 'servers' or 'src/utils').")
+    ] = "",
+    max_entries: Annotated[int, Field(description="Maximum file/directory entries returned (default 200).")] = 200,
 ) -> dict:
     """List files and directory structure of a code repository (查看我的仓库或任意 GitHub 仓库的目录结构和文件列表), automatically ignoring .git, node_modules, dist, and lockfiles.
     Keywords: github directory tree files structure browse folder list.
@@ -758,14 +771,21 @@ async def gh_get_repo_tree(
 
 @mcp.tool(annotations={"title": "Read File Contents", **READ_ANNOTATIONS})
 async def gh_get_file_contents(
-    owner: str,
-    repo: str,
-    path: str,
-    ref: str = "",
-    start_line: int = 1,
-    end_line: int | None = None,
-    find_keyword: str = "",
-    max_chars: int | None = None,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    path: Annotated[
+        str,
+        Field(description="Repository-relative file path without leading slash (e.g. 'servers/github_personal.py')."),
+    ],
+    ref: Annotated[
+        str, Field(description="Branch, tag, or commit SHA. Defaults to the repository's default branch.")
+    ] = "",
+    start_line: Annotated[int, Field(description="1-based starting line number for sliced reads (default 1).")] = 1,
+    end_line: Annotated[int | None, Field(description="Optional 1-based inclusive ending line number.")] = None,
+    find_keyword: Annotated[
+        str, Field(description="Optional case-insensitive keyword to jump directly to matching lines.")
+    ] = "",
+    max_chars: Annotated[int | None, Field(description="Optional character budget cap for the returned slice.")] = None,
 ) -> dict:
     """Read a source code file or README (or list a directory) in a personal or public code repository with line-range slicing, keyword jump, and character cap (读取仓库源码、配置文件或 README 内容，支持关键字定位与字符上限保护).
     Note: returned lines include display-only `N: ` prefixes — omit those line prefixes when calling gh_patch_files.
@@ -863,7 +883,18 @@ async def gh_get_file_contents(
 
 
 @mcp.tool(annotations={"title": "Search GitHub Code", **READ_ANNOTATIONS})
-async def gh_search_code(query: str, repo: str = "", limit: int = 15) -> dict:
+async def gh_search_code(
+    query: Annotated[
+        str, Field(description="GitHub code search query string (keywords, symbols, or path/language qualifiers).")
+    ],
+    repo: Annotated[
+        str,
+        Field(
+            description="Optional repo scope: 'owner/repo' or bare 'repo' (defaults to GITHUB_DEFAULT_OWNER when bare)."
+        ),
+    ] = "",
+    limit: Annotated[int, Field(description="Maximum code search matches to return (1-30, default 15).")] = 15,
+) -> dict:
     """Search source code across personal or public GitHub repositories with matching code snippets (在我的代码仓库或指定仓库中搜索源码、函数和关键词并返回代码片段; pass repo as 'owner/name').
     Keywords: github search code grep symbol function find snippet match.
     """
@@ -913,14 +944,24 @@ async def gh_search_code(query: str, repo: str = "", limit: int = 15) -> dict:
 
 @mcp.tool(annotations={"title": "Create or Update File (Write)", **WRITE_ANNOTATIONS})
 async def gh_create_or_update_file(
-    owner: str,
-    repo: str,
-    path: str,
-    content: str,
-    message: str,
-    branch: str,
-    sha: str = "",
-    allow_large_overwrite: bool = False,
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    path: Annotated[str, Field(description="Repository-relative file path without leading slash.")],
+    content: Annotated[str, Field(description="Complete UTF-8 text content to write to the file.")],
+    message: Annotated[str, Field(description="Git commit message describing the change.")],
+    branch: Annotated[str, Field(description="Target branch name to commit to (e.g. 'feat/my-change' or 'main').")],
+    sha: Annotated[
+        str,
+        Field(
+            description="Existing blob SHA for optimistic concurrency when updating; leave empty when creating a new file."
+        ),
+    ] = "",
+    allow_large_overwrite: Annotated[
+        bool,
+        Field(
+            description="Set true to override the safety guard when overwriting/shrinking files >= 20KB-50KB (default false)."
+        ),
+    ] = False,
 ) -> dict:
     """Create a new file or replace a small file in a GitHub repository branch.
     For modifying existing medium/large files, use gh_patch_files instead to avoid output truncation.
@@ -998,22 +1039,55 @@ async def gh_create_or_update_file(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
-@mcp.tool(annotations={"title": "Patch Existing Files in One Commit (Write)", **WRITE_ANNOTATIONS})
+@mcp.tool(annotations={"title": "Patch, Create, or Delete Files in One Commit (Write)", **WRITE_ANNOTATIONS})
 async def gh_patch_files(
-    owner: str,
-    repo: str,
-    branch: str,
-    file_paths: list[str],
-    old_strings: list[str],
-    new_strings: list[str],
-    message: str,
-    expected_head_sha: str = "",
-    dry_run: bool = False,
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    branch: Annotated[str, Field(description="Target branch name to commit to.")],
+    file_paths: Annotated[
+        list[str],
+        Field(
+            description="Parallel list of repository-relative file paths (no leading slash). Repeat a path to apply multiple sequential patches to that file; may be empty if delete_paths is provided."
+        ),
+    ],
+    old_strings: Annotated[
+        list[str],
+        Field(
+            description="Parallel list of exact unique text snippets to replace (without 'N: ' line prefixes). Pass empty string '' ONLY to create a brand-new file that does not yet exist on branch."
+        ),
+    ],
+    new_strings: Annotated[
+        list[str],
+        Field(
+            description="Parallel list of replacement text snippets (or full file content when old_strings[i] == '' for file creation)."
+        ),
+    ],
+    message: Annotated[str, Field(description="Git commit message for the atomic commit.")],
+    expected_head_sha: Annotated[
+        str, Field(description="Optional expected branch HEAD commit SHA for optimistic concurrency locking.")
+    ] = "",
+    dry_run: Annotated[
+        bool,
+        Field(description="Set true to validate and preview diff_preview without writing a commit (default false)."),
+    ] = False,
+    delete_paths: Annotated[
+        list[str] | None,
+        Field(
+            description="Optional list of existing repository-relative file paths to delete in the same atomic commit."
+        ),
+    ] = None,
+    include_diff: Annotated[
+        bool,
+        Field(
+            description="Whether to include diff_preview when dry_run=False (default false to save context tokens; dry_run=True always returns diff_preview)."
+        ),
+    ] = False,
 ) -> dict:
-    """Apply targeted search-and-replace patches to one or more existing files in a single atomic commit.
+    """Apply targeted search-and-replace patches, create new files (old_string=''), and/or delete files (delete_paths) in a single atomic commit.
     Prefer this tool over gh_create_or_update_file whenever modifying existing medium/large files:
     only pass short unique old_strings/new_strings snippets (without `N: ` line-number prefixes).
     Repeating a path in file_paths applies multiple sequential patches to that file before committing.
+    Passing old_string="" creates a new file (rejected if the path already exists on the branch).
     Always ask for explicit user confirmation first (or pass dry_run=True to preview the diff).
     """
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
@@ -1024,31 +1098,66 @@ async def gh_patch_files(
     branch, branch_err = _validate_ref_name(branch, "branch")
     if branch_err:
         return {"isError": True, "error": branch_err}
-    if not file_paths or len(file_paths) != len(old_strings) or len(file_paths) != len(new_strings):
+    if len(file_paths) != len(old_strings) or len(file_paths) != len(new_strings):
         return {
             "isError": True,
-            "error": "file_paths, old_strings, and new_strings must be non-empty lists of equal length.",
+            "error": "file_paths, old_strings, and new_strings must be lists of equal length.",
+        }
+
+    clean_deletes: list[str] = []
+    for raw_del in delete_paths or []:
+        clean_del, del_err = _validate_repo_path(raw_del)
+        if del_err:
+            return {"isError": True, "error": del_err}
+        if clean_del not in clean_deletes:
+            clean_deletes.append(clean_del)
+
+    if not file_paths and not clean_deletes:
+        return {
+            "isError": True,
+            "error": "Provide at least one entry in file_paths or delete_paths.",
         }
 
     patches: list[tuple[str, str, str]] = []
+    create_paths: dict[str, str] = {}
+    patch_paths_set: set[str] = set()
     for raw_path, old_str, new_str in zip(file_paths, old_strings, new_strings, strict=True):
         clean_path, path_err = _validate_repo_path(raw_path)
         if path_err:
             return {"isError": True, "error": path_err}
         if not old_str:
+            if clean_path in create_paths:
+                return {
+                    "isError": True,
+                    "error": f"Duplicate creation entry (empty old_string) for '{clean_path}'.",
+                }
+            if clean_path in patch_paths_set:
+                return {
+                    "isError": True,
+                    "error": f"Cannot mix empty old_string creation with patches for the same file '{clean_path}'.",
+                }
+            create_paths[clean_path] = new_str
+            continue
+        if clean_path in create_paths:
             return {
                 "isError": True,
-                "error": (
-                    f"Empty old_strings entry for '{clean_path}': include surrounding context lines for insertions, "
-                    "or use gh_create_or_update_file / gh_push_multiple_files to create new files."
-                ),
+                "error": f"Cannot mix empty old_string creation with patches for the same file '{clean_path}'.",
             }
         if old_str == new_str:
             return {
                 "isError": True,
                 "error": f"No-op patch for '{clean_path}': old_string and new_string are identical.",
             }
+        patch_paths_set.add(clean_path)
         patches.append((clean_path, old_str, new_str))
+
+    all_touched = set(create_paths) | patch_paths_set
+    overlap = all_touched & set(clean_deletes)
+    if overlap:
+        return {
+            "isError": True,
+            "error": f"Paths cannot appear in both file_paths and delete_paths: {sorted(overlap)}.",
+        }
 
     repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
@@ -1068,10 +1177,39 @@ async def gh_patch_files(
         base_tree_sha = commit_data["tree"]["sha"]
 
         tree_index: dict[str, dict] = {}
+        tree_truncated = False
         try:
-            tree_index, _ = await _fetch_tree_index(owner, repo, base_tree_sha)
+            tree_index, tree_truncated = await _fetch_tree_index(owner, repo, base_tree_sha)
         except Exception:
             tree_index = {}
+            tree_truncated = True
+
+        # Validate delete_paths exist when tree is not truncated
+        if clean_deletes and not tree_truncated:
+            for clean_del in clean_deletes:
+                if clean_del not in tree_index:
+                    return {
+                        "isError": True,
+                        "error": f"Cannot delete '{clean_del}': file does not exist on branch '{branch}'.",
+                    }
+
+        # Validate created files do NOT already exist on branch (prevent accidental overwrite via old_string="")
+        for clean_new in create_paths:
+            exists_already = False
+            if clean_new in tree_index:
+                exists_already = True
+            elif tree_truncated:
+                raw_check, check_err = await _fetch_file_raw_at_ref(owner, repo, clean_new, parent_commit_sha)
+                if raw_check is not None or (check_err and "not found" not in check_err.lower()):
+                    exists_already = True
+            if exists_already:
+                return {
+                    "isError": True,
+                    "error": (
+                        f"Empty old_strings entry for '{clean_new}': file already exists on branch '{branch}'. "
+                        "Include surrounding context lines in old_strings to patch an existing file."
+                    ),
+                }
 
         unique_paths = list(dict.fromkeys(p for p, _, _ in patches))
         file_states: dict[str, dict] = {}
@@ -1162,7 +1300,8 @@ async def gh_patch_files(
         diff_chunks: list[str] = []
         total_additions = 0
         total_deletions = 0
-        any_net_change = False
+        any_net_change = bool(create_paths or clean_deletes)
+
         for clean_path in unique_paths:
             st = file_states[clean_path]
             final_text = st["work_text"].replace("\n", "\r\n") if st["restore_crlf"] else st["work_text"]
@@ -1189,6 +1328,7 @@ async def gh_patch_files(
             files_summary.append(
                 {
                     "path": clean_path,
+                    "action": "modified",
                     "mode": st["mode"],
                     "edits_applied": st["edits"],
                     "old_lines": len(orig_lines_lf),
@@ -1198,27 +1338,76 @@ async def gh_patch_files(
                 }
             )
 
+        for clean_new, new_content in create_paths.items():
+            new_lines_lf = new_content.replace("\r\n", "\n").splitlines()
+            diff_lines = list(
+                difflib.unified_diff(
+                    [],
+                    new_lines_lf,
+                    fromfile="/dev/null",
+                    tofile=f"b/{clean_new}",
+                    lineterm="",
+                )
+            )
+            additions = len(new_lines_lf)
+            total_additions += additions
+            if diff_lines:
+                diff_chunks.append("\n".join(diff_lines))
+            final_files.append((clean_new, new_content, "100644"))
+            files_summary.append(
+                {
+                    "path": clean_new,
+                    "action": "created",
+                    "mode": "100644",
+                    "edits_applied": 1,
+                    "old_lines": 0,
+                    "new_lines": len(new_lines_lf),
+                    "additions": additions,
+                    "deletions": 0,
+                }
+            )
+
+        for clean_del in clean_deletes:
+            diff_chunks.append(f"--- a/{clean_del}\n+++ /dev/null")
+            files_summary.append(
+                {
+                    "path": clean_del,
+                    "action": "deleted",
+                    "mode": tree_index.get(clean_del, {}).get("mode", "100644"),
+                    "edits_applied": 1,
+                    "old_lines": None,
+                    "new_lines": 0,
+                    "additions": 0,
+                    "deletions": 0,
+                }
+            )
+
         if not any_net_change:
             return {
                 "isError": True,
                 "error": "Patches produced no net changes across any file; commit aborted.",
             }
 
-        combined_diff = truncate_text("\n".join(diff_chunks), max_chars=_default_diff_chars())
+        combined_diff = (
+            truncate_text("\n".join(diff_chunks), max_chars=_default_diff_chars()) if (dry_run or include_diff) else ""
+        )
         if dry_run:
-            return _with_rate_limit_warning(
-                {
-                    "dry_run": True,
-                    "branch": branch,
-                    "base_commit_sha": parent_commit_sha,
-                    "files_summary": files_summary,
-                    "diff_preview": combined_diff,
-                }
-            )
+            dry_out: dict[str, Any] = {
+                "dry_run": True,
+                "branch": branch,
+                "base_commit_sha": parent_commit_sha,
+                "files_summary": files_summary,
+                "diff_preview": combined_diff,
+            }
+            if create_paths:
+                dry_out["files_to_create"] = list(create_paths.keys())
+            if clean_deletes:
+                dry_out["files_to_delete"] = clean_deletes
+            return _with_rate_limit_warning(dry_out)
 
         blob_sem = asyncio.Semaphore(4)
 
-        async def _create_patch_blob(clean_path: str, final_text: str, mode: str) -> dict[str, str]:
+        async def _create_patch_blob(clean_path: str, final_text: str, mode: str) -> dict[str, Any]:
             async with blob_sem:
                 blob = await _gh_request(
                     "POST",
@@ -1232,11 +1421,20 @@ async def gh_patch_files(
                     "sha": blob["sha"],
                 }
 
-        tree_entries = list(
+        tree_entries: list[dict[str, Any]] = list(
             await asyncio.gather(
                 *(_create_patch_blob(cp, ft, m) for cp, ft, m in final_files),
             )
         )
+        for clean_del in clean_deletes:
+            tree_entries.append(
+                {
+                    "path": clean_del,
+                    "mode": tree_index.get(clean_del, {}).get("mode", "100644"),
+                    "type": "blob",
+                    "sha": None,
+                }
+            )
 
         new_tree = await _gh_request(
             "POST",
@@ -1259,47 +1457,51 @@ async def gh_patch_files(
         )
         commit_sha = new_commit["sha"]
         html_url = new_commit.get("html_url", "")
-        return _with_rate_limit_warning(
-            {
-                "dry_run": False,
-                "branch": branch,
-                "base_commit_sha": parent_commit_sha,
-                "commit_sha": commit_sha,
-                "files_updated": [f["path"] for f in files_summary],
-                "files_summary": files_summary,
-                "diff_preview": combined_diff,
-                "html_url": html_url,
-                "change_receipt": _build_change_receipt(
-                    action="patch_files",
-                    owner=owner,
-                    repo=repo,
-                    branch=branch,
-                    commit_sha=commit_sha,
-                    base_commit_sha=parent_commit_sha,
-                    files_changed=len(files_summary),
-                    additions=total_additions,
-                    deletions=total_deletions,
-                    html_url=html_url,
-                    summary_line=(
-                        f"{owner}/{repo}@{branch} ({commit_sha[:7]}): "
-                        f"{len(files_summary)} file(s), +{total_additions}/-{total_deletions}"
-                    ),
+        out_payload: dict[str, Any] = {
+            "dry_run": False,
+            "branch": branch,
+            "base_commit_sha": parent_commit_sha,
+            "commit_sha": commit_sha,
+            "files_updated": unique_paths,
+            "files_summary": files_summary,
+            "html_url": html_url,
+            "change_receipt": _build_change_receipt(
+                action="patch_files",
+                owner=owner,
+                repo=repo,
+                branch=branch,
+                commit_sha=commit_sha,
+                base_commit_sha=parent_commit_sha,
+                files_changed=len(files_summary),
+                additions=total_additions,
+                deletions=total_deletions,
+                html_url=html_url,
+                summary_line=(
+                    f"{owner}/{repo}@{branch} ({commit_sha[:7]}): "
+                    f"{len(files_summary)} file(s), +{total_additions}/-{total_deletions}"
                 ),
-            }
-        )
+            ),
+        }
+        if create_paths:
+            out_payload["files_created"] = list(create_paths.keys())
+        if clean_deletes:
+            out_payload["files_deleted"] = clean_deletes
+        if include_diff:
+            out_payload["diff_preview"] = combined_diff
+        return _with_rate_limit_warning(out_payload)
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
 @mcp.tool(annotations={"title": "Create Pull Request (Write)", **WRITE_ANNOTATIONS})
 async def gh_create_pull_request(
-    owner: str,
-    repo: str,
-    title: str,
-    head: str,
-    base: str,
-    body: str = "",
-    draft: bool = False,
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    title: Annotated[str, Field(description="Pull request title.")],
+    head: Annotated[str, Field(description="Source branch containing the changes (e.g. 'feat/my-branch').")],
+    base: Annotated[str, Field(description="Target base branch to merge into (e.g. 'main').")],
+    body: Annotated[str, Field(description="Optional Markdown description of the pull request.")] = "",
+    draft: Annotated[bool, Field(description="Set true to open as a draft pull request (default false).")] = False,
 ) -> dict:
     """Open a Pull Request on GitHub. Always ask for explicit user confirmation before calling."""
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
@@ -1333,7 +1535,14 @@ async def gh_create_pull_request(
 
 
 @mcp.tool(annotations={"title": "Create Branch (Write)", **WRITE_ANNOTATIONS})
-async def gh_create_branch(owner: str, repo: str, new_branch: str, from_branch: str = "") -> dict:
+async def gh_create_branch(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    new_branch: Annotated[str, Field(description="Name of the new branch to create (e.g. 'feat/add-feature').")],
+    from_branch: Annotated[
+        str, Field(description="Base branch to branch from. Defaults to the repository's default branch.")
+    ] = "",
+) -> dict:
     """Create a new Git branch from default branch or specified base branch. Always confirm with user first."""
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
     if slug_err:
@@ -1383,16 +1592,31 @@ async def gh_create_branch(owner: str, repo: str, new_branch: str, from_branch: 
 
 @mcp.tool(annotations={"title": "Push Multiple Files in One Commit (Write)", **WRITE_ANNOTATIONS})
 async def gh_push_multiple_files(
-    owner: str,
-    repo: str,
-    branch: str,
-    file_paths: list[str],
-    file_contents: list[str],
-    message: str,
-    delete_paths: list[str] | None = None,
-    allow_large_overwrite: bool = False,
-    expected_head_sha: str = "",
-    dry_run: bool = False,
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    branch: Annotated[str, Field(description="Target branch name to commit to.")],
+    file_paths: Annotated[
+        list[str],
+        Field(description="Parallel list of repository-relative file paths to create or replace (no leading slash)."),
+    ],
+    file_contents: Annotated[
+        list[str], Field(description="Parallel list of full UTF-8 file contents matching file_paths order.")
+    ],
+    message: Annotated[str, Field(description="Git commit message for the atomic commit.")],
+    delete_paths: Annotated[
+        list[str] | None,
+        Field(description="Optional list of repository-relative file paths to delete in the same commit."),
+    ] = None,
+    allow_large_overwrite: Annotated[
+        bool, Field(description="Set true to bypass the large-file overwrite/shrink guard (>= 20KB, default false).")
+    ] = False,
+    expected_head_sha: Annotated[
+        str, Field(description="Optional expected branch HEAD commit SHA for optimistic locking.")
+    ] = "",
+    dry_run: Annotated[
+        bool,
+        Field(description="Set true to validate and preview affected files without creating a commit (default false)."),
+    ] = False,
 ) -> dict:
     """Create, replace, or delete multiple files in a single atomic commit using Git Data API.
     Pass delete_paths to remove or atomically rename/split files in the same commit.
@@ -1592,11 +1816,13 @@ async def gh_push_multiple_files(
 
 @mcp.tool(annotations={"title": "Create Issue (Write)", **WRITE_ANNOTATIONS})
 async def gh_create_issue(
-    owner: str,
-    repo: str,
-    title: str,
-    body: str = "",
-    labels: list[str] | None = None,
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    title: Annotated[str, Field(description="Issue title.")],
+    body: Annotated[str, Field(description="Optional Markdown body of the issue.")] = "",
+    labels: Annotated[
+        list[str] | None, Field(description="Optional list of label names to attach to the issue.")
+    ] = None,
 ) -> dict:
     """Open a new GitHub Issue. Always ask for explicit user confirmation first."""
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
@@ -1629,7 +1855,12 @@ async def gh_create_issue(
 
 
 @mcp.tool(annotations={"title": "Comment on Issue or PR (Write)", **WRITE_ANNOTATIONS})
-async def gh_comment_issue_or_pr(owner: str, repo: str, issue_number: int, body: str) -> dict:
+async def gh_comment_issue_or_pr(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    issue_number: Annotated[int, Field(description="Issue or pull request number to comment on.")],
+    body: Annotated[str, Field(description="Markdown comment text to post.")],
+) -> dict:
     """Post a comment on an existing Issue or Pull Request. Always ask for explicit user confirmation first."""
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
     if slug_err:
@@ -1665,7 +1896,10 @@ async def gh_comment_issue_or_pr(owner: str, repo: str, issue_number: int, body:
 
 
 @mcp.tool(annotations={"title": "Get Repository Info", **READ_ANNOTATIONS})
-async def gh_get_repo_info(owner: str, repo: str) -> dict:
+async def gh_get_repo_info(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+) -> dict:
     """Get metadata for a GitHub repository including visibility, stars, language, default branch, and permissions.
     Keywords: github repo info metadata stars license default branch visibility.
     """
@@ -1695,7 +1929,11 @@ async def gh_get_repo_info(owner: str, repo: str) -> dict:
 
 
 @mcp.tool(annotations={"title": "List Repository Branches", **READ_ANNOTATIONS})
-async def gh_list_branches(owner: str, repo: str, limit: int = 30) -> dict:
+async def gh_list_branches(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    limit: Annotated[int, Field(description="Maximum branches to return (1-100, default 30).")] = 30,
+) -> dict:
     """List branches of a GitHub repository.
     Keywords: github list branches refs heads.
     """
@@ -1715,7 +1953,13 @@ async def gh_list_branches(owner: str, repo: str, limit: int = 30) -> dict:
 
 
 @mcp.tool(annotations={"title": "List Repository Commits", **READ_ANNOTATIONS})
-async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", limit: int = 20) -> dict:
+async def gh_list_commits(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    ref: Annotated[str, Field(description="Optional branch, tag, or commit SHA to start listing from.")] = "",
+    path: Annotated[str, Field(description="Optional file or directory path filter.")] = "",
+    limit: Annotated[int, Field(description="Maximum commits to return (1-50, default 20).")] = 20,
+) -> dict:
     """List recent commits for a repository branch/tag/SHA, optionally filtered by file path.
     Keywords: github list commits history log changes author.
     """
@@ -1747,7 +1991,12 @@ async def gh_list_commits(owner: str, repo: str, ref: str = "", path: str = "", 
 
 
 @mcp.tool(annotations={"title": "Get Commit Diff", **READ_ANNOTATIONS})
-async def gh_get_commit_diff(owner: str, repo: str, sha: str, max_chars: int | None = None) -> dict:
+async def gh_get_commit_diff(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    sha: Annotated[str, Field(description="Full or short commit SHA to inspect.")],
+    max_chars: Annotated[int | None, Field(description="Optional character cap for the returned diff text.")] = None,
+) -> dict:
     """Get changed files and truncated patches for a specific commit SHA or ref (accepts full/short SHA, branch name such as 'main', or 'HEAD').
     Keywords: github commit diff patch changes inspect.
     """
@@ -1770,7 +2019,13 @@ async def gh_get_commit_diff(owner: str, repo: str, sha: str, max_chars: int | N
 
 
 @mcp.tool(annotations={"title": "Compare Branches or Commits", **READ_ANNOTATIONS})
-async def gh_compare_commits(owner: str, repo: str, base: str, head: str, max_chars: int | None = None) -> dict:
+async def gh_compare_commits(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    base: Annotated[str, Field(description="Base branch, tag, or commit SHA.")],
+    head: Annotated[str, Field(description="Head branch, tag, or commit SHA to compare against base.")],
+    max_chars: Annotated[int | None, Field(description="Optional character cap for the returned diff text.")] = None,
+) -> dict:
     """Compare two branches, tags, or commits (base...head) and show changed files with truncated patches.
     Keywords: github compare branches commits diff ahead behind.
     """
@@ -1799,10 +2054,13 @@ async def gh_compare_commits(owner: str, repo: str, base: str, head: str, max_ch
 
 @mcp.tool(annotations={"title": "List Repository Issues", **READ_ANNOTATIONS})
 async def gh_list_issues(
-    owner: str,
-    repo: str,
-    state: Literal["open", "closed", "all"] = "open",
-    limit: int = 20,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    state: Annotated[
+        Literal["open", "closed", "all"],
+        Field(description="Issue state filter: 'open', 'closed', or 'all' (default 'open')."),
+    ] = "open",
+    limit: Annotated[int, Field(description="Maximum issues to return (1-50, default 20).")] = 20,
 ) -> dict:
     """List issues (excluding pull requests) in a GitHub repository.
     Keywords: github list issues bug tickets open closed.
@@ -1848,7 +2106,11 @@ async def gh_list_issues(
 
 
 @mcp.tool(annotations={"title": "Get Issue Detail & Comments", **READ_ANNOTATIONS})
-async def gh_get_issue(owner: str, repo: str, issue_number: int) -> dict:
+async def gh_get_issue(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    issue_number: Annotated[int, Field(description="Issue number to retrieve.")],
+) -> dict:
     """Get full details and comments of a GitHub Issue.
     Keywords: github issue detail comments thread body.
     """
@@ -1890,10 +2152,13 @@ async def gh_get_issue(owner: str, repo: str, issue_number: int) -> dict:
 
 @mcp.tool(annotations={"title": "List Pull Requests", **READ_ANNOTATIONS})
 async def gh_list_pull_requests(
-    owner: str,
-    repo: str,
-    state: Literal["open", "closed", "all"] = "open",
-    limit: int = 20,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    state: Annotated[
+        Literal["open", "closed", "all"],
+        Field(description="Pull request state filter: 'open', 'closed', or 'all' (default 'open')."),
+    ] = "open",
+    limit: Annotated[int, Field(description="Maximum pull requests to return (1-50, default 20).")] = 20,
 ) -> dict:
     """List Pull Requests in a GitHub repository.
     Keywords: github list pull requests pr open merged.
@@ -1929,12 +2194,18 @@ async def gh_list_pull_requests(
 
 @mcp.tool(annotations={"title": "Get Pull Request Detail & Diff", **READ_ANNOTATIONS})
 async def gh_get_pull_request_detail(
-    owner: str,
-    repo: str,
-    pr_number: int,
-    include_files: bool = True,
-    max_patch_chars: int | None = None,
-    include_comments: bool = True,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    pr_number: Annotated[int, Field(description="Pull request number to inspect.")],
+    include_files: Annotated[
+        bool, Field(description="Whether to include changed file list and patches (default true).")
+    ] = True,
+    max_patch_chars: Annotated[
+        int | None, Field(description="Optional character cap for combined file patches.")
+    ] = None,
+    include_comments: Annotated[
+        bool, Field(description="Whether to include issue and review comments (default true).")
+    ] = True,
 ) -> dict:
     """Get Pull Request metadata, description, changed files with truncated patches, and review/discussion comments.
     Keywords: github pull request pr detail files diff patch reviews comments feedback discussion.
@@ -2055,7 +2326,11 @@ async def gh_get_pull_request_detail(
 
 
 @mcp.tool(annotations={"title": "List Releases", **READ_ANNOTATIONS})
-async def gh_list_releases(owner: str, repo: str, limit: int = 10) -> dict:
+async def gh_list_releases(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    limit: Annotated[int, Field(description="Maximum releases to return (1-30, default 10).")] = 10,
+) -> dict:
     """List releases and release assets for a GitHub repository.
     Keywords: github releases tags versions changelog assets.
     """
@@ -2086,7 +2361,11 @@ async def gh_list_releases(owner: str, repo: str, limit: int = 10) -> dict:
 
 
 @mcp.tool(annotations={"title": "List GitHub Actions Workflow Runs", **READ_ANNOTATIONS})
-async def gh_list_workflow_runs(owner: str, repo: str, limit: int = 10) -> dict:
+async def gh_list_workflow_runs(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    limit: Annotated[int, Field(description="Maximum workflow runs to return (1-30, default 10).")] = 10,
+) -> dict:
     """List recent GitHub Actions workflow runs and their CI/CD status (pass run id to gh_get_workflow_run_jobs for step status and failure logs).
     Keywords: github actions workflow runs ci cd build status.
     """
@@ -2122,11 +2401,15 @@ async def gh_list_workflow_runs(owner: str, repo: str, limit: int = 10) -> dict:
 
 @mcp.tool(annotations={"title": "Get Workflow Run Jobs & Failure Logs", **READ_ANNOTATIONS})
 async def gh_get_workflow_run_jobs(
-    owner: str,
-    repo: str,
-    run_id: int,
-    include_failed_logs: bool = True,
-    max_log_chars: int = 12000,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    run_id: Annotated[int, Field(description="GitHub Actions workflow run ID (from gh_list_workflow_runs).")],
+    include_failed_logs: Annotated[
+        bool, Field(description="Whether to fetch tail logs for failed jobs (default true).")
+    ] = True,
+    max_log_chars: Annotated[
+        int, Field(description="Maximum characters returned per failed job log (default 12000).")
+    ] = 12000,
 ) -> dict:
     """Inspect jobs, step results, and trailing failure logs for a specific GitHub Actions workflow run ID.
     Keywords: github actions workflow run jobs steps failure logs ci cd error debug traceback.
@@ -2191,10 +2474,14 @@ async def gh_get_workflow_run_jobs(
 
 @mcp.tool(annotations={"title": "Get Repository Archive Download URL", **READ_ANNOTATIONS})
 async def gh_get_archive_download_url(
-    owner: str,
-    repo: str,
-    ref: str = "",
-    archive_format: Literal["zipball", "tarball"] = "zipball",
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    ref: Annotated[
+        str, Field(description="Branch, tag, or commit SHA. Defaults to the repository's default branch.")
+    ] = "",
+    archive_format: Annotated[
+        Literal["zipball", "tarball"], Field(description="Archive format: 'zipball' (default) or 'tarball'.")
+    ] = "zipball",
 ) -> dict:
     """Generate a direct zip/tarball download URL (including short-lived signed URL for private repos) plus git clone / curl commands.
     Keywords: github download code zip zipball tarball archive clone export repository.
@@ -2257,11 +2544,19 @@ async def gh_get_archive_download_url(
 
 @mcp.tool(annotations={"title": "Search Cross-Repo Issues & Pull Requests", **READ_ANNOTATIONS})
 async def gh_search_my_issues_and_prs(
-    query: str = "",
-    kind: Literal["all", "pr", "issue"] = "all",
-    state: Literal["open", "closed", "all"] = "open",
-    author: str = "",
-    limit: int = 20,
+    query: Annotated[str, Field(description="Optional free-text search terms or GitHub search qualifiers.")] = "",
+    kind: Annotated[
+        Literal["all", "pr", "issue"],
+        Field(description="Filter by item kind: 'all', 'pr', or 'issue' (default 'all')."),
+    ] = "all",
+    state: Annotated[
+        Literal["open", "closed", "all"],
+        Field(description="Filter by state: 'open', 'closed', or 'all' (default 'open')."),
+    ] = "open",
+    author: Annotated[
+        str, Field(description="GitHub username to filter by author/involves. Defaults to GITHUB_DEFAULT_OWNER.")
+    ] = "",
+    limit: Annotated[int, Field(description="Maximum items to return (1-50, default 20).")] = 20,
 ) -> dict:
     """Search issues and pull requests across all GitHub repositories (e.g. my open PRs, issues across repos, or author:@me filters).
     Keywords: github search cross-repo across all repos my open issues pull requests author me global.
@@ -2325,14 +2620,25 @@ async def gh_search_my_issues_and_prs(
 
 @mcp.tool(annotations={"title": "Fetch Directory Code Bundle", **READ_ANNOTATIONS})
 async def gh_fetch_directory_bundle(
-    owner: str,
-    repo: str,
-    path: str = "",
-    ref: str = "",
-    max_files: int = 10,
-    max_total_chars: int = 18000,
-    paths: list[str] | None = None,
-    extensions: list[str] | None = None,
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    path: Annotated[str, Field(description="Optional directory prefix to bundle files from (e.g. 'servers').")] = "",
+    ref: Annotated[
+        str, Field(description="Branch, tag, or commit SHA. Defaults to the repository's default branch.")
+    ] = "",
+    max_files: Annotated[int, Field(description="Maximum files to read and include in the bundle (default 10).")] = 10,
+    max_total_chars: Annotated[
+        int, Field(description="Total character budget across all bundled files (default 18000).")
+    ] = 18000,
+    paths: Annotated[
+        list[str] | None,
+        Field(
+            description="Optional explicit list of repository-relative file paths to fetch instead of directory scan."
+        ),
+    ] = None,
+    extensions: Annotated[
+        list[str] | None, Field(description="Optional file extensions filter (e.g. ['.py', '.md']).")
+    ] = None,
 ) -> dict:
     """Batch-fetch multiple text source files in parallel (by directory prefix, optional file extensions, or explicit file paths list) in one call for code review.
     Keywords: github download folder batch read multiple files bundle directory paths extensions.

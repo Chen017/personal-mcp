@@ -1561,3 +1561,146 @@ async def test_gh_patch_files_collects_multiple_patch_errors_atomically(monkeypa
             assert write_calls == []
     finally:
         github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_gh_patch_files_mixed_create_delete_and_include_diff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """gh_patch_files supports atomic patch + create (old_string='') + delete_paths and omits diff_preview by default."""
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+    monkeypatch.setenv("GITHUB_API_BASE_URL", "https://api.github.com")
+
+    committed_trees: list[list[dict[str, Any]]] = []
+    blob_contents: dict[str, str] = {}
+    blob_seq = 0
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal blob_seq
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        path = request.url.path
+        if request.method == "GET" and path == "/repos/alice/demo/git/ref/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "head_sha_1"}})
+        if request.method == "GET" and path == "/repos/alice/demo/git/commits/head_sha_1":
+            return httpx.Response(200, json={"tree": {"sha": "base_tree_1"}})
+        if request.method == "GET" and path == "/repos/alice/demo/git/trees/base_tree_1":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"path": "app.py", "type": "blob", "mode": "100644", "size": 40},
+                        {"path": "legacy.txt", "type": "blob", "mode": "100644", "size": 12},
+                    ],
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/demo/contents/app.py":
+            raw = base64.b64encode(b"VERSION = 1\nNAME = 'demo'\n").decode("ascii")
+            return httpx.Response(200, json={"encoding": "base64", "content": raw, "size": 26})
+        if request.method == "POST" and path == "/repos/alice/demo/git/blobs":
+            blob_seq += 1
+            sha = f"blob_{blob_seq}"
+            blob_contents[sha] = body["content"]
+            return httpx.Response(201, json={"sha": sha})
+        if request.method == "POST" and path == "/repos/alice/demo/git/trees":
+            committed_trees.append(body["tree"])
+            return httpx.Response(201, json={"sha": "new_tree_1"})
+        if request.method == "POST" and path == "/repos/alice/demo/git/commits":
+            return httpx.Response(
+                201, json={"sha": "new_commit_1", "html_url": "https://github.com/alice/demo/commit/new_commit_1"}
+            )
+        if request.method == "PATCH" and path == "/repos/alice/demo/git/refs/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "new_commit_1"}})
+        return httpx.Response(404, json={"message": f"Not Found: {request.method} {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(gh_handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 1. Guard: old_string="" on an ALREADY EXISTING file must be rejected with 0 writes
+            err_exists = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "main",
+                        "file_paths": ["app.py"],
+                        "old_strings": [""],
+                        "new_strings": ["overwritten"],
+                        "message": "should fail",
+                    },
+                )
+            )
+            assert err_exists["isError"] is True
+            assert "already exists" in err_exists["error"]
+            assert len(committed_trees) == 0
+
+            # 2. Guard: delete_paths on a non-existent file must be rejected with 0 writes
+            err_missing_del = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "main",
+                        "file_paths": [],
+                        "old_strings": [],
+                        "new_strings": [],
+                        "delete_paths": ["does_not_exist.txt"],
+                        "message": "should fail",
+                    },
+                )
+            )
+            assert err_missing_del["isError"] is True
+            assert "does not exist" in err_missing_del["error"]
+            assert len(committed_trees) == 0
+
+            # 3. Mixed atomic commit: modify app.py + create new_file.py + delete legacy.txt (default omits diff_preview)
+            res = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "main",
+                        "file_paths": ["app.py", "new_file.py"],
+                        "old_strings": ["VERSION = 1", ""],
+                        "new_strings": ["VERSION = 2", "print('hello')\n"],
+                        "delete_paths": ["legacy.txt"],
+                        "message": "mixed atomic commit",
+                    },
+                )
+            )
+            assert "isError" not in res
+            assert "diff_preview" not in res
+            assert res["files_updated"] == ["app.py"]
+            assert res["files_created"] == ["new_file.py"]
+            assert res["files_deleted"] == ["legacy.txt"]
+            assert res["change_receipt"]["files_changed"] == 3
+            assert len(committed_trees) == 1
+            by_path = {entry["path"]: entry for entry in committed_trees[0]}
+            assert set(by_path) == {"app.py", "new_file.py", "legacy.txt"}
+            assert by_path["legacy.txt"]["sha"] is None
+            assert "VERSION = 2" in blob_contents[by_path["app.py"]["sha"]]
+            assert blob_contents[by_path["new_file.py"]["sha"]] == "print('hello')\n"
+
+            # 4. include_diff=True explicitly includes diff_preview on dry_run=False
+            res_diff = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "main",
+                        "file_paths": ["app.py"],
+                        "old_strings": ["VERSION = 1"],
+                        "new_strings": ["VERSION = 3"],
+                        "message": "with diff",
+                        "include_diff": True,
+                    },
+                )
+            )
+            assert "isError" not in res_diff
+            assert "+VERSION = 3" in res_diff["diff_preview"]
+    finally:
+        github_personal.set_test_transport(None)

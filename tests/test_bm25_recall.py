@@ -108,6 +108,14 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
         schema = tool.input_schema
         assert schema.get("type") == "object"
         assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
+        if tool.name not in {"search_tools", "call_tool"}:
+            props = schema.get("properties") or {}
+            assert props, f"{tool.name} must declare parameter properties"
+            for pname, pspec in props.items():
+                desc = pspec.get("description") if isinstance(pspec, dict) else None
+                assert isinstance(desc, str) and desc.strip(), (
+                    f"{tool.name}.{pname} is missing a non-empty schema description"
+                )
 
     async with Client(travel_serpapi.mcp) as c3:
         tools3 = await c3.list_tools()
