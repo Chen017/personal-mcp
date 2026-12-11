@@ -459,6 +459,15 @@ async def test_hotels_search_details_calendar_reviews_raw_and_account() -> None:
                     },
                 )
 
+            if eng == "google_scholar":
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "drop-me"},
+                        "organic_results": [{"title": "Spectral Graph Theory", "link": "https://scholar.example/sgt"}],
+                    },
+                )
+
             return httpx.Response(404, json={"error": "not found"})
 
     travel_serpapi.set_test_transport(_MockHotelsTransport())
@@ -563,6 +572,27 @@ async def test_hotels_search_details_calendar_reviews_raw_and_account() -> None:
         # Confirm server key was sent, not attacker_override_key
         raw_qs = [qs for path, qs in captured if qs.get("engine") == "google_maps"][0]
         assert raw_qs["api_key"] == "test_serpapi_secret_key_12345"
+
+        # 5b. serpapi_raw_search forwards json_restrictor for google_scholar / google_travel_explore
+        scholar_res = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {
+                        "engine": "google_scholar",
+                        "params": {
+                            "q": "spectral graph theory",
+                            "json_restrictor": "organic_results[].{title,link}",
+                        },
+                    },
+                },
+            )
+        )
+        assert scholar_res["engine"] == "google_scholar"
+        assert scholar_res["truncated"] is False
+        scholar_qs = [qs for path, qs in captured if qs.get("engine") == "google_scholar"][0]
+        assert scholar_qs["json_restrictor"] == "organic_results[].{title,link}"
 
         # 6. serpapi_check_account via BM25 call_tool
         acc = _parse_payload(

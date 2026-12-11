@@ -200,6 +200,8 @@ async def test_bm25_english_recall_top3() -> None:
         ("hotel price calendar cheapest dates daily rates", {"hotels_price_calendar"}),
         ("hotel guest reviews feedback comments ratings", {"hotels_get_reviews"}),
         ("serpapi raw search generic engine google maps", {"serpapi_raw_search"}),
+        ("google scholar citations academic papers author profile", {"serpapi_raw_search"}),
+        ("google travel explore flexible dates cheap destinations", {"serpapi_raw_search"}),
         ("serpapi account quota remaining searches usage", {"serpapi_check_account"}),
     ]
     async with Client(travel_serpapi.mcp) as c3:

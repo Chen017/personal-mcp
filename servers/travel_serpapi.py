@@ -171,7 +171,7 @@ Key usage notes:
 - For hidden specialized tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
   - Hotel flexible dates & daily rates: price calendar across a date range with cheapest days (`hotels_price_calendar`).
   - Hotel guest reviews: paginated reviews sorted by helpfulness/date/score with source or topic filters (`hotels_get_reviews`).
-  - Generic SerpApi fallback: query any SerpApi engine such as `google_travel_explore` (flexible date/destination flight exploration), `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`).
+  - Generic SerpApi fallback: query specialized SerpApi engines such as `google_scholar` / `google_scholar_author` / `google_scholar_cite` (academic papers, citations, h-index, author profiles), `google_travel_explore` (flexible date/destination cheap flight exploration), `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`; pass `json_restrictor` in `params` to slim large payloads).
   - Account & cache diagnostics: check monthly SerpApi quota, remaining searches, hourly rate limit, and local cache stats (`serpapi_check_account`).
 """.strip()
 
@@ -1947,13 +1947,13 @@ async def serpapi_raw_search(
     engine: Annotated[
         str,
         Field(
-            description="SerpApi engine name (e.g. 'google_travel_explore', 'google_maps', 'google_local', 'google_events')."
+            description="SerpApi engine name (e.g. 'google_scholar', 'google_scholar_author', 'google_scholar_cite', 'google_travel_explore', 'google_maps', 'google_local', 'google_events')."
         ),
     ],
     params: Annotated[
         dict[str, Any] | None,
         Field(
-            description="Engine-specific query parameters dict (api_key and no_cache are stripped/managed by server)."
+            description="Engine-specific query parameters dict (api_key and no_cache are stripped/managed by server). When raw output is large, pass SerpApi's native 'json_restrictor' in params to slim returned fields."
         ),
     ] = None,
     output: Annotated[
@@ -1965,8 +1965,8 @@ async def serpapi_raw_search(
         Field(description="Maximum response character budget before truncation (500-32000, default 16000)."),
     ] = 16000,
 ) -> dict[str, Any]:
-    """Generic fallback to query any SerpApi engine (e.g. google_travel_explore, google_maps, google_local, google_events). Server injects SERPAPI_API_KEY (ignoring input api_key), strips metadata noise, and truncates output up to 32000 chars.
-    Keywords: serpapi raw search generic engine fallback google maps local attractions events restaurants explore flexible flights.
+    """Generic fallback to query any SerpApi engine (e.g. google_scholar, google_scholar_author, google_scholar_cite, google_travel_explore, google_maps, google_local, google_events). Server injects SERPAPI_API_KEY (ignoring input api_key), strips metadata noise, and truncates output up to 32000 chars. When raw responses are large, pass SerpApi's native `json_restrictor` in `params` to keep only needed fields.
+    Keywords: serpapi raw search generic engine fallback google scholar academic papers citations author profile h-index cite bibtex travel explore flexible dates cheap destinations anywhere google maps local attractions events restaurants.
     """
     clean_engine = engine.strip()
     if not clean_engine:
@@ -2003,7 +2003,9 @@ async def serpapi_raw_search(
             "output": "md",
             "truncated": truncated,
             "content": truncate_text(
-                md, max_chars=clamped_max, hint="Narrow query params or raise max_chars up to 32000."
+                md,
+                max_chars=clamped_max,
+                hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
             ),
         }
 
@@ -2025,7 +2027,7 @@ async def serpapi_raw_search(
         "content": truncate_text(
             serialized,
             max_chars=clamped_max,
-            hint="Narrow query params or raise max_chars up to 32000.",
+            hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
         ),
     }
 

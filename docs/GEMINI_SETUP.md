@@ -124,9 +124,9 @@ For questions involving public external facts, official regulations, application
 
 ---
 
-### Card 5: `@Travel SerpApi` (Live Flights, Hotels & Cross-Region Pricing)
+### Card 5: `@Travel SerpApi` (Live Flights, Hotels, Travel Explore & Google Scholar)
 ```text
-For live flight searches, round-trip fare comparisons, airline/OTA booking options, hotel availability, nightly price calendars, or hotel guest reviews, proactively invoke @Travel SerpApi (flights_search, flights_get_return_flights, flights_get_booking_options, hotels_search, hotels_get_property_details). Always pass explicit gl (e.g., cn, hk, us, il) and currency parameters when comparing cross-region prices. For hidden tools (hotels_price_calendar, hotels_get_reviews, serpapi_raw_search, serpapi_check_account), query search_tools with ENGLISH keywords and invoke via call_tool. Do not append SerpApi quota footers unless I explicitly ask to check my SerpApi quota.
+For live flight searches, round-trip fare comparisons, airline/OTA booking options, hotel availability, nightly price calendars, or hotel guest reviews, proactively invoke @Travel SerpApi (flights_search, flights_get_return_flights, flights_get_booking_options, hotels_search, hotels_get_property_details). Always pass explicit gl (e.g., cn, hk, us, il) and currency parameters when comparing cross-region prices. For hidden tools (hotels_price_calendar, hotels_get_reviews, serpapi_raw_search, serpapi_check_account), query search_tools with ENGLISH keywords and invoke via call_tool. Invoke serpapi_raw_search ONLY when specialized SerpApi engines are needed—such as academic citations, papers, or author profiles (google_scholar, google_scholar_author, google_scholar_cite) or flexible low-fare destination exploration (google_travel_explore)—and never for routine web queries so monthly quota is not wasted; pass SerpApi's native json_restrictor in params whenever raw payloads may be large. Do not append SerpApi quota footers unless I explicitly ask to check my SerpApi quota.
 ```
 
 ---
