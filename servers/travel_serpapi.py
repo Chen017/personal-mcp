@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import re
@@ -10,7 +12,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -19,6 +21,7 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
+from pydantic import Field
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -43,6 +46,21 @@ PINNED_TOOLS = [
 ]
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_NO_RESULTS_PATTERNS = (
+    "hasn't returned any results",
+    "has not returned any results",
+    "didn't return any results",
+    "did not return any results",
+    "no results found",
+    "no flights found",
+    "no hotels found",
+    "no properties found",
+)
+
+_REDUNDANT_EXT_RE = re.compile(
+    r"(?i)(?:legroom|腿部空间|腿距|carbon emissions|碳排放)",
+)
 
 _CABIN_MAP: dict[str, int] = {
     "economy": 1,
@@ -146,12 +164,15 @@ def _build_server_instructions() -> str:
 Personal Travel & SerpApi MCP server (机票酒店比价 / Google Flights & Google Hotels 实时检索工具):
 Directly search live flights (one-way & round-trip with multi-airport IATA codes, cabin, stops, airline filters, price insights), fetch matching return flights, compare full-platform flight booking options across regions (`gl` such as `cn`/`hk`/`us`/`il` and `currency`), search hotels with live nightly/total rates and filters, and inspect full hotel property details with multi-OTA price comparisons.
 
-All tools are read-only and support per-call `gl` and `currency` overrides for cross-region price checks.
-For hidden specialized tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-- Hotel flexible dates & daily rates: price calendar across a date range with cheapest days (`hotels_price_calendar`).
-- Hotel guest reviews: paginated reviews sorted by helpfulness/date/score with source or topic filters (`hotels_get_reviews`).
-- Generic SerpApi fallback: query any SerpApi engine such as `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`).
-- Account & cache diagnostics: check monthly SerpApi quota, remaining searches, hourly rate limit, and local cache stats (`serpapi_check_account`).
+Key usage notes:
+- All tools are read-only and support per-call `gl` and `currency` overrides for cross-region price checks.
+- `flights_search` and `flights_get_return_flights` return compact short token handles (`bt_...` for `booking_token`, `dt_...` for `departure_token`) that automatically preserve route/date context when passed to `flights_get_booking_options` or `flights_get_return_flights`.
+- Cross-city multi-airport queries (e.g. `CAN,SZX,HKG`) may let cheaper hubs crowd out other cities and return `price_insights: null`; same-city codes (e.g. `PVG,SHA`) preserve `price_insights`. Query cities separately when complete per-city coverage is needed.
+- For hidden specialized tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
+  - Hotel flexible dates & daily rates: price calendar across a date range with cheapest days (`hotels_price_calendar`).
+  - Hotel guest reviews: paginated reviews sorted by helpfulness/date/score with source or topic filters (`hotels_get_reviews`).
+  - Generic SerpApi fallback: query any SerpApi engine such as `google_travel_explore` (flexible date/destination flight exploration), `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`).
+  - Account & cache diagnostics: check monthly SerpApi quota, remaining searches, hourly rate limit, and local cache stats (`serpapi_check_account`).
 """.strip()
 
 
@@ -242,7 +263,51 @@ class _TravelLRUCache:
         }
 
 
+class _TokenContextStore:
+    """In-memory LRU + TTL registry mapping compact handles (bt_.../dt_...) to raw SerpApi tokens + query context."""
+
+    def __init__(self, max_entries: int = 512, ttl_seconds: int = 3600) -> None:
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    def register(self, prefix: str, raw_token: str, context: dict[str, Any]) -> str:
+        now = time.monotonic()
+        self._evict_expired(now)
+        digest = hashlib.sha256(
+            f"{prefix}:{raw_token}:{context.get('departure_id', '')}:{context.get('arrival_id', '')}:{context.get('outbound_date', '')}:{context.get('return_date', '')}".encode()
+        ).hexdigest()[:8]
+        handle = f"{prefix}_{digest}"
+        self._entries[handle] = (now + self._ttl_seconds, {"token": raw_token, **context})
+        self._entries.move_to_end(handle)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+        return handle
+
+    def resolve(self, handle_or_token: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        self._evict_expired(now)
+        item = self._entries.get(handle_or_token)
+        if item is None:
+            return None
+        exp, payload = item
+        if exp <= now:
+            self._entries.pop(handle_or_token, None)
+            return None
+        self._entries.move_to_end(handle_or_token)
+        return dict(payload)
+
+
 _cache = _TravelLRUCache()
+_token_store = _TokenContextStore()
 
 
 def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
@@ -251,6 +316,7 @@ def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     _test_transport = transport
     _loop_clients.clear()
     _cache.clear()
+    _token_store.clear()
     _account_status_cache = None
 
 
@@ -311,6 +377,69 @@ def _parse_iso_date(raw: str, field_name: str) -> tuple[date | None, str | None]
         return date.fromisoformat(cleaned), None
     except ValueError:
         return None, f"Invalid calendar date for {field_name} '{raw}'."
+
+
+def _is_no_results_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(pat in low for pat in _NO_RESULTS_PATTERNS)
+
+
+def _decode_booking_token_context(raw_token: str) -> dict[str, Any]:
+    """Best-effort base64 decode of a raw Google Flights booking_token to recover route/date context."""
+    tok = raw_token.strip()
+    if not tok or tok.startswith(("bt_", "dt_")):
+        return {}
+    try:
+        padded = tok + ("=" * ((4 - len(tok) % 4) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore")
+        parsed = json.loads(decoded)
+    except Exception:
+        return {}
+
+    legs: list[tuple[str, str, str]] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            if (
+                len(node) >= 3
+                and isinstance(node[0], str)
+                and isinstance(node[1], str)
+                and isinstance(node[2], str)
+                and _DATE_RE.match(node[1])
+                and 3 <= len(node[0]) <= 4
+                and 3 <= len(node[2]) <= 4
+            ):
+                legs.append((node[0].upper(), node[1], node[2].upper()))
+                return
+            for item in node:
+                _walk(item)
+
+    _walk(parsed)
+    if not legs:
+        return {}
+
+    out_dep, out_date, out_arr = legs[0]
+    ctx: dict[str, Any] = {
+        "departure_id": out_dep,
+        "arrival_id": out_arr,
+        "outbound_date": out_date,
+        "trip_type": 2,
+    }
+    if len(legs) >= 2:
+        # Check whether the last leg returns to the origin (round-trip) vs connecting segment (one-way)
+        last_dep, last_date, last_arr = legs[-1]
+        if last_arr == out_dep and last_date >= out_date:
+            # Find the first leg of the return slice (typically departing from arrival or on a later date)
+            ret_date = last_date
+            for l_dep, l_date, _ in legs[1:]:
+                if l_dep == out_arr or l_date > out_date:
+                    ret_date = l_date
+                    break
+            ctx["return_date"] = ret_date
+            ctx["trip_type"] = 1
+        else:
+            ctx["arrival_id"] = last_arr
+    return ctx
 
 
 def _normalize_query_params(params: dict[str, Any]) -> dict[str, str]:
@@ -375,7 +504,10 @@ async def _serpapi_search(
         if not isinstance(payload, dict):
             raise ValueError("Unexpected non-object JSON response from SerpApi.")
         if payload.get("error"):
-            raise ValueError(str(payload["error"]))
+            err_msg = str(payload["error"])
+            if _is_no_results_error(err_msg):
+                return {"_no_results": True, "_message": err_msg}
+            raise ValueError(err_msg)
         return payload
 
     if use_cache:
@@ -451,6 +583,23 @@ async def _get_cached_serpapi_account(refresh: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _filter_extensions(raw_ext: Any, limit: int = 6) -> list[str]:
+    if not isinstance(raw_ext, list):
+        return []
+    out: list[str] = []
+    for item in raw_ext:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or _REDUNDANT_EXT_RE.search(cleaned):
+            continue
+        if cleaned not in out:
+            out.append(cleaned)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _slim_flight_leg(leg: dict[str, Any]) -> dict[str, Any]:
     raw_dep = leg.get("departure_airport")
     dep: dict[str, Any] = raw_dep if isinstance(raw_dep, dict) else {}
@@ -478,12 +627,13 @@ def _slim_flight_leg(leg: dict[str, Any]) -> dict[str, Any]:
         out["overnight"] = True
     if leg.get("often_delayed_by_over_30_min"):
         out["often_delayed_by_over_30_min"] = True
-    if isinstance(leg.get("extensions"), list) and leg["extensions"]:
-        out["extensions"] = leg["extensions"][:6]
+    filtered_ext = _filter_extensions(leg.get("extensions"), limit=6)
+    if filtered_ext:
+        out["extensions"] = filtered_ext
     return out
 
 
-def _slim_itinerary(item: dict[str, Any]) -> dict[str, Any]:
+def _slim_itinerary(item: dict[str, Any], token_context: dict[str, Any] | None = None) -> dict[str, Any]:
     val_legs = item.get("flights")
     raw_legs: list[Any] = val_legs if isinstance(val_legs, list) else []
     val_layovers = item.get("layovers")
@@ -513,13 +663,52 @@ def _slim_itinerary(item: dict[str, Any]) -> dict[str, Any]:
             else None,
             "difference_percent": ce.get("difference_percent"),
         }
-    if isinstance(item.get("extensions"), list) and item["extensions"]:
-        out["extensions"] = item["extensions"][:6]
+    filtered_ext = _filter_extensions(item.get("extensions"), limit=6)
+    if filtered_ext:
+        out["extensions"] = filtered_ext
+
+    ctx = dict(token_context or {})
     if item.get("departure_token"):
-        out["departure_token"] = item["departure_token"]
+        raw_dt = str(item["departure_token"])
+        out["departure_token"] = _token_store.register("dt", raw_dt, ctx) if ctx else raw_dt
     if item.get("booking_token"):
-        out["booking_token"] = item["booking_token"]
+        raw_bt = str(item["booking_token"])
+        out["booking_token"] = _token_store.register("bt", raw_bt, ctx) if ctx else raw_bt
     return out
+
+
+def _slice_itineraries(
+    raw_best: list[dict[str, Any]],
+    raw_other: list[dict[str, Any]],
+    *,
+    token_context: dict[str, Any],
+    max_results: int,
+    include_unpriced: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
+    clamped_max = max(1, min(int(max_results), 30))
+    filtered_unpriced = 0
+
+    def _keep(it: dict[str, Any]) -> bool:
+        nonlocal filtered_unpriced
+        if not include_unpriced and it.get("price") is None:
+            filtered_unpriced += 1
+            return False
+        return True
+
+    kept_best = [it for it in raw_best if _keep(it)]
+    kept_other = [it for it in raw_other if _keep(it)]
+    total_available = len(kept_best) + len(kept_other)
+
+    best_slice = kept_best[:clamped_max]
+    remaining = max(0, clamped_max - len(best_slice))
+    other_slice = kept_other[:remaining]
+
+    return (
+        [_slim_itinerary(it, token_context) for it in best_slice],
+        [_slim_itinerary(it, token_context) for it in other_slice],
+        total_available,
+        filtered_unpriced,
+    )
 
 
 def _slim_price_insights(raw: Any) -> dict[str, Any] | None:
@@ -658,26 +847,83 @@ def _slim_hotel_price_offer(offer: dict[str, Any]) -> dict[str, Any]:
 
 @mcp.tool(annotations={"title": "Search Flights (Google Flights)", **READ_ANNOTATIONS})
 async def flights_search(
-    origin: str,
-    destination: str,
-    outbound_date: str,
-    return_date: str | None = None,
-    cabin: Literal["economy", "premium_economy", "business", "first"] = "economy",
-    stops: Literal["any", "nonstop", "one_stop", "two_stops"] = "any",
-    sort_by: Literal["top", "price", "duration", "departure_time", "arrival_time", "emissions"] = "top",
-    include_airlines: str | None = None,
-    exclude_airlines: str | None = None,
-    max_price: int | None = None,
-    max_duration: int | None = None,
-    bags: int | None = None,
-    adults: int = 1,
-    children: int = 0,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
-    deep_search: bool = False,
+    origin: Annotated[
+        str,
+        Field(
+            description="Departure airport IATA code(s) or Google Freebase ID, comma-separated for multi-airport (e.g. 'HKG', 'PVG,SHA', 'CAN,SZX'). Note: cross-city combos may crowd out higher-priced cities and omit price_insights."
+        ),
+    ],
+    destination: Annotated[
+        str,
+        Field(
+            description="Arrival airport IATA code(s) or Google Freebase ID, comma-separated (e.g. 'TLV', 'NRT,HND')."
+        ),
+    ],
+    outbound_date: Annotated[
+        str, Field(description="Outbound departure date in YYYY-MM-DD format (e.g. '2027-02-15').")
+    ],
+    return_date: Annotated[
+        str | None,
+        Field(description="Return date in YYYY-MM-DD format. Omit for one-way; provide for round-trip."),
+    ] = None,
+    cabin: Annotated[
+        Literal["economy", "premium_economy", "business", "first"],
+        Field(description="Cabin class (default 'economy')."),
+    ] = "economy",
+    stops: Annotated[
+        Literal["any", "nonstop", "one_stop", "two_stops"],
+        Field(description="Maximum stops filter (default 'any')."),
+    ] = "any",
+    sort_by: Annotated[
+        Literal["top", "price", "duration", "departure_time", "arrival_time", "emissions"],
+        Field(description="Sort order for returned flights (default 'top')."),
+    ] = "top",
+    include_airlines: Annotated[
+        str | None,
+        Field(
+            description="Comma-separated 2-letter IATA airline codes or alliances ('STAR_ALLIANCE', 'SKYTEAM', 'ONEWORLD') to include (e.g. 'LY,CX'). Mutually exclusive with exclude_airlines."
+        ),
+    ] = None,
+    exclude_airlines: Annotated[
+        str | None,
+        Field(
+            description="Comma-separated 2-letter IATA airline codes or alliances to exclude (e.g. 'CA,MU'). Mutually exclusive with include_airlines."
+        ),
+    ] = None,
+    max_price: Annotated[
+        int | None, Field(description="Maximum ticket price in the selected currency (positive integer).")
+    ] = None,
+    max_duration: Annotated[
+        int | None, Field(description="Maximum total flight duration in MINUTES (e.g. 900 for 15 hours).")
+    ] = None,
+    bags: Annotated[
+        int | None,
+        Field(description="Number of carry-on bags (SerpApi native bags filter; does not filter checked bags)."),
+    ] = None,
+    adults: Annotated[int, Field(description="Number of adult passengers (>= 1, default 1).")] = 1,
+    children: Annotated[int, Field(description="Number of child passengers (>= 0, default 0).")] = 0,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'HKD', 'USD', 'ILS'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None,
+        Field(description="2-letter country code for point-of-sale regional pricing (e.g. 'cn', 'hk', 'us', 'il')."),
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+    deep_search: Annotated[
+        bool, Field(description="Set true for deeper/slower Google Flights browser-identical results.")
+    ] = False,
+    max_results: Annotated[
+        int, Field(description="Maximum total itineraries returned across best+other flights (1-30, default 8).")
+    ] = 8,
+    include_unpriced: Annotated[
+        bool, Field(description="Whether to keep itineraries with price=null (default false to save tokens).")
+    ] = False,
 ) -> dict[str, Any]:
     """Search real-time flights on Google Flights (one-way or round-trip, supporting comma-separated multi-airport IATA or /m/ codes, cabin, stops, airline filters, and cross-region gl/currency pricing).
+    Returns compact bt_.../dt_... handles for follow-up booking/return queries. Cross-city multi-airport queries (e.g. CAN,SZX,HKG) may let cheaper hubs crowd out other cities and omit price_insights; query cities individually for complete coverage.
     Keywords: flights search google flights airfare tickets airline nonstop roundtrip oneway price insights.
     """
     dep_id = origin.strip().upper() if not origin.strip().startswith("/m/") else origin.strip()
@@ -746,64 +992,159 @@ async def flights_search(
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi flight search failed."}
 
-    best = [_slim_itinerary(it) for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
-    other = [_slim_itinerary(it) for it in (raw.get("other_flights") or []) if isinstance(it, dict)]
+    query_meta = {
+        "origin": dep_id,
+        "destination": arr_id,
+        "outbound_date": outbound_date.strip(),
+        "return_date": clean_return or None,
+        "trip_type": "round_trip" if trip_type == 1 else "one_way",
+        "cabin": cabin,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+    }
 
-    return {
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "query": query_meta,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No flights found for this query."),
+            "price_insights": None,
+            "best_flights": [],
+            "other_flights": [],
+        }
+
+    token_ctx = {
+        "departure_id": dep_id,
+        "arrival_id": arr_id,
+        "outbound_date": outbound_date.strip(),
+        "return_date": clean_return or None,
+        "trip_type": trip_type,
+        "travel_class": _CABIN_MAP[cabin],
+        "adults": adults,
+        "children": children,
+    }
+
+    raw_best = [it for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
+    raw_other = [it for it in (raw.get("other_flights") or []) if isinstance(it, dict)]
+    best, other, total_available, filtered_unpriced = _slice_itineraries(
+        raw_best,
+        raw_other,
+        token_context=token_ctx,
+        max_results=max_results,
+        include_unpriced=include_unpriced,
+    )
+
+    result: dict[str, Any] = {
         "cached": cached,
-        "query": {
-            "origin": dep_id,
-            "destination": arr_id,
-            "outbound_date": outbound_date.strip(),
-            "return_date": clean_return or None,
-            "trip_type": "round_trip" if trip_type == 1 else "one_way",
-            "cabin": cabin,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-        },
+        "query": query_meta,
         "price_insights": _slim_price_insights(raw.get("price_insights")),
         "best_flights": best,
         "other_flights": other,
+        "returned_count": len(best) + len(other),
+        "total_available": total_available,
     }
+    if filtered_unpriced:
+        result["filtered_unpriced_count"] = filtered_unpriced
+    if len(best) + len(other) < total_available:
+        result["truncated"] = True
+    return result
 
 
 @mcp.tool(annotations={"title": "Get Return Flights (Round-Trip Step 2)", **READ_ANNOTATIONS})
 async def flights_get_return_flights(
-    departure_token: str,
-    origin: str,
-    destination: str,
-    outbound_date: str,
-    return_date: str,
-    cabin: Literal["economy", "premium_economy", "business", "first"] = "economy",
-    adults: int = 1,
-    children: int = 0,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
-    deep_search: bool = False,
+    departure_token: Annotated[
+        str,
+        Field(
+            description="Short handle (dt_...) or raw departure_token returned by flights_search for the outbound leg."
+        ),
+    ],
+    origin: Annotated[
+        str | None,
+        Field(description="Outbound departure airport IATA code(s). Optional when using a dt_... handle."),
+    ] = None,
+    destination: Annotated[
+        str | None,
+        Field(description="Outbound arrival airport IATA code(s). Optional when using a dt_... handle."),
+    ] = None,
+    outbound_date: Annotated[
+        str | None,
+        Field(description="Outbound departure date in YYYY-MM-DD format. Optional when using a dt_... handle."),
+    ] = None,
+    return_date: Annotated[
+        str | None,
+        Field(description="Return departure date in YYYY-MM-DD format. Optional when using a dt_... handle."),
+    ] = None,
+    cabin: Annotated[
+        Literal["economy", "premium_economy", "business", "first"] | None,
+        Field(description="Cabin class override. Inherits from dt_... handle if omitted (default 'economy')."),
+    ] = None,
+    adults: Annotated[
+        int | None,
+        Field(description="Number of adult passengers (>= 1). Inherits from dt_... handle if omitted (default 1)."),
+    ] = None,
+    children: Annotated[
+        int | None,
+        Field(description="Number of child passengers (>= 0). Inherits from dt_... handle if omitted (default 0)."),
+    ] = None,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'HKD', 'USD'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None, Field(description="2-letter country code for regional pricing (e.g. 'cn', 'hk', 'us', 'il').")
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+    deep_search: Annotated[bool, Field(description="Set true for deeper Google Flights results.")] = False,
+    max_results: Annotated[int, Field(description="Maximum total return itineraries returned (1-30, default 8).")] = 8,
+    include_unpriced: Annotated[
+        bool, Field(description="Whether to keep itineraries with price=null (default false).")
+    ] = False,
 ) -> dict[str, Any]:
-    """Fetch matching return flights and final booking_token for a selected outbound flight (round-trip step 2 using departure_token from flights_search).
+    """Fetch matching return flights and final booking_token (bt_...) for a selected outbound flight (round-trip step 2 using departure_token from flights_search).
     Keywords: return flights departure token round trip second leg booking token google flights.
     """
-    tok = departure_token.strip()
-    if not tok:
+    tok_input = departure_token.strip()
+    if not tok_input:
         return {"isError": True, "error": "departure_token must be non-empty."}
 
-    dep_id = origin.strip().upper() if not origin.strip().startswith("/m/") else origin.strip()
-    arr_id = destination.strip().upper() if not destination.strip().startswith("/m/") else destination.strip()
-    if not dep_id or not arr_id:
-        return {"isError": True, "error": "origin and destination must be non-empty."}
+    stored = _token_store.resolve(tok_input)
+    if stored is None and tok_input.startswith("dt_") and len(tok_input) == 11:
+        return {
+            "isError": True,
+            "error": (
+                f"Short handle '{tok_input}' was not found or expired in server memory. "
+                "Please re-run flights_search to obtain a fresh departure_token."
+            ),
+        }
+    real_tok = str(stored["token"]) if stored else tok_input
 
-    out_d, err = _parse_iso_date(outbound_date, "outbound_date")
+    raw_origin = (origin or (stored.get("departure_id") if stored else "") or "").strip()
+    raw_dest = (destination or (stored.get("arrival_id") if stored else "") or "").strip()
+    raw_out = (outbound_date or (stored.get("outbound_date") if stored else "") or "").strip()
+    raw_ret = (return_date or (stored.get("return_date") if stored else "") or "").strip()
+    eff_travel_class = _CABIN_MAP[cabin] if cabin is not None else int(stored.get("travel_class", 1) if stored else 1)
+    rev_cabin = {v: k for k, v in _CABIN_MAP.items()}
+    eff_cabin = cabin or rev_cabin.get(eff_travel_class, "economy")
+    eff_adults = adults if adults is not None else int(stored.get("adults", 1) if stored else 1)
+    eff_children = children if children is not None else int(stored.get("children", 0) if stored else 0)
+
+    dep_id = raw_origin.upper() if not raw_origin.startswith("/m/") else raw_origin
+    arr_id = raw_dest.upper() if not raw_dest.startswith("/m/") else raw_dest
+    if not dep_id or not arr_id:
+        return {"isError": True, "error": "origin and destination must be non-empty (or use a cached dt_... handle)."}
+
+    out_d, err = _parse_iso_date(raw_out, "outbound_date")
     if err or out_d is None:
         return {"isError": True, "error": err or "Invalid outbound_date."}
-    ret_d, ret_err = _parse_iso_date(return_date, "return_date")
+    ret_d, ret_err = _parse_iso_date(raw_ret, "return_date")
     if ret_err or ret_d is None:
         return {"isError": True, "error": ret_err or "Invalid return_date."}
     if ret_d < out_d:
         return {"isError": True, "error": "return_date must be on or after outbound_date."}
-    if adults < 1 or children < 0:
+    if eff_adults < 1 or eff_children < 0:
         return {"isError": True, "error": "adults must be >= 1 and children must be >= 0."}
 
     eff_currency = _resolve_currency(currency)
@@ -811,15 +1152,15 @@ async def flights_get_return_flights(
     eff_hl = _resolve_hl(hl)
 
     params: dict[str, Any] = {
-        "departure_token": tok,
+        "departure_token": real_tok,
         "departure_id": dep_id,
         "arrival_id": arr_id,
-        "outbound_date": outbound_date.strip(),
-        "return_date": return_date.strip(),
+        "outbound_date": raw_out,
+        "return_date": raw_ret,
         "type": 1,
-        "travel_class": _CABIN_MAP[cabin],
-        "adults": adults,
-        "children": children if children > 0 else None,
+        "travel_class": eff_travel_class,
+        "adults": eff_adults,
+        "children": eff_children if eff_children > 0 else None,
         "currency": eff_currency,
         "gl": eff_gl,
         "hl": eff_hl,
@@ -830,37 +1171,122 @@ async def flights_get_return_flights(
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi return flights lookup failed."}
 
-    best = [_slim_itinerary(it) for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
-    other = [_slim_itinerary(it) for it in (raw.get("other_flights") or []) if isinstance(it, dict)]
+    query_meta = {
+        "origin": dep_id,
+        "destination": arr_id,
+        "outbound_date": raw_out,
+        "return_date": raw_ret,
+        "cabin": eff_cabin,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+    }
 
-    return {
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "query": query_meta,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No matching return flights found."),
+            "price_insights": None,
+            "best_flights": [],
+            "other_flights": [],
+        }
+
+    token_ctx = {
+        "departure_id": dep_id,
+        "arrival_id": arr_id,
+        "outbound_date": raw_out,
+        "return_date": raw_ret,
+        "trip_type": 1,
+        "travel_class": eff_travel_class,
+        "adults": eff_adults,
+        "children": eff_children,
+    }
+
+    raw_best = [it for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
+    raw_other = [it for it in (raw.get("other_flights") or []) if isinstance(it, dict)]
+    best, other, total_available, filtered_unpriced = _slice_itineraries(
+        raw_best,
+        raw_other,
+        token_context=token_ctx,
+        max_results=max_results,
+        include_unpriced=include_unpriced,
+    )
+
+    result: dict[str, Any] = {
         "cached": cached,
-        "query": {
-            "origin": dep_id,
-            "destination": arr_id,
-            "outbound_date": outbound_date.strip(),
-            "return_date": return_date.strip(),
-            "cabin": cabin,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-        },
+        "query": query_meta,
         "price_insights": _slim_price_insights(raw.get("price_insights")),
         "best_flights": best,
         "other_flights": other,
+        "returned_count": len(best) + len(other),
+        "total_available": total_available,
     }
+    if filtered_unpriced:
+        result["filtered_unpriced_count"] = filtered_unpriced
+    if len(best) + len(other) < total_available:
+        result["truncated"] = True
+    return result
 
 
 @mcp.tool(annotations={"title": "Get Flight Booking Options & Cross-Region Prices", **READ_ANNOTATIONS})
 async def flights_get_booking_options(
-    booking_token: str | None = None,
-    selected_flights: list[dict[str, Any]] | None = None,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
-    deep_search: bool = False,
+    booking_token: Annotated[
+        str | None,
+        Field(
+            description="Short handle (bt_...) from flights_search/flights_get_return_flights (auto-fills route & date context), or raw SerpApi booking_token. Mutually exclusive with selected_flights."
+        ),
+    ] = None,
+    selected_flights: Annotated[
+        list[dict[str, Any]] | None,
+        Field(
+            description="Alternative to booking_token: list of flight leg dicts with keys {'departure_id': 'HKG', 'arrival_id': 'TLV', 'date': '2027-02-15', 'flight_number': 'LY 76'}. Mutually exclusive with booking_token."
+        ),
+    ] = None,
+    origin: Annotated[
+        str | None,
+        Field(description="Optional override for departure IATA code (auto-resolved when using a bt_... handle)."),
+    ] = None,
+    destination: Annotated[
+        str | None,
+        Field(description="Optional override for arrival IATA code (auto-resolved when using a bt_... handle)."),
+    ] = None,
+    outbound_date: Annotated[
+        str | None,
+        Field(description="Optional override for outbound date YYYY-MM-DD (auto-resolved when using a bt_... handle)."),
+    ] = None,
+    return_date: Annotated[
+        str | None,
+        Field(
+            description="Optional override for return date YYYY-MM-DD for round-trip (auto-resolved from bt_... handle)."
+        ),
+    ] = None,
+    cabin: Annotated[
+        Literal["economy", "premium_economy", "business", "first"] | None,
+        Field(description="Optional cabin override (auto-resolved from bt_... handle if omitted)."),
+    ] = None,
+    adults: Annotated[
+        int | None,
+        Field(description="Optional adult passenger count override (auto-resolved from bt_... handle if omitted)."),
+    ] = None,
+    children: Annotated[
+        int | None,
+        Field(description="Optional child passenger count override (auto-resolved from bt_... handle if omitted)."),
+    ] = None,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'HKD', 'USD', 'ILS'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None,
+        Field(description="2-letter country code for cross-region seller pricing (e.g. 'cn', 'hk', 'us', 'il')."),
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+    deep_search: Annotated[bool, Field(description="Set true for deeper Google Flights booking results.")] = False,
 ) -> dict[str, Any]:
-    """Compare live airline & OTA booking options and fare classes for a chosen flight itinerary using booking_token OR selected_flights, with independent gl (e.g. hk/us/il/cn) and currency switching.
+    """Compare live airline & OTA booking options, fare classes, checked/carry-on baggage fees, and refund/change rules for a chosen flight itinerary using booking_token (bt_...) OR selected_flights, with independent gl (e.g. hk/us/il/cn) and currency switching.
     Keywords: flight booking options airline direct ota fare prices baggage rules cross region gl currency.
     """
     tok = (booking_token or "").strip()
@@ -872,24 +1298,102 @@ async def flights_get_booking_options(
             "error": "Provide exactly one of booking_token or selected_flights (mutually exclusive).",
         }
 
+    ctx: dict[str, Any] = {}
+    real_tok = tok
+    if has_tok:
+        stored = _token_store.resolve(tok)
+        if stored:
+            real_tok = str(stored["token"])
+            ctx = stored
+        elif tok.startswith("bt_"):
+            return {
+                "isError": True,
+                "error": f"Booking token handle '{tok}' expired or not found in server cache; re-run flights_search to obtain a fresh handle.",
+            }
+        else:
+            ctx = _decode_booking_token_context(tok)
+    elif selected_flights:
+        first_leg = selected_flights[0] if isinstance(selected_flights[0], dict) else {}
+        last_leg = selected_flights[-1] if isinstance(selected_flights[-1], dict) else {}
+        ctx = {
+            "departure_id": str(first_leg.get("departure_id") or "").strip().upper(),
+            "arrival_id": str(last_leg.get("arrival_id") or first_leg.get("arrival_id") or "").strip().upper(),
+            "outbound_date": str(first_leg.get("date") or "").strip(),
+            "trip_type": 2,
+        }
+
+    raw_origin = (origin or ctx.get("departure_id") or "").strip()
+    raw_dest = (destination or ctx.get("arrival_id") or "").strip()
+    raw_out = (outbound_date or ctx.get("outbound_date") or "").strip()
+    raw_ret = (return_date or ctx.get("return_date") or "").strip()
+
+    dep_id = raw_origin.upper() if not raw_origin.startswith("/m/") else raw_origin
+    arr_id = raw_dest.upper() if not raw_dest.startswith("/m/") else raw_dest
+
+    if not dep_id or not arr_id or not raw_out:
+        return {
+            "isError": True,
+            "error": "SerpApi requires departure_id, arrival_id, and outbound_date with booking_token. Pass a bt_... handle from flights_search or supply origin, destination, and outbound_date explicitly.",
+        }
+
+    out_d, out_err = _parse_iso_date(raw_out, "outbound_date")
+    if out_err or out_d is None:
+        return {"isError": True, "error": out_err or "Invalid outbound_date."}
+
+    trip_type = int(ctx.get("trip_type") or (1 if raw_ret else 2))
+    if raw_ret:
+        ret_d, ret_err = _parse_iso_date(raw_ret, "return_date")
+        if ret_err or ret_d is None:
+            return {"isError": True, "error": ret_err or "Invalid return_date."}
+        if ret_d < out_d:
+            return {"isError": True, "error": "return_date must be on or after outbound_date."}
+        trip_type = 1
+
+    eff_adults = adults if adults is not None else int(ctx.get("adults") or 1)
+    eff_children = children if children is not None else int(ctx.get("children") or 0)
+    if eff_adults < 1 or eff_children < 0:
+        return {"isError": True, "error": "adults must be >= 1 and children must be >= 0."}
+
+    eff_travel_class = _CABIN_MAP[cabin] if cabin is not None else ctx.get("travel_class")
     eff_currency = _resolve_currency(currency)
     eff_gl = _resolve_gl(gl)
     eff_hl = _resolve_hl(hl)
 
     params: dict[str, Any] = {
+        "departure_id": dep_id,
+        "arrival_id": arr_id,
+        "outbound_date": raw_out,
+        "return_date": raw_ret or None,
+        "type": trip_type,
+        "travel_class": eff_travel_class,
+        "adults": eff_adults,
+        "children": eff_children if eff_children > 0 else None,
         "currency": eff_currency,
         "gl": eff_gl,
         "hl": eff_hl,
         "deep_search": deep_search,
     }
     if has_tok:
-        params["booking_token"] = tok
+        params["booking_token"] = real_tok
     else:
         params["selected_flights_json"] = json.dumps(selected_flights, ensure_ascii=False, separators=(",", ":"))
 
     raw, cached, req_err = await _serpapi_search("google_flights", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi booking options lookup failed."}
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No booking options returned for this itinerary."),
+            "selected_flights": [],
+            "baggage_prices": {},
+            "booking_options": [],
+        }
 
     val_options = raw.get("booking_options")
     raw_options: list[Any] = val_options if isinstance(val_options, list) else []
@@ -926,23 +1430,50 @@ async def flights_get_booking_options(
 
 @mcp.tool(annotations={"title": "Search Hotels (Google Hotels)", **READ_ANNOTATIONS})
 async def hotels_search(
-    query: str,
-    check_in_date: str,
-    check_out_date: str,
-    adults: int = 1,
-    children: int = 0,
-    children_ages: str | None = None,
-    sort_by: Literal["relevance", "lowest_price", "highest_rating", "most_reviewed"] = "relevance",
-    min_price: int | None = None,
-    max_price: int | None = None,
-    min_rating: Literal["any", "3.5", "4.0", "4.5"] = "any",
-    hotel_class: str | None = None,
-    free_cancellation: bool = False,
-    vacation_rentals: bool = False,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
-    next_page_token: str | None = None,
+    query: Annotated[
+        str,
+        Field(description="Destination city, neighborhood, landmark, or hotel name (e.g. 'Haifa', 'Shinjuku Tokyo')."),
+    ],
+    check_in_date: Annotated[str, Field(description="Check-in date in YYYY-MM-DD format (e.g. '2027-02-16').")],
+    check_out_date: Annotated[
+        str, Field(description="Check-out date in YYYY-MM-DD format; must be strictly after check_in_date.")
+    ],
+    adults: Annotated[int, Field(description="Number of adult guests (>= 1, default 1).")] = 1,
+    children: Annotated[int, Field(description="Number of child guests (>= 0, default 0).")] = 0,
+    children_ages: Annotated[
+        str | None, Field(description="Comma-separated ages of children (1-17), matching children count (e.g. '5,8').")
+    ] = None,
+    sort_by: Annotated[
+        Literal["relevance", "lowest_price", "highest_rating", "most_reviewed"],
+        Field(description="Sort order for hotel results (default 'relevance')."),
+    ] = "relevance",
+    min_price: Annotated[int | None, Field(description="Minimum nightly price in selected currency (>= 0).")] = None,
+    max_price: Annotated[int | None, Field(description="Maximum nightly price in selected currency (> 0).")] = None,
+    min_rating: Annotated[
+        Literal["any", "3.5", "4.0", "4.5"],
+        Field(description="Minimum guest rating threshold (default 'any')."),
+    ] = "any",
+    hotel_class: Annotated[
+        str | None, Field(description="Comma-separated hotel star ratings from 2 to 5 (e.g. '4,5').")
+    ] = None,
+    free_cancellation: Annotated[
+        bool, Field(description="Set true to filter only properties offering free cancellation.")
+    ] = False,
+    vacation_rentals: Annotated[
+        bool, Field(description="Set true to search vacation rentals/apartments instead of hotels.")
+    ] = False,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'USD', 'ILS'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None, Field(description="2-letter country code for regional pricing (e.g. 'cn', 'hk', 'us', 'il').")
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+    next_page_token: Annotated[
+        str | None, Field(description="Pagination token returned by a previous hotels_search call.")
+    ] = None,
 ) -> dict[str, Any]:
     """Search hotels and vacation rentals on Google Hotels with nightly/total rates, ratings, free cancellation, star class filters, and cross-region gl/currency pricing.
     Keywords: hotels search google hotels accommodation rooms rates free cancellation lodging stay.
@@ -996,6 +1527,28 @@ async def hotels_search(
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel search failed."}
 
+    query_meta = {
+        "q": q,
+        "check_in_date": check_in_date.strip(),
+        "check_out_date": check_out_date.strip(),
+        "nights": (out_d - in_d).days,
+        "adults": adults,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+    }
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "query": query_meta,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No hotels found for this query."),
+            "total_results": 0,
+            "properties": [],
+            "next_page_token": None,
+        }
+
     properties = [_slim_hotel_property(p) for p in (raw.get("properties") or []) if isinstance(p, dict)]
 
     raw_non_matching = raw.get("non_matching_properties")
@@ -1018,16 +1571,7 @@ async def hotels_search(
 
     out: dict[str, Any] = {
         "cached": cached,
-        "query": {
-            "q": q,
-            "check_in_date": check_in_date.strip(),
-            "check_out_date": check_out_date.strip(),
-            "nights": (out_d - in_d).days,
-            "adults": adults,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-        },
+        "query": query_meta,
         "total_results": (raw.get("search_information") or {}).get("total_results"),
         "properties": properties,
         "next_page_token": pagination.get("next_page_token"),
@@ -1040,15 +1584,25 @@ async def hotels_search(
 
 @mcp.tool(annotations={"title": "Get Hotel Property Details & OTA Prices", **READ_ANNOTATIONS})
 async def hotels_get_property_details(
-    property_token: str,
-    check_in_date: str,
-    check_out_date: str,
-    adults: int = 1,
-    children: int = 0,
-    children_ages: str | None = None,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
+    property_token: Annotated[str, Field(description="Hotel property_token returned by hotels_search.")],
+    check_in_date: Annotated[str, Field(description="Check-in date in YYYY-MM-DD format (e.g. '2027-02-16').")],
+    check_out_date: Annotated[
+        str, Field(description="Check-out date in YYYY-MM-DD format; must be strictly after check_in_date.")
+    ],
+    adults: Annotated[int, Field(description="Number of adult guests (>= 1, default 1).")] = 1,
+    children: Annotated[int, Field(description="Number of child guests (>= 0, default 0).")] = 0,
+    children_ages: Annotated[
+        str | None, Field(description="Comma-separated ages of children (1-17), e.g. '5,8'.")
+    ] = None,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'USD', 'ILS'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None, Field(description="2-letter country code for regional OTA pricing (e.g. 'cn', 'hk', 'us', 'il').")
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
 ) -> dict[str, Any]:
     """Inspect a specific hotel's full details (address, check-in/out times, amenities, top 5 nearby places, review category tokens) and real-time multi-OTA price comparisons (official site, Booking, Agoda, Trip.com).
     Keywords: hotel details property token ota price comparison booking agoda trip rooms cancellation policy.
@@ -1087,6 +1641,16 @@ async def hotels_get_property_details(
     raw, cached, req_err = await _serpapi_search("google_hotels", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel property details lookup failed."}
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "property_token": tok,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No property details returned."),
+            "featured_prices": [],
+            "prices": [],
+        }
 
     val_breakdown = raw.get("reviews_breakdown")
     raw_breakdown: list[Any] = val_breakdown if isinstance(val_breakdown, list) else []
@@ -1140,13 +1704,19 @@ async def hotels_get_property_details(
 
 @mcp.tool(annotations={"title": "Hotel Price Calendar (Daily Lowest Rates)", **READ_ANNOTATIONS})
 async def hotels_price_calendar(
-    property_token: str,
-    start_date: str,
-    end_date: str,
-    adults: int = 1,
-    currency: str | None = None,
-    gl: str | None = None,
-    hl: str | None = None,
+    property_token: Annotated[str, Field(description="Hotel property_token returned by hotels_search.")],
+    start_date: Annotated[str, Field(description="Calendar start date in YYYY-MM-DD format (e.g. '2027-03-01').")],
+    end_date: Annotated[str, Field(description="Calendar end date in YYYY-MM-DD format (>= start_date).")],
+    adults: Annotated[int, Field(description="Number of adult guests (>= 1, default 1).")] = 1,
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'USD'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None, Field(description="2-letter country code for regional pricing (e.g. 'cn', 'hk', 'us').")
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
 ) -> dict[str, Any]:
     """Fetch daily lowest single-night hotel rates across a date range using Google Hotels Price Calendar, with server-computed min/max price and top 5 cheapest days.
     Keywords: hotel price calendar daily rates cheapest dates flexible stay lowest nightly price google hotels.
@@ -1183,6 +1753,21 @@ async def hotels_price_calendar(
     raw, cached, req_err = await _serpapi_search("google_hotels_price_calendar", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel price calendar lookup failed."}
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "property_token": tok,
+            "start_date": start_date.strip(),
+            "end_date": end_date.strip(),
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No price calendar data available."),
+            "summary": {"total_days": 0, "priced_days": 0, "min_price": None, "max_price": None, "cheapest_5_days": []},
+            "days": [],
+        }
 
     raw_days = raw.get("prices") or raw.get("calendar") or raw.get("daily_prices") or []
     days: list[dict[str, Any]] = []
@@ -1236,13 +1821,28 @@ async def hotels_price_calendar(
 
 @mcp.tool(annotations={"title": "Get Hotel Reviews (Google Hotels)", **READ_ANNOTATIONS})
 async def hotels_get_reviews(
-    property_token: str,
-    sort_by: Literal["most_helpful", "most_recent", "highest_score", "lowest_score"] = "most_helpful",
-    category_token: str | None = None,
-    source_number: int | None = None,
-    hl: str | None = None,
-    next_page_token: str | None = None,
-    max_reviews: int = 20,
+    property_token: Annotated[str, Field(description="Hotel property_token returned by hotels_search.")],
+    sort_by: Annotated[
+        Literal["most_helpful", "most_recent", "highest_score", "lowest_score"],
+        Field(description="Sort order for guest reviews (default 'most_helpful')."),
+    ] = "most_helpful",
+    category_token: Annotated[
+        str | None,
+        Field(description="Optional topic category_token from hotels_get_property_details reviews_breakdown."),
+    ] = None,
+    source_number: Annotated[
+        int | None,
+        Field(
+            description="Optional OTA source filter: 0=all, -1=Google, or a specific source_number from prior response."
+        ),
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+    next_page_token: Annotated[
+        str | None, Field(description="Pagination token returned by a previous hotels_get_reviews call.")
+    ] = None,
+    max_reviews: Annotated[int, Field(description="Maximum reviews to return per call (1-50, default 20).")] = 20,
 ) -> dict[str, Any]:
     """Fetch paginated guest reviews for a hotel property, supporting sort order, review topic category_token, and OTA source_number filtering (0=all, -1=Google, or specific source ID).
     Keywords: hotel reviews guest comments feedback ratings tripadvisor booking google hotels reviews.
@@ -1266,6 +1866,19 @@ async def hotels_get_reviews(
     raw, cached, req_err = await _serpapi_search("google_hotels_reviews", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel reviews lookup failed."}
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "property_token": tok,
+            "sort_by": sort_by,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No reviews found."),
+            "returned_count": 0,
+            "reviews": [],
+            "next_page_token": None,
+            "sources": [],
+        }
 
     val_reviews = raw.get("reviews")
     raw_reviews: list[Any] = val_reviews if isinstance(val_reviews, list) else []
@@ -1331,13 +1944,29 @@ def _render_raw_markdown(engine: str, cleaned: dict[str, Any]) -> str:
 
 @mcp.tool(annotations={"title": "Raw SerpApi Search (Any Engine Fallback)", **READ_ANNOTATIONS})
 async def serpapi_raw_search(
-    engine: str,
-    params: dict[str, Any] | None = None,
-    output: Literal["json", "md"] = "json",
-    max_chars: int = 16000,
+    engine: Annotated[
+        str,
+        Field(
+            description="SerpApi engine name (e.g. 'google_travel_explore', 'google_maps', 'google_local', 'google_events')."
+        ),
+    ],
+    params: Annotated[
+        dict[str, Any] | None,
+        Field(
+            description="Engine-specific query parameters dict (api_key and no_cache are stripped/managed by server)."
+        ),
+    ] = None,
+    output: Annotated[
+        Literal["json", "md"],
+        Field(description="Output serialization format: 'json' (default) or 'md'."),
+    ] = "json",
+    max_chars: Annotated[
+        int,
+        Field(description="Maximum response character budget before truncation (500-32000, default 16000)."),
+    ] = 16000,
 ) -> dict[str, Any]:
-    """Generic fallback to query any SerpApi engine (e.g. google_maps, google_local, google_events, google_travel_explore). Server injects SERPAPI_API_KEY (ignoring input api_key), strips metadata noise, and truncates output up to 32000 chars.
-    Keywords: serpapi raw search generic engine fallback google maps local attractions events restaurants explore.
+    """Generic fallback to query any SerpApi engine (e.g. google_travel_explore, google_maps, google_local, google_events). Server injects SERPAPI_API_KEY (ignoring input api_key), strips metadata noise, and truncates output up to 32000 chars.
+    Keywords: serpapi raw search generic engine fallback google maps local attractions events restaurants explore flexible flights.
     """
     clean_engine = engine.strip()
     if not clean_engine:
@@ -1352,6 +1981,16 @@ async def serpapi_raw_search(
     raw, cached, req_err = await _serpapi_search(clean_engine, safe_params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or f"SerpApi raw search failed for engine '{clean_engine}'."}
+
+    if raw.get("_no_results"):
+        return {
+            "cached": cached,
+            "engine": clean_engine,
+            "output": output,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No results returned."),
+            "data": {},
+        }
 
     cleaned = _strip_serpapi_metadata(raw)
 
