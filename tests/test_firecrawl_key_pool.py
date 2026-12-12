@@ -242,7 +242,7 @@ async def test_firecrawl_credit_usage_aggregates_and_recovers(monkeypatch: pytes
     monkeypatch.setenv("FIRECRAWL_API_KEYS", "fc-first-1111,fc-second-2222,fc-first-1111")
 
     balances = {
-        "fc-first-1111": 0,
+        "fc-first-1111": -1,
         "fc-second-2222": 450,
         "fc-legacy-3333": 500,
     }
@@ -252,7 +252,15 @@ async def test_firecrawl_credit_usage_aggregates_and_recovers(monkeypatch: pytes
         rem = balances[token]
         return httpx.Response(
             200,
-            json={"success": True, "data": {"remainingCredits": rem, "planCredits": 500}},
+            json={
+                "success": True,
+                "data": {
+                    "remainingCredits": rem,
+                    "planCredits": 500,
+                    "billingPeriodStart": "2026-11-24T12:50:10.211Z",
+                    "billingPeriodEnd": "2026-12-24T12:50:10.211Z",
+                },
+            },
         )
 
     notes_web.set_test_transports(firecrawl=httpx.MockTransport(handler))
@@ -271,8 +279,11 @@ async def test_firecrawl_credit_usage_aggregates_and_recovers(monkeypatch: pytes
             assert len(res["accounts"]) == 3
             assert res["credit_usage"]["credits_used"] == 0
             assert res["credit_usage"]["scope"] == "none"
-            # Slot 1 had 0 credits -> marked exhausted; active_slot advanced to slot 2
+            # Slot 1 had -1 credits -> marked exhausted, clamped to 0 in total; active_slot advanced to slot 2
             assert res["accounts"][0]["status"] == "exhausted"
+            assert res["accounts"][0]["remaining_credits"] == -1
+            assert res["accounts"][0]["billing_period_start"] == "2026-11-24T12:50:10.211Z"
+            assert res["accounts"][0]["billing_period_end"] == "2026-12-24T12:50:10.211Z"
             assert res["accounts"][1]["status"] == "active"
             assert res["active_slot"] == 2
             # No raw keys leaked

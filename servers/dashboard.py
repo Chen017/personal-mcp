@@ -765,6 +765,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .progress-track { width: 100%; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
     .progress-fill { height: 100%; border-radius: 999px; transition: width 0.55s cubic-bezier(0.16, 1, 0.3, 1); }
+    .quota-chip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+    .quota-group-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 12px; color: var(--muted); font-weight: 500;
+    }
+    .quota-sub {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 4px 10px; margin-top: 6px; font-size: 12px; color: var(--muted);
+    }
 
     .domain-bar { width: 100%; height: 10px; border-radius: 999px; overflow: hidden; display: flex; gap: 2px; background: var(--border); }
     .domain-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -854,7 +863,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       .chart-box { height: 210px; }
       #metricSeg, #logFilterSeg { width: 100%; display: flex; }
       #metricSeg .segmented-btn, #logFilterSeg .segmented-btn { flex: 1; text-align: center; padding: 7px 8px; }
-      #refreshQuotaBtn, #refreshQuotaBtn2 { min-height: 34px; flex-shrink: 0; }
+      #refreshQuotaBtn { min-height: 34px; flex-shrink: 0; }
 
       .log-toolbar { width: 100%; flex-direction: column; align-items: stretch; gap: 8px; }
       .search-input { width: 100%; font-size: 16px; padding: 8px 14px; }
@@ -1012,9 +1021,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <span id="kpiSavedBadge" class="badge badge-warn num">省 0</span>
         </div>
         <div class="kpi-val num" id="kpiCredits">0</div>
-        <div class="kpi-foot">
-          <span id="kpiFcAccounts">0 firecrawl账号剩余</span>
-          <strong class="num" id="kpiFcRemaining">--</strong>
+        <div class="kpi-foot" id="kpiQuotaFoot">
+          <span id="kpiFcWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-2);margin-right:3px;"></span>Firecrawl <strong class="num" id="kpiFcRemaining">--</strong></span>
+          <span id="kpiSerpWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-4);margin-right:3px;"></span>SerpApi <strong class="num" id="kpiSerpRemaining">--</strong></span>
         </div>
       </div>
 
@@ -1042,95 +1051,67 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Section 3: Timeline Chart + Top Tools -->
-    <section class="grid-12 stagger-in" style="animation-delay: 160ms;">
-      <div class="apple-card-static col-8">
-        <div class="card-head" style="flex-wrap:wrap;">
-          <div>
-            <h2 class="card-title">时间轴趋势与速率</h2>
-            <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时</p>
-          </div>
-          <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
-            <div class="segmented-thumb" id="metricThumb"></div>
-            <button class="segmented-btn active" role="tab" aria-selected="true" data-val="calls">调用次数</button>
-            <button class="segmented-btn" role="tab" aria-selected="false" data-val="tokens">估算 Tokens</button>
-            <button class="segmented-btn" role="tab" aria-selected="false" data-val="credits">Credits</button>
-          </div>
+    <!-- Section 3: Timeline Chart -->
+    <section class="apple-card-static stagger-in" style="animation-delay: 160ms;">
+      <div class="card-head" style="flex-wrap:wrap;">
+        <div>
+          <h2 class="card-title">时间轴趋势与速率</h2>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时</p>
         </div>
-
-        <div class="chart-box" id="chartContainer">
-          <canvas id="trendCanvas"></canvas>
-          <div id="chartTooltip" class="chart-tooltip">
-            <div style="font-weight:600;margin-bottom:4px;" id="ttTime">--:--</div>
-            <div class="num" id="ttBody"></div>
-          </div>
-        </div>
-
-        <div style="padding-top:14px;margin-top:14px;border-top:1px solid var(--border);">
-          <div class="domain-bar">
-            <div id="barFc" class="spring-smooth" style="width:0%;background:var(--chart-2);"></div>
-            <div id="barGh" class="spring-smooth" style="width:0%;background:var(--chart-1);"></div>
-            <div id="barNotes" class="spring-smooth" style="width:0%;background:var(--chart-3);"></div>
-            <div id="barTravel" class="spring-smooth" style="width:0%;background:var(--chart-4);"></div>
-          </div>
-          <div class="domain-legend">
-            <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Web</span>
-            <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub</span>
-            <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
-            <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & Scholar</span>
-          </div>
+        <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
+          <div class="segmented-thumb" id="metricThumb"></div>
+          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="calls">调用次数</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="tokens">估算 Tokens</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="credits">Credits</button>
         </div>
       </div>
 
-      <div class="apple-card-static col-4" style="display:flex;flex-direction:column;gap:14px;">
-        <div>
-          <div class="card-head" style="margin-bottom:12px;">
-            <h2 class="card-title">热门工具分布</h2>
-          </div>
-          <div id="toolList" style="display:flex;flex-direction:column;gap:12px;"></div>
+      <div class="chart-box" id="chartContainer">
+        <canvas id="trendCanvas"></canvas>
+        <div id="chartTooltip" class="chart-tooltip">
+          <div style="font-weight:600;margin-bottom:4px;" id="ttTime">--:--</div>
+          <div class="num" id="ttBody"></div>
+        </div>
+      </div>
+
+      <div style="padding-top:14px;margin-top:14px;border-top:1px solid var(--border);">
+        <div class="domain-bar">
+          <div id="barFc" class="spring-smooth" style="width:0%;background:var(--chart-2);"></div>
+          <div id="barGh" class="spring-smooth" style="width:0%;background:var(--chart-1);"></div>
+          <div id="barNotes" class="spring-smooth" style="width:0%;background:var(--chart-3);"></div>
+          <div id="barTravel" class="spring-smooth" style="width:0%;background:var(--chart-4);"></div>
+        </div>
+        <div class="domain-legend">
+          <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Web</span>
+          <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub</span>
+          <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
+          <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & Scholar</span>
         </div>
       </div>
     </section>
 
-    <!-- Section 4: Key Pool + GitHub & Cache Overview -->
+    <!-- Section 4: Unified API Quotas + Top Tools -->
     <section class="grid-12 stagger-in" style="animation-delay: 220ms;">
-      <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="card-head" style="align-items:center;">
-          <h2 class="card-title">Firecrawl 多账号 Key 池</h2>
-          <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新余额</button>
-        </div>
-        <div id="fcSlotsWrap" style="display:flex;flex-direction:column;gap:10px;"></div>
-      </div>
-
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
         <div style="display:flex;flex-direction:column;gap:12px;">
           <div class="card-head" style="align-items:center;">
-            <h2 class="card-title">GitHub / SerpApi 配额与缓存概览</h2>
-            <button id="refreshQuotaBtn2" class="btn-pill spring-fast" style="padding:4px 11px;">刷新状态</button>
+            <h2 class="card-title">API 配额与重置</h2>
+            <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新配额</button>
           </div>
 
-          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
-              <span style="font-weight:600;">GitHub Core API (每小时)</span>
-              <span class="num" style="font-weight:600;" id="ghCoreText">-- / --</span>
-            </div>
-            <div class="progress-track"><div id="ghCoreBar" class="progress-fill" style="width:0%;background:var(--chart-1);"></div></div>
+          <div class="quota-group-head">
+            <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Key 池</span>
+            <span class="num" id="fcPoolSummary">--</span>
           </div>
+          <div id="fcSlotsWrap" style="display:flex;flex-direction:column;gap:10px;"></div>
 
           <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
-              <span style="font-weight:600;">GitHub Search API (每分钟)</span>
-              <span class="num" style="font-weight:600;" id="ghSearchText">-- / --</span>
-            </div>
-            <div class="progress-track"><div id="ghSearchBar" class="progress-fill" style="width:0%;background:var(--chart-3);"></div></div>
-          </div>
-
-          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:7px;">
-              <span style="font-weight:600;">SerpApi 月度配额</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
+              <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi 月度配额</span>
               <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
             </div>
             <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
+            <div class="quota-sub num" id="serpQuotaMeta">重置：--</div>
           </div>
         </div>
 
@@ -1144,9 +1125,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="probe-val num" id="cacheSavedTotal">--</div>
           </div>
           <div>
-            <div class="muted">今日已用 Credits</div>
+            <div class="muted">今日 FC 已用</div>
             <div class="probe-val num" id="todayCreditsUsed">--</div>
           </div>
+        </div>
+      </div>
+
+      <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:14px;">
+        <div>
+          <div class="card-head" style="margin-bottom:12px;">
+            <h2 class="card-title">热门工具分布</h2>
+          </div>
+          <div id="toolList" style="display:flex;flex-direction:column;gap:12px;"></div>
         </div>
       </div>
     </section>
@@ -1293,6 +1283,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function fmtLocalEventTime(tsSec) {
       const d = new Date(tsSec * 1000);
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+
+    function fmtDurationShort(sec) {
+      const s = Math.max(0, Math.round(Number(sec || 0)));
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `${m}m`;
+      const h = Math.floor(m / 60);
+      const remM = m % 60;
+      if (h < 48) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+      const d = Math.floor(h / 24);
+      const remH = h % 24;
+      return remH > 0 ? `${d}天 ${remH}h` : `${d}天`;
+    }
+
+    function fmtResetHint(value, kind = 'cycle') {
+      if (value === null || value === undefined || value === '') return null;
+      const nowMs = Date.now();
+      if (kind === 'unix') {
+        const ts = Number(value);
+        if (!Number.isFinite(ts) || ts <= 0) return null;
+        const d = new Date(ts * 1000);
+        const diffSec = Math.round((d.getTime() - nowMs) / 1000);
+        const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        if (diffSec <= 0) return `重置：${clock}（即将重置）`;
+        return `重置：${clock}（${fmtDurationShort(diffSec)}后）`;
+      }
+      const raw = String(value).trim();
+      const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+      if (dateOnly) {
+        const y = Number(dateOnly[1]);
+        const mo = Number(dateOnly[2]);
+        const da = Number(dateOnly[3]);
+        const target = new Date(y, mo - 1, da);
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        const diffDays = Math.round((target.getTime() - todayStart.getTime()) / 86400000);
+        const label = `${pad2(mo)}/${pad2(da)}`;
+        if (diffDays <= 0) return `重置：${label}（今日）`;
+        return `重置：${label}（${diffDays}天后）`;
+      }
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return null;
+      const diffSec = Math.round((d.getTime() - nowMs) / 1000);
+      const label = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      if (diffSec <= 0) return `重置：${label}（即将重置）`;
+      return `重置：${label}（${fmtDurationShort(diffSec)}后）`;
     }
 
     function animateValue(el, toNum, formatter) {
@@ -1488,7 +1525,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       nb.className = `badge ${notes.online ? 'badge-ok' : 'badge-err'}`;
 
       const gh = probes.github || {};
-      const rl = gh.rate_limits || {};
       const gb = document.getElementById('probeGhBadge');
       gb.textContent = gh.online ? `${gh.latency_ms} ms` : '离线';
       gb.title = gh.error || '完整 TCP+TLS+MCP 握手往返耗时';
@@ -1518,42 +1554,65 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const fc = data.firecrawl_pool || {};
       const serpLeft = typeof travelAcc.total_searches_left === 'number' ? travelAcc.total_searches_left : null;
       const serpLim = typeof travelAcc.searches_per_month === 'number' && travelAcc.searches_per_month > 0 ? travelAcc.searches_per_month : null;
-      document.getElementById('kpiFcAccounts').textContent = `${fc.total_accounts || 0} firecrawl账号剩余`;
-      const fcRemText = fc.configured ? `${fc.total_remaining_credits ?? '--'} cr` : null;
-      const serpRemText = serpLeft !== null ? `${serpLeft} cr` : null;
-      if (fcRemText && serpRemText) {
-        document.getElementById('kpiFcRemaining').textContent = `${fcRemText} + ${serpRemText}`;
-      } else if (fcRemText) {
-        document.getElementById('kpiFcRemaining').textContent = fcRemText;
-      } else if (serpRemText) {
-        document.getElementById('kpiFcRemaining').textContent = serpRemText;
+      const fcRemEl = document.getElementById('kpiFcRemaining');
+      const fcWrapEl = document.getElementById('kpiFcWrap');
+      const fcSumEl = document.getElementById('fcPoolSummary');
+      if (fc.configured) {
+        const fcRemNum = typeof fc.total_remaining_credits === 'number' ? fc.total_remaining_credits : null;
+        const fcRemTxt = fcRemNum !== null ? fcRemNum.toLocaleString() : '--';
+        fcRemEl.textContent = fcRemTxt;
+        fcWrapEl.title = `Firecrawl (${fc.total_accounts || 0} 个账号) 剩余 ${fcRemTxt} cr`;
+        fcSumEl.textContent = `${fc.total_accounts || 0} 账号 · 剩 ${fcRemTxt} cr`;
       } else {
-        document.getElementById('kpiFcRemaining').textContent = '未配置';
+        fcRemEl.textContent = '未配置';
+        fcWrapEl.title = '未配置 Firecrawl API Key';
+        fcSumEl.textContent = '未配置';
       }
 
-      const coreRem = rl.core?.remaining ?? null;
-      const coreLim = rl.core?.limit ?? 5000;
-      document.getElementById('ghCoreText').textContent = coreRem !== null ? `${coreRem.toLocaleString()} / ${coreLim.toLocaleString()}` : '--';
-      document.getElementById('ghCoreBar').style.width = coreRem !== null && coreLim > 0 ? `${Math.round((coreRem / coreLim) * 100)}%` : '0%';
+      const serpRemEl = document.getElementById('kpiSerpRemaining');
+      const serpWrapEl = document.getElementById('kpiSerpWrap');
+      if (travelAcc.configured === false) {
+        serpRemEl.textContent = '未配置';
+        serpWrapEl.title = '未配置 SERPAPI_API_KEY';
+      } else if (serpLeft !== null) {
+        serpRemEl.textContent = serpLeft.toLocaleString();
+        serpWrapEl.title = serpLim !== null
+          ? `SerpApi 月度剩余 ${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`
+          : `SerpApi 剩余 ${serpLeft.toLocaleString()}`;
+      } else {
+        serpRemEl.textContent = '--';
+        serpWrapEl.title = 'SerpApi 配额状态未知';
+      }
 
-      const searchRem = rl.search?.remaining ?? null;
-      const searchLim = rl.search?.limit ?? 30;
-      document.getElementById('ghSearchText').textContent = searchRem !== null ? `${searchRem} / ${searchLim}` : '--';
-      document.getElementById('ghSearchBar').style.width = searchRem !== null && searchLim > 0 ? `${Math.round((searchRem / searchLim) * 100)}%` : '0%';
-
+      const serpMetaEl = document.getElementById('serpQuotaMeta');
       if (travelAcc.configured === false) {
         document.getElementById('serpQuotaText').textContent = '未配置';
         document.getElementById('serpQuotaBar').style.width = '0%';
+        serpMetaEl.innerHTML = '<span>未配置 SERPAPI_API_KEY</span>';
       } else if (serpLeft !== null && serpLim !== null) {
         document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`;
         document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
+        const renewalHint = fmtResetHint(travelAcc.plan_renewal_date, 'cycle');
+        const resetTxt = renewalHint
+          ? `${renewalHint}${travelAcc.reset_source === 'configured' ? ' · 配置' : ''}`
+          : '重置：未返回（按账单周期）';
+        const planParts = [];
+        if (travelAcc.plan_name) planParts.push(travelAcc.plan_name);
+        if (typeof travelAcc.account_rate_limit_per_hour === 'number') {
+          planParts.push(`${travelAcc.account_rate_limit_per_hour}/h`);
+        }
+        serpMetaEl.innerHTML = `<span>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
       } else {
         document.getElementById('serpQuotaText').textContent = '--';
         document.getElementById('serpQuotaBar').style.width = '0%';
+        serpMetaEl.innerHTML = '<span>重置：--</span>';
       }
 
-      document.getElementById('cacheEntries').textContent = notes.online ? `${nd.cache_entries ?? 0} 条` : '--';
-      document.getElementById('cacheSavedTotal').textContent = notes.online ? `${nd.estimated_credits_saved ?? 0} cr` : '--';
+      const travelCache = travel.cache || {};
+      const totalCacheEntries = (notes.online ? (nd.cache_entries ?? 0) : 0) + (travel.online ? (travelCache.entries ?? 0) : 0);
+      const totalCacheSaved = (notes.online ? (nd.estimated_credits_saved ?? 0) : 0) + (travel.online ? (travelCache.hits ?? 0) : 0);
+      document.getElementById('cacheEntries').textContent = (notes.online || travel.online) ? `${totalCacheEntries} 条` : '--';
+      document.getElementById('cacheSavedTotal').textContent = (notes.online || travel.online) ? `${totalCacheSaved} cr` : '--';
       document.getElementById('todayCreditsUsed').textContent = notes.online ? `${nd.today_credits_used ?? 0} cr` : '--';
 
       const slotsEl = document.getElementById('fcSlotsWrap');
@@ -1563,11 +1622,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } else {
         slotsEl.innerHTML = accounts.map(acc => {
           const rem = typeof acc.remaining_credits === 'number' ? acc.remaining_credits : null;
-          const plan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0 ? acc.plan_credits : 500;
+          const hasPlan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0;
+          const plan = hasPlan ? acc.plan_credits : 500;
           const pct = rem !== null ? Math.max(0, Math.min(100, Math.round((rem / plan) * 100))) : 0;
           const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
           const statusLbl = acc.is_active ? '当前活跃' : acc.status === 'active' ? '热备就绪' : esc(acc.status);
           const barCol = acc.is_active ? 'var(--success)' : acc.status === 'active' ? 'var(--chart-1)' : 'var(--error)';
+          const quotaTxt = rem !== null
+            ? (hasPlan ? `${rem.toLocaleString()} / ${plan.toLocaleString()} cr` : `${rem.toLocaleString()} cr`)
+            : esc(acc.error || '--');
+          const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || '一次性额度 / 无自动重置';
+          const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
+          const cdTxt = cdSec > 0 ? `冷却剩 ${fmtDurationShort(cdSec)}` : '';
           return `
             <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
@@ -1576,9 +1642,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <span class="mono muted">${esc(acc.key_hint)}</span>
                   <span class="badge ${badgeCls}">${statusLbl}</span>
                 </div>
-                <span class="num" style="font-weight:600;">${rem !== null ? `${rem} cr` : esc(acc.error || '--')}</span>
+                <span class="num" style="font-weight:600;">${quotaTxt}</span>
               </div>
               <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${barCol};"></div></div>
+              <div class="quota-sub num">
+                <span>${esc(resetHint)}</span>
+                ${cdTxt ? `<span>${esc(cdTxt)}</span>` : ''}
+              </div>
             </div>
           `;
         }).join('');
@@ -1812,10 +1882,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const idx = Math.round(ratio * (labels.length - 1));
       if (idx !== state.hoverIdx) { state.hoverIdx = idx; scheduleDrawChart(); }
       document.getElementById('ttTime').textContent = labels[idx];
+      const crTotal = series.credits[idx] || 0;
+      const crFc = series.firecrawl_credits ? (series.firecrawl_credits[idx] || 0) : 0;
+      const crSerp = series.serpapi_credits ? (series.serpapi_credits[idx] || 0) : 0;
+      const crSplit = crTotal > 0 ? ` <span class="muted">(FC ${crFc} · Serp ${crSerp})</span>` : '';
       document.getElementById('ttBody').innerHTML = `
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">调用次数</span><strong>${(series.calls[idx] || 0).toLocaleString()}</strong></div>
         <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">估算 Tokens</span><strong>${fmtCompact(series.tokens[idx] || 0)}</strong></div>
-        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Credits</span><strong>${series.credits[idx] || 0} cr</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Credits</span><strong>${crTotal} cr${crSplit}</strong></div>
       `;
       const tipWidth = tooltip.offsetWidth || 168;
       const preferLeft = x > rect.width * 0.56;
@@ -1870,6 +1944,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const flashCls = isFlash ? 'new-flash' : '';
       const svcLabel = ev.service === 'notes_web' ? 'Notes & Web' : ev.service === 'github' ? 'GitHub' : ev.service === 'travel' ? 'Travel' : ev.service;
       const localTime = ev.ts ? fmtLocalEventTime(ev.ts) : ev.time;
+      const isBillableSerp = ev.domain === 'travel'
+        && ev.rpc_method === 'tools/call'
+        && !ev.cache_hit
+        && !isErr
+        && ev.tool_name
+        && !['serpapi_check_account', 'search_tools', 'call_tool'].includes(ev.tool_name);
+      const evCredits = ev.domain === 'firecrawl' && ev.firecrawl_credits ? ev.firecrawl_credits : (isBillableSerp ? 1 : 0);
 
       return `
         <div class="log-item ${flashCls}" data-item-id="${ev.id}">
@@ -1883,7 +1964,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="log-right num">
               <span>${esc(svcLabel)}</span>
               <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
-              <span>${ev.firecrawl_credits ? ev.firecrawl_credits + ' cr' : '0 cr'}</span>
+              <span>${evCredits ? evCredits + ' cr' : '0 cr'}</span>
               <span>${Math.round(ev.latency_ms)}ms</span>
               <span class="mono log-time">${esc(localTime)}</span>
             </div>
@@ -2152,7 +2233,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       loadOverview(false);
     });
     document.getElementById('refreshQuotaBtn').addEventListener('click', (e) => loadProbes(true, e.currentTarget));
-    document.getElementById('refreshQuotaBtn2').addEventListener('click', (e) => loadProbes(true, e.currentTarget));
 
     initSegmented('serviceSeg', 'serviceThumb', (val) => {
       state.service = val;

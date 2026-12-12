@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -327,9 +328,12 @@ async def test_hotels_search_details_calendar_reviews_raw_and_account() -> None:
                 return httpx.Response(
                     200,
                     json={
+                        "account_status": "Active",
                         "plan_name": "Free Plan",
+                        "plan_renewal_date": "2027-01-12",
                         "searches_per_month": 250,
                         "this_month_usage": 42,
+                        "extra_credits": 0,
                         "total_searches_left": 208,
                         "account_rate_limit_per_hour": 100,
                         "this_hour_searches": 5,
@@ -602,6 +606,8 @@ async def test_hotels_search_details_calendar_reviews_raw_and_account() -> None:
             )
         )
         assert acc["plan_name"] == "Free Plan"
+        assert acc["plan_renewal_date"] == "2027-01-12"
+        assert acc["reset_source"] == "api"
         assert acc["total_searches_left"] == 208
         assert acc["local_cache"]["entries"] >= 1
 
@@ -992,3 +998,43 @@ async def test_no_results_not_error_and_response_slimming() -> None:
         assert r_all.get("filtered_unpriced_count", 0) == 0
         assert r_all["returned_count"] == 6
         assert not r_all.get("truncated", False)
+
+
+@pytest.mark.asyncio
+async def test_serpapi_account_renewal_date_and_reset_day_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert travel_serpapi._next_monthly_reset_date(15, today=date(2026, 12, 12)) == "2026-12-15"
+    assert travel_serpapi._next_monthly_reset_date(12, today=date(2026, 12, 12)) == "2027-01-12"
+    assert travel_serpapi._next_monthly_reset_date(31, today=date(2027, 2, 1)) == "2027-02-28"
+    assert travel_serpapi._next_monthly_reset_date(31, today=date(2027, 1, 31)) == "2027-02-28"
+
+    class _NullRenewalTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "account_status": "Active",
+                    "plan_name": "Free Plan",
+                    "plan_renewal_date": None,
+                    "searches_per_month": 250,
+                    "this_month_usage": 10,
+                    "extra_credits": 0,
+                    "total_searches_left": 240,
+                    "account_rate_limit_per_hour": 50,
+                    "this_hour_searches": 1,
+                },
+            )
+
+    travel_serpapi.set_test_transport(_NullRenewalTransport())
+    monkeypatch.delenv("SERPAPI_RESET_DAY", raising=False)
+    async with Client(travel_serpapi.mcp) as client:
+        raw_no_cfg = await client.call_tool("call_tool", {"name": "serpapi_check_account", "arguments": {}})
+        no_cfg = _parse_payload(raw_no_cfg)
+        assert no_cfg["plan_renewal_date"] is None
+        assert no_cfg["reset_source"] is None
+
+        monkeypatch.setenv("SERPAPI_RESET_DAY", "18")
+        raw_with_cfg = await client.call_tool("call_tool", {"name": "serpapi_check_account", "arguments": {}})
+        with_cfg = _parse_payload(raw_with_cfg)
+        assert with_cfg["reset_source"] == "configured"
+        assert isinstance(with_cfg["plan_renewal_date"], str)
+        assert with_cfg["plan_renewal_date"].endswith("-18")

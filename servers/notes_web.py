@@ -3307,10 +3307,17 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
                 "cooldown_remaining_sec": rem_cd,
                 "remaining_credits": remaining,
             }
-            if "planCredits" in data:
-                entry["plan_credits"] = data["planCredits"]
-            if "billingPeriodEnd" in data:
-                entry["billing_period_end"] = data["billingPeriodEnd"]
+            plan_credits = data.get("planCredits")
+            if plan_credits is None:
+                plan_credits = data.get("plan_credits")
+            if plan_credits is not None:
+                entry["plan_credits"] = plan_credits
+            period_start = data.get("billingPeriodStart") or data.get("billing_period_start")
+            if period_start is not None:
+                entry["billing_period_start"] = period_start
+            period_end = data.get("billingPeriodEnd") or data.get("billing_period_end")
+            if period_end is not None:
+                entry["billing_period_end"] = period_end
             return entry, raw
         except Exception as exc:
             rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
@@ -3345,8 +3352,8 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
         if raw is not None:
             any_succeeded = True
             rem = entry.get("remaining_credits")
-            if isinstance(rem, (int, float)):
-                total_remaining += rem
+            if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                total_remaining += max(0, rem)
 
     return entries, raw_responses, total_remaining, any_succeeded
 

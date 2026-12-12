@@ -328,8 +328,30 @@ class TelemetryStore:
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_output_tokens ELSE 0 END) AS est_out_tokens,
                     SUM(
                         CASE
-                            WHEN firecrawl_credits > 0 THEN firecrawl_credits
-                            WHEN domain = 'travel' AND rpc_method = 'tools/call' AND status IN ('ok', 'alert') AND cache_hit = 0 AND tool_name != '' AND tool_name != 'serpapi_check_account' THEN 1
+                            WHEN domain = 'firecrawl' AND firecrawl_credits > 0 THEN firecrawl_credits
+                            ELSE 0
+                        END
+                    ) AS fc_credits_used,
+                    SUM(
+                        CASE
+                            WHEN domain = 'travel'
+                                AND rpc_method = 'tools/call'
+                                AND status IN ('ok', 'alert')
+                                AND cache_hit = 0
+                                AND tool_name NOT IN ('', 'serpapi_check_account', 'search_tools', 'call_tool')
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS serp_credits_used,
+                    SUM(
+                        CASE
+                            WHEN domain = 'firecrawl' AND firecrawl_credits > 0 THEN firecrawl_credits
+                            WHEN domain = 'travel'
+                                AND rpc_method = 'tools/call'
+                                AND status IN ('ok', 'alert')
+                                AND cache_hit = 0
+                                AND tool_name NOT IN ('', 'serpapi_check_account', 'search_tools', 'call_tool')
+                            THEN 1
                             ELSE 0
                         END
                     ) AS credits_used,
@@ -337,7 +359,11 @@ class TelemetryStore:
                     SUM(
                         CASE
                             WHEN cache_hit = 1 AND domain = 'firecrawl' THEN (CASE WHEN tool_name = 'web_search' THEN 2 ELSE 1 END)
-                            WHEN cache_hit = 1 AND domain = 'travel' AND rpc_method = 'tools/call' AND tool_name != 'serpapi_check_account' THEN 1
+                            WHEN cache_hit = 1
+                                AND domain = 'travel'
+                                AND rpc_method = 'tools/call'
+                                AND tool_name NOT IN ('', 'serpapi_check_account', 'search_tools', 'call_tool')
+                            THEN 1
                             ELSE 0
                         END
                     ) AS est_credits_saved
@@ -355,8 +381,30 @@ class TelemetryStore:
                     SUM(CASE WHEN rpc_method = 'tools/call' THEN est_input_tokens + est_output_tokens ELSE 0 END) AS b_tokens,
                     SUM(
                         CASE
-                            WHEN firecrawl_credits > 0 THEN firecrawl_credits
-                            WHEN domain = 'travel' AND rpc_method = 'tools/call' AND status IN ('ok', 'alert') AND cache_hit = 0 AND tool_name != '' AND tool_name != 'serpapi_check_account' THEN 1
+                            WHEN domain = 'firecrawl' AND firecrawl_credits > 0 THEN firecrawl_credits
+                            ELSE 0
+                        END
+                    ) AS b_fc_credits,
+                    SUM(
+                        CASE
+                            WHEN domain = 'travel'
+                                AND rpc_method = 'tools/call'
+                                AND status IN ('ok', 'alert')
+                                AND cache_hit = 0
+                                AND tool_name NOT IN ('', 'serpapi_check_account', 'search_tools', 'call_tool')
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS b_serp_credits,
+                    SUM(
+                        CASE
+                            WHEN domain = 'firecrawl' AND firecrawl_credits > 0 THEN firecrawl_credits
+                            WHEN domain = 'travel'
+                                AND rpc_method = 'tools/call'
+                                AND status IN ('ok', 'alert')
+                                AND cache_hit = 0
+                                AND tool_name NOT IN ('', 'serpapi_check_account', 'search_tools', 'call_tool')
+                            THEN 1
                             ELSE 0
                         END
                     ) AS b_credits
@@ -417,6 +465,8 @@ class TelemetryStore:
         bucket_calls = [0] * bucket_count
         bucket_tokens = [0] * bucket_count
         bucket_credits = [0.0] * bucket_count
+        bucket_fc_credits = [0.0] * bucket_count
+        bucket_serp_credits = [0] * bucket_count
         labels: list[str] = []
         timestamps: list[float] = []
         for idx in range(bucket_count):
@@ -429,6 +479,8 @@ class TelemetryStore:
             if 0 <= b_idx < bucket_count:
                 bucket_calls[b_idx] = int(br["b_calls"] or 0)
                 bucket_tokens[b_idx] = int(br["b_tokens"] or 0)
+                bucket_fc_credits[b_idx] = float(br["b_fc_credits"] or 0.0)
+                bucket_serp_credits[b_idx] = int(br["b_serp_credits"] or 0)
                 bucket_credits[b_idx] = float(br["b_credits"] or 0.0)
 
         total_requests = int(kpi_row["total_requests"] or 0) if kpi_row else 0
@@ -438,6 +490,8 @@ class TelemetryStore:
         bm25_calls = int(kpi_row["bm25_calls"] or 0) if kpi_row else 0
         est_in_tokens = int(kpi_row["est_in_tokens"] or 0) if kpi_row else 0
         est_out_tokens = int(kpi_row["est_out_tokens"] or 0) if kpi_row else 0
+        fc_credits_used = float(kpi_row["fc_credits_used"] or 0.0) if kpi_row else 0.0
+        serp_credits_used = int(kpi_row["serp_credits_used"] or 0) if kpi_row else 0
         credits_used = float(kpi_row["credits_used"] or 0.0) if kpi_row else 0.0
         cache_hits = int(kpi_row["cache_hits"] or 0) if kpi_row else 0
         est_credits_saved = int(kpi_row["est_credits_saved"] or 0) if kpi_row else 0
@@ -492,6 +546,7 @@ class TelemetryStore:
         ]
 
         credits_clean = int(credits_used) if float(credits_used).is_integer() else round(credits_used, 2)
+        fc_credits_clean = int(fc_credits_used) if float(fc_credits_used).is_integer() else round(fc_credits_used, 2)
 
         return {
             "range": range_key,
@@ -505,6 +560,8 @@ class TelemetryStore:
                 "p50_ms": round(_percentile(latencies, 0.50), 1),
                 "p95_ms": round(_percentile(latencies, 0.95), 1),
                 "credits_used": credits_clean,
+                "firecrawl_credits_used": fc_credits_clean,
+                "serpapi_credits_used": serp_credits_used,
                 "cache_hits": cache_hits,
                 "cache_rate": cache_rate,
                 "web_cache_rate": web_cache_rate,
@@ -521,6 +578,8 @@ class TelemetryStore:
                 "calls": bucket_calls,
                 "tokens": bucket_tokens,
                 "credits": [int(c) if float(c).is_integer() else round(c, 2) for c in bucket_credits],
+                "firecrawl_credits": [int(c) if float(c).is_integer() else round(c, 2) for c in bucket_fc_credits],
+                "serpapi_credits": bucket_serp_credits,
             },
             "domains": {
                 "firecrawl_pct": fc_pct,
