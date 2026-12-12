@@ -114,9 +114,28 @@ def test_telemetry_store_overview_logs_and_pruning(isolated_telemetry: Path) -> 
     assert ov["kpis"]["est_credits_saved"] == 1
     assert ov["kpis"]["est_total_tokens"] == 40 + 1200 + 20 + 800 + 100 + 300 + 80 * 0
     assert ov["kpis"]["bm25_share"] == 25.0
-    assert len(ov["series"]["labels"]) == 12
-    assert len(ov["series"]["timestamps"]) == 12
+    assert ov["series"]["bucket_seconds"] == 60
+    assert len(ov["series"]["labels"]) == 60
+    assert len(ov["series"]["timestamps"]) == 60
+    assert all(ts % 60 == 0 for ts in ov["series"]["timestamps"])
     assert len(ov["top_tools"]) == 4
+
+    # Higher-resolution clock-aligned buckets across all 4 ranges & stable grid within same bucket
+    base_ts = 1765545005.0
+    ov_24a = store.get_overview(range_key="24h", service="all", now=base_ts)
+    ov_24b = store.get_overview(range_key="24h", service="all", now=base_ts + 20.0)
+    assert ov_24a["series"]["bucket_seconds"] == 900
+    assert len(ov_24a["series"]["timestamps"]) == 96
+    assert ov_24a["series"]["timestamps"] == ov_24b["series"]["timestamps"]
+    assert all(ts % 900 == 0 for ts in ov_24a["series"]["timestamps"])
+
+    ov_7d = store.get_overview(range_key="7d", service="all", now=base_ts)
+    assert ov_7d["series"]["bucket_seconds"] == 7200
+    assert len(ov_7d["series"]["timestamps"]) == 84
+
+    ov_30d = store.get_overview(range_key="30d", service="all", now=base_ts)
+    assert ov_30d["series"]["bucket_seconds"] == 43200
+    assert len(ov_30d["series"]["timestamps"]) == 60
 
     # Pagination: before_id and after_id
     page1 = store.get_logs(limit=2)
@@ -400,6 +419,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="ghSearchReset"' not in r_home.text
         assert 'id="refreshQuotaBtn2"' not in r_home.text
         assert "fmtResetHint" in r_home.text
+        assert "fmtLocalBucketRange" in r_home.text
         assert "billing_period_end" in r_home.text
         assert "plan_renewal_date" in r_home.text
         assert 'id="barTravel"' in r_home.text

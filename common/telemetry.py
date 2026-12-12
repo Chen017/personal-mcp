@@ -27,10 +27,10 @@ _CJK_RE = re.compile(r"[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uFF00-\uFFEF\U00
 
 _RANGE_CONFIG: dict[str, tuple[int, int, str]] = {
     # range_key -> (window_seconds, bucket_count, label_fmt)
-    "1h": (3600, 12, "%H:%M"),
-    "24h": (86400, 24, "%H:%M"),
-    "7d": (7 * 86400, 7, "%m/%d"),
-    "30d": (30 * 86400, 30, "%m/%d"),
+    "1h": (3600, 60, "%H:%M"),
+    "24h": (86400, 96, "%H:%M"),
+    "7d": (7 * 86400, 84, "%m/%d"),
+    "30d": (30 * 86400, 60, "%m/%d"),
 }
 
 
@@ -305,9 +305,10 @@ class TelemetryStore:
         if range_key not in _RANGE_CONFIG:
             range_key = "24h"
         window_sec, bucket_count, label_fmt = _RANGE_CONFIG[range_key]
-        end_ts = time.time() if now is None else now
-        start_ts = end_ts - window_sec
-        bucket_sec = window_sec / bucket_count
+        end_ts = time.time() if now is None else float(now)
+        bucket_sec = window_sec // bucket_count
+        aligned_end_ts = float((math.floor(end_ts / bucket_sec) + 1) * bucket_sec)
+        start_ts = aligned_end_ts - window_sec
 
         where_clauses = ["ts >= ?", "ts <= ?", "service IN ('notes_web', 'github', 'travel')"]
         params: list[Any] = [start_ts, end_ts]
@@ -470,7 +471,7 @@ class TelemetryStore:
         labels: list[str] = []
         timestamps: list[float] = []
         for idx in range(bucket_count):
-            b_ts = start_ts + (idx + 1) * bucket_sec
+            b_ts = start_ts + idx * bucket_sec
             timestamps.append(round(b_ts, 3))
             labels.append(datetime.fromtimestamp(b_ts).strftime(label_fmt))
 
@@ -573,6 +574,7 @@ class TelemetryStore:
                 "bm25_share": bm25_share,
             },
             "series": {
+                "bucket_seconds": bucket_sec,
                 "labels": labels,
                 "timestamps": timestamps,
                 "calls": bucket_calls,

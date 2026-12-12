@@ -1056,7 +1056,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="card-head" style="flex-wrap:wrap;">
         <div>
           <h2 class="card-title">时间轴趋势与速率</h2>
-          <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时</p>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 15 分钟采样</p>
         </div>
         <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
           <div class="segmented-thumb" id="metricThumb"></div>
@@ -1273,6 +1273,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
       }
       return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+    }
+
+    function fmtLocalBucketRange(tsSec, bucketSec, rangeKey) {
+      const start = new Date(tsSec * 1000);
+      const step = Number(bucketSec || 0);
+      if (!Number.isFinite(step) || step <= 0) return fmtLocalBucket(tsSec, rangeKey);
+      const end = new Date((tsSec + step) * 1000);
+      const sDate = `${pad2(start.getMonth() + 1)}/${pad2(start.getDate())}`;
+      const eDate = `${pad2(end.getMonth() + 1)}/${pad2(end.getDate())}`;
+      const sHm = `${pad2(start.getHours())}:${pad2(start.getMinutes())}`;
+      const eHm = `${pad2(end.getHours())}:${pad2(end.getMinutes())}`;
+      if (rangeKey === '1h') return `${sHm}–${eHm}`;
+      if (sDate === eDate) return `${sDate} ${sHm}–${eHm}`;
+      return `${sDate} ${sHm}–${eDate} ${eHm}`;
     }
 
     function fmtLocalClock(tsSec) {
@@ -1722,8 +1736,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }).join('');
       }
 
-      const rangeNames = { '1h': '过去 1 小时', '24h': '过去 24 小时', '7d': '过去 7 天', '30d': '过去 30 天' };
-      document.getElementById('chartSubtitle').textContent = rangeNames[state.range] || '过去 24 小时';
+      const rangeNames = {
+        '1h': '过去 1 小时 · 1 分钟采样',
+        '24h': '过去 24 小时 · 15 分钟采样',
+        '7d': '过去 7 天 · 2 小时采样',
+        '30d': '过去 30 天 · 12 小时采样',
+      };
+      document.getElementById('chartSubtitle').textContent = rangeNames[state.range] || '过去 24 小时 · 15 分钟采样';
       scheduleDrawChart();
     }
 
@@ -1828,7 +1847,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       traceSpline();
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.2;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.stroke();
@@ -1838,7 +1857,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const maxLabels = W < 420 ? 4 : W < 640 ? 5 : 10;
       const skip = Math.max(1, Math.ceil(labels.length / maxLabels));
       labels.forEach((lbl, i) => {
-        if (i % skip !== 0 && i !== labels.length - 1) return;
+        if (i !== labels.length - 1) {
+          if (i % skip !== 0) return;
+          if ((labels.length - 1 - i) < skip * 0.55) return;
+        }
         if (i === 0) ctx.textAlign = 'left';
         else if (i === labels.length - 1) ctx.textAlign = 'right';
         else ctx.textAlign = 'center';
@@ -1881,7 +1903,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const ratio = Math.max(0, Math.min(1, (x - pad.left) / plotW));
       const idx = Math.round(ratio * (labels.length - 1));
       if (idx !== state.hoverIdx) { state.hoverIdx = idx; scheduleDrawChart(); }
-      document.getElementById('ttTime').textContent = labels[idx];
+      const tsList = series.timestamps || [];
+      const ttTitle = tsList.length > idx
+        ? fmtLocalBucketRange(tsList[idx], series.bucket_seconds, state.range)
+        : labels[idx];
+      document.getElementById('ttTime').textContent = ttTitle;
       const crTotal = series.credits[idx] || 0;
       const crFc = series.firecrawl_credits ? (series.firecrawl_credits[idx] || 0) : 0;
       const crSerp = series.serpapi_credits ? (series.serpapi_credits[idx] || 0) : 0;
