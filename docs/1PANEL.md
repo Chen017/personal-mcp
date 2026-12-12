@@ -55,7 +55,7 @@ server {
     ssl_certificate     /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
 
-    # Server 1: Personal Notes Web (127.0.0.1:8101)
+    # Server 1: Notes & Web Scraper (127.0.0.1:8101)
     location = /<SECRET_PATH_NOTES>/mcp {
         access_log off;
         proxy_pass http://127.0.0.1:8101/mcp;
@@ -71,7 +71,7 @@ server {
         proxy_send_timeout 300s;
     }
 
-    # Server 2: GitHub Personal (127.0.0.1:8102)
+    # Server 2: GitHub (127.0.0.1:8102)
     location = /<SECRET_PATH_GITHUB>/mcp {
         access_log off;
         proxy_pass http://127.0.0.1:8102/mcp;
@@ -87,7 +87,7 @@ server {
         proxy_send_timeout 300s;
     }
 
-    # Server 3: Travel & SerpApi (127.0.0.1:8104)
+    # Server 3: Travel & Scholar (127.0.0.1:8104)
     location = /<SECRET_PATH_TRAVEL>/mcp {
         access_log off;
         proxy_pass http://127.0.0.1:8104/mcp;
