@@ -336,8 +336,8 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                 "uptime_seconds": 120,
                 "git_commit": "abc1234",
                 "rate_limits": {
-                    "core": {"remaining": 4900, "limit": 5000},
-                    "search": {"remaining": 30, "limit": 30},
+                    "core": {"remaining": 4900, "limit": 5000, "reset": 1765545000},
+                    "search": {"remaining": 30, "limit": 30, "reset": 1765541500},
                 },
             }
         ),
@@ -352,9 +352,12 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                     "configured": True,
                     "ok": True,
                     "plan_name": "Free Plan",
+                    "plan_renewal_date": "2027-01-12",
+                    "reset_source": "api",
                     "searches_per_month": 250,
                     "this_month_usage": 10,
                     "total_searches_left": 240,
+                    "account_rate_limit_per_hour": 50,
                 },
             }
         ),
@@ -386,6 +389,19 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'data-val="travel"' in r_home.text
         assert 'id="probeTravelBadge"' in r_home.text
         assert 'id="serpQuotaBar"' in r_home.text
+        assert 'id="serpQuotaMeta"' in r_home.text
+        assert 'id="kpiFcRemaining"' in r_home.text
+        assert 'id="kpiSerpRemaining"' in r_home.text
+        assert "API 配额与重置" in r_home.text
+        assert "firecrawl账号剩余" not in r_home.text
+        assert 'id="ghCoreBar"' not in r_home.text
+        assert 'id="ghSearchBar"' not in r_home.text
+        assert 'id="ghCoreReset"' not in r_home.text
+        assert 'id="ghSearchReset"' not in r_home.text
+        assert 'id="refreshQuotaBtn2"' not in r_home.text
+        assert "fmtResetHint" in r_home.text
+        assert "billing_period_end" in r_home.text
+        assert "plan_renewal_date" in r_home.text
         assert 'id="barTravel"' in r_home.text
         assert "API Credits" in r_home.text
         assert "Firecrawl Credits" not in r_home.text
@@ -439,6 +455,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert ov_data["probes"]["travel"]["probe_mode"] == "public"
         assert ov_data["probes"]["travel"]["tools_count"] == 7
         assert ov_data["probes"]["travel"]["serpapi_account"]["total_searches_left"] == 240
+        assert ov_data["probes"]["travel"]["serpapi_account"]["plan_renewal_date"] == "2027-01-12"
         assert ov_data["probes"]["siyuan"]["share_count"] == 3
 
         assert ("https://mcp.example.com/notes_secret_123/mcp", derived_tok) in seen_mcp_urls
@@ -848,7 +865,7 @@ def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> 
         cache_hit=True,
         ts=now - 30,
     )
-    # serpapi_check_account hits /account.json (0 search quota cost)
+    # serpapi_check_account and BM25 search_tools on travel must cost 0 search quota
     store.record_event(
         service="travel",
         rpc_method="tools/call",
@@ -860,17 +877,32 @@ def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> 
         cache_hit=False,
         ts=now - 10,
     )
+    store.record_event(
+        service="travel",
+        rpc_method="tools/call",
+        tool_name="search_tools",
+        status="ok",
+        latency_ms=5.0,
+        est_input_tokens=10,
+        est_output_tokens=80,
+        cache_hit=False,
+        ts=now - 8,
+    )
     ov = store.get_overview(range_key="1h", service="travel", now=now)
-    assert ov["kpis"]["calls"] == 3
+    assert ov["kpis"]["calls"] == 4
     assert ov["kpis"]["cache_hits"] == 1
     assert ov["kpis"]["credits_used"] == 1
+    assert ov["kpis"]["firecrawl_credits_used"] == 0
+    assert ov["kpis"]["serpapi_credits_used"] == 1
     assert ov["kpis"]["est_credits_saved"] == 1
     assert sum(ov["series"]["credits"]) == 1
-    assert ov["domains"]["calls"]["travel"] == 3
+    assert sum(ov["series"]["firecrawl_credits"]) == 0
+    assert sum(ov["series"]["serpapi_credits"]) == 1
+    assert ov["domains"]["calls"]["travel"] == 4
     assert ov["domains"]["travel_pct"] == 100
     assert ov["domains"]["firecrawl_pct"] == 0
 
-    # Combined Firecrawl + SerpApi credits in 'all' overview
+    # Combined Firecrawl + SerpApi credits only (GitHub and SiYuan Notes never add credits)
     store.record_event(
         service="notes_web",
         rpc_method="tools/call",
@@ -883,12 +915,40 @@ def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> 
         cache_hit=False,
         ts=now - 5,
     )
+    store.record_event(
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="notes_search_notes",
+        status="ok",
+        latency_ms=25.0,
+        est_input_tokens=20,
+        est_output_tokens=200,
+        firecrawl_credits=9.0,
+        cache_hit=False,
+        ts=now - 4,
+    )
+    store.record_event(
+        service="github",
+        rpc_method="tools/call",
+        tool_name="gh_list_repos",
+        status="ok",
+        latency_ms=120.0,
+        est_input_tokens=15,
+        est_output_tokens=300,
+        firecrawl_credits=5.0,
+        cache_hit=False,
+        ts=now - 3,
+    )
     ov_all = store.get_overview(range_key="1h", service="all", now=now)
     assert ov_all["kpis"]["credits_used"] == 3
+    assert ov_all["kpis"]["firecrawl_credits_used"] == 2
+    assert ov_all["kpis"]["serpapi_credits_used"] == 1
     assert ov_all["kpis"]["est_credits_saved"] == 1
     assert sum(ov_all["series"]["credits"]) == 3
+    assert sum(ov_all["series"]["firecrawl_credits"]) == 2
+    assert sum(ov_all["series"]["serpapi_credits"]) == 1
 
     logs = store.get_logs(limit=10, service="travel")["items"]
-    assert len(logs) == 3
+    assert len(logs) == 4
     assert {item["domain"] for item in logs} == {"travel"}
     store.close()
