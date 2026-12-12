@@ -765,6 +765,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .progress-track { width: 100%; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
     .progress-fill { height: 100%; border-radius: 999px; transition: width 0.55s cubic-bezier(0.16, 1, 0.3, 1); }
+    .quota-sub {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 4px 10px; margin-top: 6px; font-size: 12px; color: var(--muted);
+    }
 
     .domain-bar { width: 100%; height: 10px; border-radius: 999px; overflow: hidden; display: flex; gap: 2px; background: var(--border); }
     .domain-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -1115,6 +1119,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="num" style="font-weight:600;" id="ghCoreText">-- / --</span>
             </div>
             <div class="progress-track"><div id="ghCoreBar" class="progress-fill" style="width:0%;background:var(--chart-1);"></div></div>
+            <div class="quota-sub num" id="ghCoreReset">重置：--</div>
           </div>
 
           <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
@@ -1123,6 +1128,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="num" style="font-weight:600;" id="ghSearchText">-- / --</span>
             </div>
             <div class="progress-track"><div id="ghSearchBar" class="progress-fill" style="width:0%;background:var(--chart-3);"></div></div>
+            <div class="quota-sub num" id="ghSearchReset">重置：--</div>
           </div>
 
           <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
@@ -1131,6 +1137,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
             </div>
             <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
+            <div class="quota-sub num" id="serpQuotaMeta">重置：--</div>
           </div>
         </div>
 
@@ -1293,6 +1300,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function fmtLocalEventTime(tsSec) {
       const d = new Date(tsSec * 1000);
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+
+    function fmtDurationShort(sec) {
+      const s = Math.max(0, Math.round(Number(sec || 0)));
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `${m}m`;
+      const h = Math.floor(m / 60);
+      const remM = m % 60;
+      if (h < 48) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+      const d = Math.floor(h / 24);
+      const remH = h % 24;
+      return remH > 0 ? `${d}天 ${remH}h` : `${d}天`;
+    }
+
+    function fmtResetHint(value, kind = 'cycle') {
+      if (value === null || value === undefined || value === '') return null;
+      const nowMs = Date.now();
+      if (kind === 'unix') {
+        const ts = Number(value);
+        if (!Number.isFinite(ts) || ts <= 0) return null;
+        const d = new Date(ts * 1000);
+        const diffSec = Math.round((d.getTime() - nowMs) / 1000);
+        const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        if (diffSec <= 0) return `重置：${clock}（即将重置）`;
+        return `重置：${clock}（${fmtDurationShort(diffSec)}后）`;
+      }
+      const raw = String(value).trim();
+      const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+      if (dateOnly) {
+        const y = Number(dateOnly[1]);
+        const mo = Number(dateOnly[2]);
+        const da = Number(dateOnly[3]);
+        const target = new Date(y, mo - 1, da);
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        const diffDays = Math.round((target.getTime() - todayStart.getTime()) / 86400000);
+        const label = `${pad2(mo)}/${pad2(da)}`;
+        if (diffDays <= 0) return `重置：${label}（今日）`;
+        return `重置：${label}（${diffDays}天后）`;
+      }
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return null;
+      const diffSec = Math.round((d.getTime() - nowMs) / 1000);
+      const label = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      if (diffSec <= 0) return `重置：${label}（即将重置）`;
+      return `重置：${label}（${fmtDurationShort(diffSec)}后）`;
     }
 
     function animateValue(el, toNum, formatter) {
@@ -1535,21 +1589,36 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const coreLim = rl.core?.limit ?? 5000;
       document.getElementById('ghCoreText').textContent = coreRem !== null ? `${coreRem.toLocaleString()} / ${coreLim.toLocaleString()}` : '--';
       document.getElementById('ghCoreBar').style.width = coreRem !== null && coreLim > 0 ? `${Math.round((coreRem / coreLim) * 100)}%` : '0%';
+      document.getElementById('ghCoreReset').textContent = fmtResetHint(rl.core?.reset, 'unix') || '重置：--';
 
       const searchRem = rl.search?.remaining ?? null;
       const searchLim = rl.search?.limit ?? 30;
       document.getElementById('ghSearchText').textContent = searchRem !== null ? `${searchRem} / ${searchLim}` : '--';
       document.getElementById('ghSearchBar').style.width = searchRem !== null && searchLim > 0 ? `${Math.round((searchRem / searchLim) * 100)}%` : '0%';
+      document.getElementById('ghSearchReset').textContent = fmtResetHint(rl.search?.reset, 'unix') || '重置：--';
 
+      const serpMetaEl = document.getElementById('serpQuotaMeta');
       if (travelAcc.configured === false) {
         document.getElementById('serpQuotaText').textContent = '未配置';
         document.getElementById('serpQuotaBar').style.width = '0%';
+        serpMetaEl.innerHTML = '<span>未配置 SERPAPI_API_KEY</span>';
       } else if (serpLeft !== null && serpLim !== null) {
         document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`;
         document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
+        const renewalHint = fmtResetHint(travelAcc.plan_renewal_date, 'cycle');
+        const resetTxt = renewalHint
+          ? `${renewalHint}${travelAcc.reset_source === 'configured' ? ' · 配置' : ''}`
+          : '重置：未返回（按账单周期）';
+        const planParts = [];
+        if (travelAcc.plan_name) planParts.push(travelAcc.plan_name);
+        if (typeof travelAcc.account_rate_limit_per_hour === 'number') {
+          planParts.push(`${travelAcc.account_rate_limit_per_hour}/h`);
+        }
+        serpMetaEl.innerHTML = `<span>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
       } else {
         document.getElementById('serpQuotaText').textContent = '--';
         document.getElementById('serpQuotaBar').style.width = '0%';
+        serpMetaEl.innerHTML = '<span>重置：--</span>';
       }
 
       document.getElementById('cacheEntries').textContent = notes.online ? `${nd.cache_entries ?? 0} 条` : '--';
@@ -1563,11 +1632,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } else {
         slotsEl.innerHTML = accounts.map(acc => {
           const rem = typeof acc.remaining_credits === 'number' ? acc.remaining_credits : null;
-          const plan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0 ? acc.plan_credits : 500;
+          const hasPlan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0;
+          const plan = hasPlan ? acc.plan_credits : 500;
           const pct = rem !== null ? Math.max(0, Math.min(100, Math.round((rem / plan) * 100))) : 0;
           const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
           const statusLbl = acc.is_active ? '当前活跃' : acc.status === 'active' ? '热备就绪' : esc(acc.status);
           const barCol = acc.is_active ? 'var(--success)' : acc.status === 'active' ? 'var(--chart-1)' : 'var(--error)';
+          const quotaTxt = rem !== null
+            ? (hasPlan ? `${rem.toLocaleString()} / ${plan.toLocaleString()} cr` : `${rem.toLocaleString()} cr`)
+            : esc(acc.error || '--');
+          const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || '一次性额度 / 无自动重置';
+          const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
+          const cdTxt = cdSec > 0 ? `冷却剩 ${fmtDurationShort(cdSec)}` : '';
           return `
             <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
               <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
@@ -1576,9 +1652,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <span class="mono muted">${esc(acc.key_hint)}</span>
                   <span class="badge ${badgeCls}">${statusLbl}</span>
                 </div>
-                <span class="num" style="font-weight:600;">${rem !== null ? `${rem} cr` : esc(acc.error || '--')}</span>
+                <span class="num" style="font-weight:600;">${quotaTxt}</span>
               </div>
               <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${barCol};"></div></div>
+              <div class="quota-sub num">
+                <span>${esc(resetHint)}</span>
+                ${cdTxt ? `<span>${esc(cdTxt)}</span>` : ''}
+              </div>
             </div>
           `;
         }).join('');

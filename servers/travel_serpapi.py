@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import calendar
 import hashlib
 import json
 import os
@@ -116,6 +117,29 @@ def _serpapi_api_key() -> str:
     if not val or val.startswith("replace_with_") or "xxxx" in val.lower():
         return ""
     return val
+
+
+def _serpapi_reset_day() -> int | None:
+    raw = os.getenv("SERPAPI_RESET_DAY", "").strip()
+    if not raw:
+        return None
+    try:
+        day = int(raw)
+    except ValueError:
+        return None
+    return day if 1 <= day <= 31 else None
+
+
+def _next_monthly_reset_date(reset_day: int, today: date | None = None) -> str:
+    ref = today or date.today()
+    last_this_month = calendar.monthrange(ref.year, ref.month)[1]
+    this_month_target = date(ref.year, ref.month, min(reset_day, last_this_month))
+    if this_month_target > ref:
+        return this_month_target.isoformat()
+    next_year = ref.year + (1 if ref.month == 12 else 0)
+    next_month = 1 if ref.month == 12 else ref.month + 1
+    last_next_month = calendar.monthrange(next_year, next_month)[1]
+    return date(next_year, next_month, min(reset_day, last_next_month)).isoformat()
 
 
 def _default_currency() -> str:
@@ -547,12 +571,24 @@ async def _fetch_serpapi_account() -> dict[str, Any]:
         raw = resp.json() if resp.content else {}
         if not isinstance(raw, dict):
             return {"configured": True, "ok": False, "error": "Unexpected account response."}
+        raw_renewal = raw.get("plan_renewal_date")
+        plan_renewal_date = raw_renewal.strip() if isinstance(raw_renewal, str) and raw_renewal.strip() else None
+        reset_source: str | None = "api" if plan_renewal_date else None
+        if not plan_renewal_date:
+            cfg_day = _serpapi_reset_day()
+            if cfg_day is not None:
+                plan_renewal_date = _next_monthly_reset_date(cfg_day)
+                reset_source = "configured"
         return {
             "configured": True,
             "ok": True,
+            "account_status": raw.get("account_status", ""),
             "plan_name": raw.get("plan_name", ""),
+            "plan_renewal_date": plan_renewal_date,
+            "reset_source": reset_source,
             "searches_per_month": raw.get("searches_per_month"),
             "this_month_usage": raw.get("this_month_usage"),
+            "extra_credits": raw.get("extra_credits"),
             "total_searches_left": raw.get("total_searches_left"),
             "account_rate_limit_per_hour": raw.get("account_rate_limit_per_hour"),
             "this_hour_searches": raw.get("this_hour_searches"),
@@ -2045,9 +2081,13 @@ async def serpapi_check_account() -> dict[str, Any]:
             "local_cache": _cache.stats(),
         }
     return {
+        "account_status": account.get("account_status", ""),
         "plan_name": account.get("plan_name", ""),
+        "plan_renewal_date": account.get("plan_renewal_date"),
+        "reset_source": account.get("reset_source"),
         "searches_per_month": account.get("searches_per_month"),
         "this_month_usage": account.get("this_month_usage"),
+        "extra_credits": account.get("extra_credits"),
         "total_searches_left": account.get("total_searches_left"),
         "account_rate_limit_per_hour": account.get("account_rate_limit_per_hour"),
         "this_hour_searches": account.get("this_hour_searches"),

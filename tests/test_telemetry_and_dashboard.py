@@ -336,8 +336,8 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                 "uptime_seconds": 120,
                 "git_commit": "abc1234",
                 "rate_limits": {
-                    "core": {"remaining": 4900, "limit": 5000},
-                    "search": {"remaining": 30, "limit": 30},
+                    "core": {"remaining": 4900, "limit": 5000, "reset": 1765545000},
+                    "search": {"remaining": 30, "limit": 30, "reset": 1765541500},
                 },
             }
         ),
@@ -352,9 +352,12 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                     "configured": True,
                     "ok": True,
                     "plan_name": "Free Plan",
+                    "plan_renewal_date": "2027-01-12",
+                    "reset_source": "api",
                     "searches_per_month": 250,
                     "this_month_usage": 10,
                     "total_searches_left": 240,
+                    "account_rate_limit_per_hour": 50,
                 },
             }
         ),
@@ -386,6 +389,12 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'data-val="travel"' in r_home.text
         assert 'id="probeTravelBadge"' in r_home.text
         assert 'id="serpQuotaBar"' in r_home.text
+        assert 'id="ghCoreReset"' in r_home.text
+        assert 'id="ghSearchReset"' in r_home.text
+        assert 'id="serpQuotaMeta"' in r_home.text
+        assert "fmtResetHint" in r_home.text
+        assert "billing_period_end" in r_home.text
+        assert "plan_renewal_date" in r_home.text
         assert 'id="barTravel"' in r_home.text
         assert "API Credits" in r_home.text
         assert "Firecrawl Credits" not in r_home.text
@@ -439,6 +448,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert ov_data["probes"]["travel"]["probe_mode"] == "public"
         assert ov_data["probes"]["travel"]["tools_count"] == 7
         assert ov_data["probes"]["travel"]["serpapi_account"]["total_searches_left"] == 240
+        assert ov_data["probes"]["travel"]["serpapi_account"]["plan_renewal_date"] == "2027-01-12"
         assert ov_data["probes"]["siyuan"]["share_count"] == 3
 
         assert ("https://mcp.example.com/notes_secret_123/mcp", derived_tok) in seen_mcp_urls
