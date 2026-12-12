@@ -19,7 +19,6 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
-from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from pydantic import Field
 from starlette.middleware import Middleware
@@ -27,14 +26,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from common.guard import MCPTelemetryMiddleware
-from common.utils import format_http_error, truncate_text
+from common.utils import AnnotatedBM25SearchTransform, format_http_error, truncate_text
 
 load_dotenv()
 
 READ_ANNOTATIONS = {
     "readOnlyHint": True,
     "destructiveHint": False,
-    "openWorldHint": True,
+    "idempotentHint": True,
+    "openWorldHint": False,
 }
 
 PINNED_TOOLS = [
@@ -182,7 +182,7 @@ mcp = FastMCP(
     name="Travel & Scholar",
     instructions=SERVER_INSTRUCTIONS,
     transforms=[
-        BM25SearchTransform(
+        AnnotatedBM25SearchTransform(
             max_results=6,
             always_visible=PINNED_TOOLS,
             search_tool_name="search_tools",

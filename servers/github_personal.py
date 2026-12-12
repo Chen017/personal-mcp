@@ -19,7 +19,6 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
-from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from pydantic import Field
 from starlette.middleware import Middleware
@@ -30,6 +29,7 @@ from common.guard import MCPTelemetryMiddleware
 from common.utils import (
     IGNORED_DIRS,
     IGNORED_FILES,
+    AnnotatedBM25SearchTransform,
     encode_github_path,
     encode_github_segment,
     format_http_error,
@@ -43,7 +43,12 @@ from common.utils import (
 
 load_dotenv()
 
-READ_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+READ_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
 WRITE_ANNOTATIONS = {"readOnlyHint": False, "destructiveHint": True}
 
 LARGE_FILE_BLOCK_BYTES = 50_000
@@ -127,7 +132,7 @@ mcp = FastMCP(
     name="GitHub",
     instructions=SERVER_INSTRUCTIONS,
     transforms=[
-        BM25SearchTransform(
+        AnnotatedBM25SearchTransform(
             max_results=6,
             always_visible=PINNED_TOOLS,
             search_tool_name="search_tools",

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
+from fastmcp.server.transforms.search import BM25SearchTransform
+from fastmcp.tools.base import Tool
+from mcp_types import ToolAnnotations
 
 IGNORED_DIRS = {
     ".git",
@@ -344,3 +348,34 @@ def format_http_error(service: str, exc: Exception) -> str:
     if isinstance(exc, httpx.RequestError):
         return f"{service} connection error (upstream may be restarting or unreachable): {exc}"
     return f"{service} error: {exc}"
+
+
+_SYNTHETIC_READ_ONLY_ANNOTATIONS: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+
+class AnnotatedBM25SearchTransform(BM25SearchTransform):
+    """BM25SearchTransform that adds explicit read-only/closed-world annotations to synthetic tools."""
+
+    def __init__(
+        self,
+        *,
+        search_annotations: dict[str, Any] | None = None,
+        call_annotations: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._search_annotations = ToolAnnotations(**(search_annotations or _SYNTHETIC_READ_ONLY_ANNOTATIONS))
+        self._call_annotations = ToolAnnotations(**(call_annotations or _SYNTHETIC_READ_ONLY_ANNOTATIONS))
+
+    def _make_search_tool(self) -> Tool:
+        tool = super()._make_search_tool()
+        return tool.model_copy(update={"annotations": self._search_annotations})
+
+    def _make_call_tool(self) -> Tool:
+        tool = super()._make_call_tool()
+        return tool.model_copy(update={"annotations": self._call_annotations})

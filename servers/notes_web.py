@@ -20,7 +20,6 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastmcp import FastMCP
-from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from pydantic import Field
 from starlette.middleware import Middleware
@@ -29,6 +28,7 @@ from starlette.responses import JSONResponse
 
 from common.guard import MCPTelemetryMiddleware
 from common.utils import (
+    AnnotatedBM25SearchTransform,
     detect_low_quality_scrape,
     extract_markdown_outline,
     format_http_error,
@@ -85,13 +85,14 @@ READ_ONLY_ANNOTATIONS = {
     "readOnlyHint": True,
     "destructiveHint": False,
     "idempotentHint": True,
+    "openWorldHint": False,
 }
 
 mcp = FastMCP(
     name=_notes_mcp_name(),
     instructions=_build_server_instructions(),
     transforms=[
-        BM25SearchTransform(
+        AnnotatedBM25SearchTransform(
             max_results=6,
             always_visible=PINNED_TOOLS,
             search_tool_name="search_tools",
@@ -3031,7 +3032,7 @@ async def web_interact_start(
         "title": "Run Browser Interaction Action (Firecrawl v2)",
         "readOnlyHint": False,
         "destructiveHint": False,
-        "openWorldHint": True,
+        "openWorldHint": False,
     }
 )
 async def web_interact_action(
@@ -3146,6 +3147,7 @@ async def web_interact_action(
         "title": "Stop Interactive Browser Session (Firecrawl v2)",
         "readOnlyHint": False,
         "destructiveHint": False,
+        "openWorldHint": False,
     }
 )
 async def web_interact_stop(

@@ -82,6 +82,12 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
         schema = tool.input_schema
         assert schema.get("type") == "object"
         assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
+        ann = tool.annotations
+        assert ann is not None
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is False
+        assert ann.idempotent_hint is True
+        assert ann.open_world_hint is False
         if tool.name not in {"search_tools", "call_tool"}:
             props = schema.get("properties") or {}
             assert props, f"{tool.name} must declare parameter properties"
@@ -116,6 +122,13 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
         schema = tool.input_schema
         assert schema.get("type") == "object"
         assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
+        if tool.name not in expected_writes:
+            ann = tool.annotations
+            assert ann is not None
+            assert ann.read_only_hint is True
+            assert ann.destructive_hint is False
+            assert ann.idempotent_hint is True
+            assert ann.open_world_hint is False
         if tool.name not in {"search_tools", "call_tool"}:
             props = schema.get("properties") or {}
             assert props, f"{tool.name} must declare parameter properties"
@@ -142,12 +155,13 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
         schema = tool.input_schema
         assert schema.get("type") == "object"
         assert "$defs" not in json.dumps(schema), f"Nested $defs found in {tool.name}: {schema}"
+        ann = tool.annotations
+        assert ann is not None
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is False
+        assert ann.idempotent_hint is True
+        assert ann.open_world_hint is False
         if tool.name not in {"search_tools", "call_tool"}:
-            ann = tool.annotations
-            assert ann is not None
-            assert ann.read_only_hint is True
-            assert ann.destructive_hint is False
-            assert ann.open_world_hint is True
             props = schema.get("properties") or {}
             assert props, f"{tool.name} must declare parameter properties"
             for pname, pspec in props.items():
