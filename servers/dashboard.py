@@ -748,14 +748,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .badge-info { background: color-mix(in srgb, var(--primary) 14%, transparent); color: var(--primary); }
     .badge-neutral { border: 1px solid var(--border); color: var(--muted); }
 
-    .probe-meta, .cache-summary-grid {
+    .probe-meta {
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
       padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); font-size: 12px;
     }
-    .cache-summary-grid {
-      margin-top: 0; padding: 12px 14px; border-radius: 16px; border: 1px solid var(--card-border);
-    }
-    .probe-meta > div, .cache-summary-grid > div { min-width: 0; }
+    .probe-meta > div { min-width: 0; }
     .probe-val { font-weight: 600; margin-top: 2px; overflow-wrap: break-word; }
 
     .kpi-val { font-size: 28px; font-weight: 600; margin: 10px 0 8px; line-height: 1.1; }
@@ -775,15 +772,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .progress-track { width: 100%; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
     .progress-fill { height: 100%; border-radius: 999px; transition: width 0.55s cubic-bezier(0.16, 1, 0.3, 1); }
-    .quota-chip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-    .quota-group-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      font-size: 12px; color: var(--muted); font-weight: 500;
+    .quota-card {
+      padding: 12px; border-radius: 16px; border: 1px solid var(--card-border);
+      background: color-mix(in srgb, var(--fg) 3%, transparent);
     }
+    .quota-chip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
     .quota-sub {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 4px 10px; margin-top: 6px; font-size: 12px; color: var(--muted);
     }
+    .fc-slot-list {
+      display: flex; flex-direction: column; gap: 8px;
+      margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+    }
+    .fc-slot-item { display: flex; flex-direction: column; gap: 3px; }
+    .fc-slot-item + .fc-slot-item { padding-top: 8px; border-top: 1px dashed var(--border); }
+    .fc-slot-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 6px 8px; font-size: 12px;
+    }
+    .fc-slot-item .quota-sub { margin-top: 0; }
 
     .domain-bar { width: 100%; height: 10px; border-radius: 999px; overflow: hidden; display: flex; gap: 2px; background: var(--border); }
     .domain-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -867,8 +875,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
       .kpi-val { font-size: 24px; margin: 8px 0 6px; }
       .kpi-foot { gap: 4px 8px; line-height: 1.35; }
-      .probe-meta, .cache-summary-grid { gap: 6px; padding-top: 10px; margin-top: 10px; }
-      .cache-summary-grid { padding: 10px 12px; }
+      .probe-meta { gap: 6px; padding-top: 10px; margin-top: 10px; }
 
       .chart-box { height: 210px; }
       #metricSeg, #logFilterSeg { width: 100%; display: flex; }
@@ -1102,44 +1109,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- Section 4: Unified API Quotas + Top Tools -->
     <section class="grid-12 stagger-in" style="animation-delay: 220ms;">
-      <div class="apple-card-static col-6" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          <div class="card-head" style="align-items:center;">
-            <h2 class="card-title">API 配额与重置</h2>
-            <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新配额</button>
-          </div>
-
-          <div id="keenableStatusWrap"></div>
-
-          <div class="quota-group-head">
-            <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Key 池</span>
-            <span class="num" id="fcPoolSummary">--</span>
-          </div>
-          <div id="fcSlotsWrap" style="display:flex;flex-direction:column;gap:10px;"></div>
-
-          <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
-              <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi 月度配额</span>
-              <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
-            </div>
-            <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
-            <div class="quota-sub num" id="serpQuotaMeta">重置：--</div>
-          </div>
+      <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card-head" style="align-items:center;">
+          <h2 class="card-title">API 配额与重置</h2>
+          <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新配额</button>
         </div>
 
-        <div class="cache-summary-grid">
-          <div>
-            <div class="muted">本地缓存条目</div>
-            <div class="probe-val num" id="cacheEntries">--</div>
+        <div id="keenableStatusWrap"></div>
+        <div id="fcSlotsWrap"></div>
+
+        <div class="quota-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
+            <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi 月度配额</span>
+            <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
           </div>
-          <div>
-            <div class="muted">累计省下 Credits</div>
-            <div class="probe-val num" id="cacheSavedTotal">--</div>
-          </div>
-          <div>
-            <div class="muted">今日 FC 已用</div>
-            <div class="probe-val num" id="todayCreditsUsed">--</div>
-          </div>
+          <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
+          <div class="quota-sub num" id="serpQuotaMeta">重置：--</div>
         </div>
       </div>
 
@@ -1582,17 +1567,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const serpLim = typeof travelAcc.searches_per_month === 'number' && travelAcc.searches_per_month > 0 ? travelAcc.searches_per_month : null;
       const fcRemEl = document.getElementById('kpiFcRemaining');
       const fcWrapEl = document.getElementById('kpiFcWrap');
-      const fcSumEl = document.getElementById('fcPoolSummary');
       if (fc.configured) {
         const fcRemNum = typeof fc.total_remaining_credits === 'number' ? fc.total_remaining_credits : null;
         const fcRemTxt = fcRemNum !== null ? fcRemNum.toLocaleString() : '--';
         fcRemEl.textContent = fcRemTxt;
         fcWrapEl.title = `Firecrawl (${fc.total_accounts || 0} 个账号) 剩余 ${fcRemTxt} cr`;
-        fcSumEl.textContent = `${fc.total_accounts || 0} 账号 · 剩 ${fcRemTxt} cr`;
       } else {
         fcRemEl.textContent = '未配置';
         fcWrapEl.title = '未配置 Firecrawl API Key';
-        fcSumEl.textContent = '未配置';
       }
 
       const serpRemEl = document.getElementById('kpiSerpRemaining');
@@ -1633,13 +1615,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('serpQuotaBar').style.width = '0%';
         serpMetaEl.innerHTML = '<span>重置：--</span>';
       }
-
-      const travelCache = travel.cache || {};
-      const totalCacheEntries = (notes.online ? (nd.cache_entries ?? 0) : 0) + (travel.online ? (travelCache.entries ?? 0) : 0);
-      const totalCacheSaved = (notes.online ? (nd.estimated_credits_saved ?? 0) : 0) + (travel.online ? (travelCache.hits ?? 0) : 0);
-      document.getElementById('cacheEntries').textContent = (notes.online || travel.online) ? `${totalCacheEntries} 条` : '--';
-      document.getElementById('cacheSavedTotal').textContent = (notes.online || travel.online) ? `${totalCacheSaved} cr` : '--';
-      document.getElementById('todayCreditsUsed').textContent = notes.online ? `${nd.today_credits_used ?? 0} cr` : '--';
 
       const kb = data.keenable || nd.keenable || {};
       const kbEl = document.getElementById('keenableStatusWrap');
@@ -1685,33 +1660,63 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const slotsEl = document.getElementById('fcSlotsWrap');
       const accounts = fc.accounts || [];
       if (!accounts.length) {
-        slotsEl.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center;font-size:12px;">尚未探测到 Firecrawl Key 池配置或 Notes 服务离线</div>`;
+        slotsEl.innerHTML = `
+          <div class="quota-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
+              <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl 配额</span>
+              <span class="num muted">${fc.configured ? '--' : '未配置'}</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:0%;background:var(--chart-2);"></div></div>
+            <div class="quota-sub"><span>尚未探测到 Firecrawl Key 池配置或 Notes 服务离线</span></div>
+          </div>
+        `;
       } else {
-        slotsEl.innerHTML = accounts.map(acc => {
+        let totalRem = 0;
+        let hasAnyRem = false;
+        let totalPlan = 0;
+        let hasAnyPlan = false;
+        for (const acc of accounts) {
+          if (typeof acc.remaining_credits === 'number') {
+            hasAnyRem = true;
+            totalRem += Math.max(0, acc.remaining_credits);
+          }
+          if (typeof acc.plan_credits === 'number' && acc.plan_credits > 0) {
+            hasAnyPlan = true;
+            totalPlan += acc.plan_credits;
+          }
+        }
+        if (typeof fc.total_remaining_credits === 'number') {
+          hasAnyRem = true;
+          totalRem = Math.max(0, fc.total_remaining_credits);
+        }
+        const effPlan = hasAnyPlan ? totalPlan : 0;
+        const totalPct = hasAnyRem
+          ? (effPlan > 0 ? Math.max(0, Math.min(100, Math.round((totalRem / effPlan) * 100))) : (totalRem > 0 ? 100 : 0))
+          : 0;
+        const totalQuotaTxt = hasAnyRem
+          ? (effPlan > 0 ? `${totalRem.toLocaleString()} / ${effPlan.toLocaleString()} cr` : `${totalRem.toLocaleString()} cr`)
+          : '--';
+        const rowsHtml = accounts.map(acc => {
           const rem = typeof acc.remaining_credits === 'number' ? acc.remaining_credits : null;
           const hasPlan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0;
-          const plan = hasPlan ? acc.plan_credits : 500;
-          const pct = rem !== null ? Math.max(0, Math.min(100, Math.round((rem / plan) * 100))) : 0;
           const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
           const statusLbl = acc.is_active ? '当前活跃' : acc.status === 'active' ? '热备就绪' : esc(acc.status);
-          const barCol = acc.is_active ? 'var(--success)' : acc.status === 'active' ? 'var(--chart-1)' : 'var(--error)';
           const quotaTxt = rem !== null
-            ? (hasPlan ? `${rem.toLocaleString()} / ${plan.toLocaleString()} cr` : `${rem.toLocaleString()} cr`)
+            ? (hasPlan ? `${rem.toLocaleString()} / ${acc.plan_credits.toLocaleString()} cr` : `${rem.toLocaleString()} cr`)
             : esc(acc.error || '--');
           const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || '一次性额度 / 无自动重置';
           const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
           const cdTxt = cdSec > 0 ? `冷却剩 ${fmtDurationShort(cdSec)}` : '';
           return `
-            <div style="padding:12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);">
-              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div class="fc-slot-item">
+              <div class="fc-slot-head">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <span style="font-weight:600;">Slot #${acc.slot}</span>
                   <span class="mono muted">${esc(acc.key_hint)}</span>
                   <span class="badge ${badgeCls}">${statusLbl}</span>
                 </div>
                 <span class="num" style="font-weight:600;">${quotaTxt}</span>
               </div>
-              <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${barCol};"></div></div>
               <div class="quota-sub num">
                 <span>${esc(resetHint)}</span>
                 ${cdTxt ? `<span>${esc(cdTxt)}</span>` : ''}
@@ -1719,6 +1724,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </div>
           `;
         }).join('');
+        slotsEl.innerHTML = `
+          <div class="quota-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl 配额</span>
+                ${accounts.length > 1 ? `<span class="muted num">${accounts.length} 账号</span>` : ''}
+              </div>
+              <span class="num" style="font-weight:600;">${totalQuotaTxt}</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${totalPct}%;background:var(--chart-2);"></div></div>
+            <div class="fc-slot-list">${rowsHtml}</div>
+          </div>
+        `;
       }
     }
 

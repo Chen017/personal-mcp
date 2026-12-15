@@ -74,7 +74,7 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
    - `web_scrape`: Unified webpage & remote PDF reader. Automatically detects PDFs (including dynamic download links) and routes them to Firecrawl PDF parsing (`pdf_mode`), while regular webpages try Keenable Fetch first (0 Firecrawl credits) and automatically escalate to Firecrawl `/scrape` on JS shells, anti-bot walls, or `wait_for_ms` / `force_firecrawl=True`. Full Markdown is cached locally (~30 min TTL) for zero-credit `offset` pagination, `outline` inspection, and `find_keyword` jumping. If `web_scrape` returns `quality_warning`, retry once with `wait_for_ms=3000` (or `pdf_mode="ocr"` for scanned PDFs) or report the anti-bot/login wall honestly.
    - `web_map`: Enumerates sub-page and nested PDF URLs on any website via Firecrawl `/map` before selectively calling `web_scrape` or `web_batch_scrape`.
    - `web_batch_scrape`: Scrapes multiple URLs through the same smart cache -> Keenable -> Firecrawl escalation pipeline (always confirm with the user before passing `confirm_large=True`).
-   - Whenever Firecrawl credits were consumed in a turn (`burst_total_credits > 0`, `burst_pending_or_unknown` is true, or `notices` is non-empty; excluding `web_check_credit_usage`), append one concise summary line at the very end of the final response by reading `credit_usage.burst_summary` from the tool response with the HIGHEST `burst_seq` (copy `burst_total_credits`, `burst_breakdown`, and `today_credits_used`, prefixing `~` if `burst_estimated` is true). Omit this credit line completely when `burst_total_credits == 0`.
+   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from zero-credit Keenable routing (`keenable_calls`, `keenable_breakdown`). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable when `keenable_calls > 0`.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
@@ -601,6 +601,8 @@ class _FirecrawlBurstLedger:
         has_estimated = False
         has_pending_or_unknown = False
         buckets: OrderedDict[str, list[Any]] = OrderedDict()
+        keenable_buckets: OrderedDict[str, int] = OrderedDict()
+        keenable_calls = 0
 
         for e in self._entries:
             if e.precision == "estimated":
@@ -609,6 +611,14 @@ class _FirecrawlBurstLedger:
                 has_pending_or_unknown = True
             if not e.cached and not e.is_error and isinstance(e.routing_credits_saved, (int, float)):
                 total_saved_by_routing += e.routing_credits_saved
+
+            if e.precision == "routed_zero":
+                keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
+                keenable_calls += 1
+                continue
+            if e.provider == "mixed" and not e.cached and not e.is_error and e.routing_credits_saved > 0:
+                keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
+                keenable_calls += 1
 
             if e.cached:
                 label = f"{e.tool} [cached]"
@@ -625,10 +635,6 @@ class _FirecrawlBurstLedger:
             elif e.precision == "unknown":
                 label = f"{e.tool} [unknown]"
                 known = False
-                amt = 0
-            elif e.precision == "routed_zero":
-                label = f"{e.tool} [{e.provider or 'free'}: 0]"
-                known = True
                 amt = 0
             elif e.credits_used == 0:
                 label = f"{e.tool} [0/unbilled]"
@@ -671,6 +677,10 @@ class _FirecrawlBurstLedger:
             "burst_breakdown": " + ".join(parts),
             "today_credits_used": self.get_today_credits(),
         }
+        if keenable_calls > 0:
+            keenable_parts = [f"{t} ×{cnt}" if cnt > 1 else f"{t}: 1" for t, cnt in keenable_buckets.items()]
+            summary["keenable_calls"] = keenable_calls
+            summary["keenable_breakdown"] = ", ".join(keenable_parts)
         if total_saved_by_routing > 0:
             summary["burst_credits_saved_by_routing"] = total_saved_by_routing
         if self._notices:

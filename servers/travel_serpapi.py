@@ -11,6 +11,7 @@ import subprocess
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -197,6 +198,7 @@ Key usage notes:
   - Hotel guest reviews: paginated reviews sorted by helpfulness/date/score with source or topic filters (`hotels_get_reviews`).
   - Generic SerpApi fallback: query specialized SerpApi engines such as `google_scholar` / `google_scholar_author` / `google_scholar_cite` (academic papers, citations, h-index, author profiles), `google_travel_explore` (flexible date/destination cheap flight exploration), `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`; pass `json_restrictor` in `params` to slim large payloads).
   - Account & cache diagnostics: check monthly SerpApi quota, remaining searches, hourly rate limit, and local cache stats (`serpapi_check_account`).
+  - Per-turn receipt: query tools include `serpapi_usage.burst_summary` (`burst_seq`, `burst_total_searches`, `burst_breakdown`, and optional `burst_cached_calls`, with no daily total). Read from the highest `burst_seq` in the turn when reporting API usage.
 """.strip()
 
 
@@ -330,8 +332,95 @@ class _TokenContextStore:
         return dict(payload)
 
 
+@dataclass
+class _SerpApiBurstEntry:
+    tool: str
+    searches_used: int
+    cached: bool
+
+
+class _SerpApiBurstLedger:
+    """In-memory per-turn SerpApi burst tracker (no daily counter or disk persistence)."""
+
+    def __init__(self) -> None:
+        self._seq = 0
+        self._last_ts = 0.0
+        self._entries: list[_SerpApiBurstEntry] = []
+
+    def reset(self) -> None:
+        self._seq = 0
+        self._last_ts = 0.0
+        self._entries = []
+
+    def _gap_seconds(self) -> float:
+        raw = os.getenv("SERPAPI_BURST_GAP_SECONDS", "90").strip()
+        try:
+            return max(5.0, float(raw))
+        except ValueError:
+            return 90.0
+
+    def record(
+        self,
+        *,
+        tool: str,
+        cached: bool,
+        started_at: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else now
+        effective_start = ts if started_at is None else min(ts, started_at)
+        if self._entries and (effective_start - self._last_ts) > self._gap_seconds():
+            self._seq = 0
+            self._entries = []
+        self._last_ts = max(self._last_ts, ts) if self._entries else ts
+        self._seq += 1
+
+        used = 0 if cached else 1
+        self._entries.append(_SerpApiBurstEntry(tool=tool, searches_used=used, cached=cached))
+
+        total_searches = sum(e.searches_used for e in self._entries)
+        cached_calls = sum(1 for e in self._entries if e.cached)
+        billed_counts: OrderedDict[str, int] = OrderedDict()
+        for e in self._entries:
+            if not e.cached and e.searches_used > 0:
+                billed_counts[e.tool] = billed_counts.get(e.tool, 0) + e.searches_used
+
+        parts = [f"{t} ×{cnt}: {cnt}" if cnt > 1 else f"{t}: {cnt}" for t, cnt in billed_counts.items()]
+        summary: dict[str, Any] = {
+            "burst_seq": self._seq,
+            "burst_total_searches": total_searches,
+            "burst_breakdown": ", ".join(parts),
+        }
+        if cached_calls > 0:
+            summary["burst_cached_calls"] = cached_calls
+        return summary
+
+
 _cache = _TravelLRUCache()
 _token_store = _TokenContextStore()
+_serpapi_burst_ledger = _SerpApiBurstLedger()
+
+
+def _attach_serpapi_usage(
+    payload: dict[str, Any],
+    *,
+    tool: str,
+    cached: bool,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    out = dict(payload)
+    out["serpapi_usage"] = {
+        "provider": "serpapi",
+        "tool": tool,
+        "searches_used": 0 if cached else 1,
+        "cached": cached,
+        "burst_summary": _serpapi_burst_ledger.record(
+            tool=tool,
+            cached=cached,
+            started_at=started_at,
+        ),
+    }
+    return out
 
 
 def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
@@ -341,6 +430,7 @@ def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     _loop_clients.clear()
     _cache.clear()
     _token_store.clear()
+    _serpapi_burst_ledger.reset()
     _account_status_cache = None
 
 
@@ -1024,6 +1114,7 @@ async def flights_search(
         "deep_search": deep_search,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_flights", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi flight search failed."}
@@ -1041,15 +1132,20 @@ async def flights_search(
     }
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "query": query_meta,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No flights found for this query."),
-            "price_insights": None,
-            "best_flights": [],
-            "other_flights": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "query": query_meta,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No flights found for this query."),
+                "price_insights": None,
+                "best_flights": [],
+                "other_flights": [],
+            },
+            tool="flights_search",
+            cached=cached,
+            started_at=started_at,
+        )
 
     token_ctx = {
         "departure_id": dep_id,
@@ -1085,7 +1181,7 @@ async def flights_search(
         result["filtered_unpriced_count"] = filtered_unpriced
     if len(best) + len(other) < total_available:
         result["truncated"] = True
-    return result
+    return _attach_serpapi_usage(result, tool="flights_search", cached=cached, started_at=started_at)
 
 
 @mcp.tool(annotations={"title": "Get Return Flights (Round-Trip Step 2)", **READ_ANNOTATIONS})
@@ -1203,6 +1299,7 @@ async def flights_get_return_flights(
         "deep_search": deep_search,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_flights", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi return flights lookup failed."}
@@ -1219,15 +1316,20 @@ async def flights_get_return_flights(
     }
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "query": query_meta,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No matching return flights found."),
-            "price_insights": None,
-            "best_flights": [],
-            "other_flights": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "query": query_meta,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No matching return flights found."),
+                "price_insights": None,
+                "best_flights": [],
+                "other_flights": [],
+            },
+            tool="flights_get_return_flights",
+            cached=cached,
+            started_at=started_at,
+        )
 
     token_ctx = {
         "departure_id": dep_id,
@@ -1263,7 +1365,7 @@ async def flights_get_return_flights(
         result["filtered_unpriced_count"] = filtered_unpriced
     if len(best) + len(other) < total_available:
         result["truncated"] = True
-    return result
+    return _attach_serpapi_usage(result, tool="flights_get_return_flights", cached=cached, started_at=started_at)
 
 
 @mcp.tool(annotations={"title": "Get Flight Booking Options & Cross-Region Prices", **READ_ANNOTATIONS})
@@ -1414,22 +1516,28 @@ async def flights_get_booking_options(
     else:
         params["selected_flights_json"] = json.dumps(selected_flights, ensure_ascii=False, separators=(",", ":"))
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_flights", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi booking options lookup failed."}
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No booking options returned for this itinerary."),
-            "selected_flights": [],
-            "baggage_prices": {},
-            "booking_options": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "currency": eff_currency,
+                "gl": eff_gl,
+                "hl": eff_hl,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No booking options returned for this itinerary."),
+                "selected_flights": [],
+                "baggage_prices": {},
+                "booking_options": [],
+            },
+            tool="flights_get_booking_options",
+            cached=cached,
+            started_at=started_at,
+        )
 
     val_options = raw.get("booking_options")
     raw_options: list[Any] = val_options if isinstance(val_options, list) else []
@@ -1453,15 +1561,20 @@ async def flights_get_booking_options(
     raw_selected: list[Any] = val_selected if isinstance(val_selected, list) else []
     slim_selected = [_slim_itinerary(it) for it in raw_selected if isinstance(it, dict)]
 
-    return {
-        "cached": cached,
-        "currency": eff_currency,
-        "gl": eff_gl,
-        "hl": eff_hl,
-        "selected_flights": slim_selected,
-        "baggage_prices": raw.get("baggage_prices") or {},
-        "booking_options": booking_options,
-    }
+    return _attach_serpapi_usage(
+        {
+            "cached": cached,
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "selected_flights": slim_selected,
+            "baggage_prices": raw.get("baggage_prices") or {},
+            "booking_options": booking_options,
+        },
+        tool="flights_get_booking_options",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 @mcp.tool(annotations={"title": "Search Hotels (Google Hotels)", **READ_ANNOTATIONS})
@@ -1559,6 +1672,7 @@ async def hotels_search(
         "next_page_token": (next_page_token or "").strip() or None,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_hotels", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel search failed."}
@@ -1575,15 +1689,20 @@ async def hotels_search(
     }
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "query": query_meta,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No hotels found for this query."),
-            "total_results": 0,
-            "properties": [],
-            "next_page_token": None,
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "query": query_meta,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No hotels found for this query."),
+                "total_results": 0,
+                "properties": [],
+                "next_page_token": None,
+            },
+            tool="hotels_search",
+            cached=cached,
+            started_at=started_at,
+        )
 
     properties = [_slim_hotel_property(p) for p in (raw.get("properties") or []) if isinstance(p, dict)]
 
@@ -1615,7 +1734,7 @@ async def hotels_search(
     if non_matching_list:
         out["non_matching_total"] = len(non_matching_list)
         out["non_matching_properties"] = non_matching_summary
-    return out
+    return _attach_serpapi_usage(out, tool="hotels_search", cached=cached, started_at=started_at)
 
 
 @mcp.tool(annotations={"title": "Get Hotel Property Details & OTA Prices", **READ_ANNOTATIONS})
@@ -1674,19 +1793,25 @@ async def hotels_get_property_details(
         "hl": eff_hl,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_hotels", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel property details lookup failed."}
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "property_token": tok,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No property details returned."),
-            "featured_prices": [],
-            "prices": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "property_token": tok,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No property details returned."),
+                "featured_prices": [],
+                "prices": [],
+            },
+            tool="hotels_get_property_details",
+            cached=cached,
+            started_at=started_at,
+        )
 
     val_breakdown = raw.get("reviews_breakdown")
     raw_breakdown: list[Any] = val_breakdown if isinstance(val_breakdown, list) else []
@@ -1707,30 +1832,35 @@ async def hotels_get_property_details(
     featured_prices = [_slim_hotel_price_offer(o) for o in (raw.get("featured_prices") or []) if isinstance(o, dict)]
     prices = [_slim_hotel_price_offer(o) for o in (raw.get("prices") or []) if isinstance(o, dict)]
 
-    return {
-        "cached": cached,
-        "property_token": tok,
-        "name": raw.get("name", ""),
-        "type": raw.get("type", ""),
-        "hotel_class": raw.get("extracted_hotel_class") or raw.get("hotel_class"),
-        "address": raw.get("address", ""),
-        "phone": raw.get("phone", ""),
-        "link": raw.get("link", ""),
-        "check_in_time": raw.get("check_in_time", ""),
-        "check_out_time": raw.get("check_out_time", ""),
-        "overall_rating": raw.get("overall_rating"),
-        "reviews": raw.get("reviews"),
-        "location_rating": raw.get("location_rating"),
-        "amenities": [a for a in (raw.get("amenities") or []) if isinstance(a, str)],
-        "excluded_amenities": [a for a in (raw.get("excluded_amenities") or []) if isinstance(a, str)],
-        "nearby_places": _slim_nearby_places(raw.get("nearby_places"), limit=5),
-        "reviews_breakdown": reviews_breakdown,
-        "featured_prices": featured_prices,
-        "prices": prices,
-        "currency": eff_currency,
-        "gl": eff_gl,
-        "hl": eff_hl,
-    }
+    return _attach_serpapi_usage(
+        {
+            "cached": cached,
+            "property_token": tok,
+            "name": raw.get("name", ""),
+            "type": raw.get("type", ""),
+            "hotel_class": raw.get("extracted_hotel_class") or raw.get("hotel_class"),
+            "address": raw.get("address", ""),
+            "phone": raw.get("phone", ""),
+            "link": raw.get("link", ""),
+            "check_in_time": raw.get("check_in_time", ""),
+            "check_out_time": raw.get("check_out_time", ""),
+            "overall_rating": raw.get("overall_rating"),
+            "reviews": raw.get("reviews"),
+            "location_rating": raw.get("location_rating"),
+            "amenities": [a for a in (raw.get("amenities") or []) if isinstance(a, str)],
+            "excluded_amenities": [a for a in (raw.get("excluded_amenities") or []) if isinstance(a, str)],
+            "nearby_places": _slim_nearby_places(raw.get("nearby_places"), limit=5),
+            "reviews_breakdown": reviews_breakdown,
+            "featured_prices": featured_prices,
+            "prices": prices,
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+        },
+        tool="hotels_get_property_details",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1786,24 +1916,36 @@ async def hotels_price_calendar(
         "hl": eff_hl,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_hotels_price_calendar", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel price calendar lookup failed."}
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "property_token": tok,
-            "start_date": start_date.strip(),
-            "end_date": end_date.strip(),
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No price calendar data available."),
-            "summary": {"total_days": 0, "priced_days": 0, "min_price": None, "max_price": None, "cheapest_5_days": []},
-            "days": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "property_token": tok,
+                "start_date": start_date.strip(),
+                "end_date": end_date.strip(),
+                "currency": eff_currency,
+                "gl": eff_gl,
+                "hl": eff_hl,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No price calendar data available."),
+                "summary": {
+                    "total_days": 0,
+                    "priced_days": 0,
+                    "min_price": None,
+                    "max_price": None,
+                    "cheapest_5_days": [],
+                },
+                "days": [],
+            },
+            tool="hotels_price_calendar",
+            cached=cached,
+            started_at=started_at,
+        )
 
     raw_days = raw.get("prices") or raw.get("calendar") or raw.get("daily_prices") or []
     days: list[dict[str, Any]] = []
@@ -1836,23 +1978,28 @@ async def hotels_price_calendar(
     max_price = priced_days[-1][0] if priced_days else None
     cheapest_5 = [entry for _, entry in priced_days[:5]]
 
-    return {
-        "cached": cached,
-        "property_token": tok,
-        "start_date": start_date.strip(),
-        "end_date": end_date.strip(),
-        "currency": eff_currency,
-        "gl": eff_gl,
-        "hl": eff_hl,
-        "summary": {
-            "total_days": len(days),
-            "priced_days": len(priced_days),
-            "min_price": min_price,
-            "max_price": max_price,
-            "cheapest_5_days": cheapest_5,
+    return _attach_serpapi_usage(
+        {
+            "cached": cached,
+            "property_token": tok,
+            "start_date": start_date.strip(),
+            "end_date": end_date.strip(),
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "summary": {
+                "total_days": len(days),
+                "priced_days": len(priced_days),
+                "min_price": min_price,
+                "max_price": max_price,
+                "cheapest_5_days": cheapest_5,
+            },
+            "days": days,
         },
-        "days": days,
-    }
+        tool="hotels_price_calendar",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 @mcp.tool(annotations={"title": "Get Hotel Reviews (Google Hotels)", **READ_ANNOTATIONS})
@@ -1899,22 +2046,28 @@ async def hotels_get_reviews(
         "next_page_token": (next_page_token or "").strip() or None,
     }
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_hotels_reviews", params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi hotel reviews lookup failed."}
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "property_token": tok,
-            "sort_by": sort_by,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No reviews found."),
-            "returned_count": 0,
-            "reviews": [],
-            "next_page_token": None,
-            "sources": [],
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "property_token": tok,
+                "sort_by": sort_by,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No reviews found."),
+                "returned_count": 0,
+                "reviews": [],
+                "next_page_token": None,
+                "sources": [],
+            },
+            tool="hotels_get_reviews",
+            cached=cached,
+            started_at=started_at,
+        )
 
     val_reviews = raw.get("reviews")
     raw_reviews: list[Any] = val_reviews if isinstance(val_reviews, list) else []
@@ -1946,15 +2099,20 @@ async def hotels_get_reviews(
 
     val_pag = raw.get("serpapi_pagination")
     pagination: dict[str, Any] = val_pag if isinstance(val_pag, dict) else {}
-    return {
-        "cached": cached,
-        "property_token": tok,
-        "sort_by": sort_by,
-        "returned_count": len(reviews),
-        "reviews": reviews,
-        "next_page_token": pagination.get("next_page_token"),
-        "sources": raw.get("sources") if isinstance(raw.get("sources"), list) else [],
-    }
+    return _attach_serpapi_usage(
+        {
+            "cached": cached,
+            "property_token": tok,
+            "sort_by": sort_by,
+            "returned_count": len(reviews),
+            "reviews": reviews,
+            "next_page_token": pagination.get("next_page_token"),
+            "sources": raw.get("sources") if isinstance(raw.get("sources"), list) else [],
+        },
+        tool="hotels_get_reviews",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 def _strip_serpapi_metadata(raw: dict[str, Any]) -> dict[str, Any]:
@@ -2014,58 +2172,79 @@ async def serpapi_raw_search(
     safe_params.pop("engine", None)
     safe_params.pop("no_cache", None)
 
+    started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search(clean_engine, safe_params)
     if req_err or raw is None:
         return {"isError": True, "error": req_err or f"SerpApi raw search failed for engine '{clean_engine}'."}
 
     if raw.get("_no_results"):
-        return {
-            "cached": cached,
-            "engine": clean_engine,
-            "output": output,
-            "no_results": True,
-            "message": str(raw.get("_message") or "No results returned."),
-            "data": {},
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "engine": clean_engine,
+                "output": output,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No results returned."),
+                "data": {},
+            },
+            tool="serpapi_raw_search",
+            cached=cached,
+            started_at=started_at,
+        )
 
     cleaned = _strip_serpapi_metadata(raw)
 
     if output == "md":
         md = _render_raw_markdown(clean_engine, cleaned)
         truncated = len(md) > clamped_max
-        return {
-            "cached": cached,
-            "engine": clean_engine,
-            "output": "md",
-            "truncated": truncated,
-            "content": truncate_text(
-                md,
-                max_chars=clamped_max,
-                hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
-            ),
-        }
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "engine": clean_engine,
+                "output": "md",
+                "truncated": truncated,
+                "content": truncate_text(
+                    md,
+                    max_chars=clamped_max,
+                    hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
+                ),
+            },
+            tool="serpapi_raw_search",
+            cached=cached,
+            started_at=started_at,
+        )
 
     serialized = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
     if len(serialized) <= clamped_max:
-        return {
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "engine": clean_engine,
+                "output": "json",
+                "truncated": False,
+                "data": cleaned,
+            },
+            tool="serpapi_raw_search",
+            cached=cached,
+            started_at=started_at,
+        )
+
+    return _attach_serpapi_usage(
+        {
             "cached": cached,
             "engine": clean_engine,
             "output": "json",
-            "truncated": False,
-            "data": cleaned,
-        }
-
-    return {
-        "cached": cached,
-        "engine": clean_engine,
-        "output": "json",
-        "truncated": True,
-        "content": truncate_text(
-            serialized,
-            max_chars=clamped_max,
-            hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
-        ),
-    }
+            "truncated": True,
+            "content": truncate_text(
+                serialized,
+                max_chars=clamped_max,
+                hint="Pass SerpApi json_restrictor in params to slim fields, narrow query params, or raise max_chars up to 32000.",
+            ),
+        },
+        tool="serpapi_raw_search",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 @mcp.tool(annotations={"title": "Check SerpApi Account Quota & Cache Stats", **READ_ANNOTATIONS})

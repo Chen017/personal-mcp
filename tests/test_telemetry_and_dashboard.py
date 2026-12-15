@@ -418,6 +418,14 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="kpiFcRemaining"' in r_home.text
         assert 'id="kpiSerpRemaining"' in r_home.text
         assert 'id="keenableStatusWrap"' in r_home.text
+        assert 'id="fcSlotsWrap"' in r_home.text
+        assert "Firecrawl 配额" in r_home.text
+        assert "fc-slot-list" in r_home.text
+        assert 'id="fcPoolSummary"' not in r_home.text
+        assert 'id="cacheEntries"' not in r_home.text
+        assert 'id="cacheSavedTotal"' not in r_home.text
+        assert 'id="todayCreditsUsed"' not in r_home.text
+        assert "cache-summary-grid" not in r_home.text
         assert "API 配额与重置" in r_home.text
         assert "firecrawl账号剩余" not in r_home.text
         assert 'id="ghCoreBar"' not in r_home.text

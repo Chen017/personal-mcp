@@ -1038,3 +1038,97 @@ async def test_serpapi_account_renewal_date_and_reset_day_fallback(monkeypatch: 
         assert with_cfg["reset_source"] == "configured"
         assert isinstance(with_cfg["plan_renewal_date"], str)
         assert with_cfg["plan_renewal_date"].endswith("-18")
+        assert "serpapi_usage" not in with_cfg
+
+
+@pytest.mark.asyncio
+async def test_serpapi_usage_burst_receipt_and_no_daily_total() -> None:
+    class _BurstTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            if qs.get("engine") == "google_hotels":
+                return httpx.Response(
+                    200,
+                    json={"properties": [{"name": "Hotel Burst", "property_token": "ht_b1"}]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "best_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "time": "2027-04-01 09:00"},
+                                    "arrival_airport": {"id": "NRT", "time": "2027-04-01 14:30"},
+                                    "duration": 270,
+                                    "airline": "ANA",
+                                    "flight_number": "NH 812",
+                                }
+                            ],
+                            "total_duration": 270,
+                            "price": 3200,
+                        }
+                    ],
+                    "other_flights": [],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_BurstTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        r1 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {"origin": "HKG", "destination": "NRT", "outbound_date": "2027-04-01"},
+            )
+        )
+        u1 = r1["serpapi_usage"]
+        assert u1["provider"] == "serpapi"
+        assert u1["searches_used"] == 1
+        assert u1["cached"] is False
+        assert u1["burst_summary"] == {
+            "burst_seq": 1,
+            "burst_total_searches": 1,
+            "burst_breakdown": "flights_search: 1",
+        }
+        assert not any(k.startswith("today_") for k in u1["burst_summary"])
+
+        # Cached repeat call adds 0 searches and bumps burst_cached_calls
+        r2 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {"origin": "HKG", "destination": "NRT", "outbound_date": "2027-04-01"},
+            )
+        )
+        u2 = r2["serpapi_usage"]
+        assert u2["searches_used"] == 0
+        assert u2["cached"] is True
+        assert u2["burst_summary"] == {
+            "burst_seq": 2,
+            "burst_total_searches": 1,
+            "burst_breakdown": "flights_search: 1",
+            "burst_cached_calls": 1,
+        }
+
+        # Second live tool call in same burst accumulates
+        r3 = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {"query": "Tokyo", "check_in_date": "2027-04-01", "check_out_date": "2027-04-03"},
+            )
+        )
+        assert r3["serpapi_usage"]["burst_summary"] == {
+            "burst_seq": 3,
+            "burst_total_searches": 2,
+            "burst_breakdown": "flights_search: 1, hotels_search: 1",
+            "burst_cached_calls": 1,
+        }
+
+    # Direct ledger idle-gap reset check
+    travel_serpapi._serpapi_burst_ledger.reset()
+    travel_serpapi._serpapi_burst_ledger.record(tool="flights_search", cached=False, now=100.0)
+    reset_summary = travel_serpapi._serpapi_burst_ledger.record(tool="hotels_search", cached=False, now=250.0)
+    assert reset_summary == {
+        "burst_seq": 1,
+        "burst_total_searches": 1,
+        "burst_breakdown": "hotels_search: 1",
+    }

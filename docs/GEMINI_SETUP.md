@@ -95,31 +95,33 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_TRAVEL}/mcp" \
 
 ## 5. Saved Info Routing Cards (Instructions for Gemini)
 
-Keep Saved Info focused across **4 cards**: Gemini Custom Apps do not inject MCP `SERVER_INSTRUCTIONS` into the main model context (the main model sees Saved Info, exposed tool schemas/docstrings, and tool return payloads). Keep tool parameter details in tool schemas and return hints, while placing **routing boundaries, unmounted `@` fallbacks, BM25 English `search_tools` rules, and output receipt/credit formats** here.
+Keep Saved Info focused across **5 short cards** (keeping each card concise avoids Gemini's saved-info length/safety filter triggers): Gemini Custom Apps do not inject MCP `SERVER_INSTRUCTIONS` into the main model context (the main model sees Saved Info, exposed tool schemas/docstrings, and tool return payloads).
 
-Paste these **4 cards** into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>` and `<your-github-username>` with your values):
+Paste these **5 cards** into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>` and `<your-github-username>` with your values):
 
-### Card 1: Web Search, Verification & Conditional Firecrawl Receipt (`@Notes & Web Scraper`)
+### Card 1: Web Search & Reading Route (`@Notes & Web Scraper`)
 ```text
-Verify external facts, policies, specs, visas/admissions, and recent events from live tool outputs and cite real sources (never fabricate facts or links).
-- Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups.
-- Stage 2 (Escalate to @Notes & Web Scraper): Proactively call web_search (Keenable primary, 0 Firecrawl credits) and web_scrape (auto-handles webpages, anti-bot fallback, and remote PDFs via Firecrawl) whenever accuracy/freshness matters, built-in reading hits JS/WAF/PDF walls, subpage discovery (web_map) is needed to avoid missing subpages, or before making any negative claim ("does not exist / never published"). Read primary pages via offset/find_keyword rather than guessing from snippets. If @Notes & Web Scraper is not mounted when Stage 2 is needed, briefly ask me to reply with "@Notes & Web Scraper".
-- Firecrawl Receipt: Only when burst_total_credits > 0 in credit_usage.burst_summary (from the response with the HIGHEST burst_seq in the turn), append one concise summary line at the very end using burst_total_credits (with "~" prefix if burst_estimated is true), burst_breakdown, today_credits_used, and any non-empty notices—e.g. "Firecrawl 本次消耗：4 credits（web_scrape (PDF) ×4: 4）｜今日累计：12", matching my language. Omit this line completely when burst_total_credits is 0 (Keenable 0-credit calls / cache hits).
+Verify external facts, policies, specs, and recent events from live tools and cite real sources. Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups. Stage 2 (@Notes & Web Scraper): Proactively call web_search (Keenable, 0 Firecrawl credits) and web_scrape (webpages and remote PDFs with Firecrawl fallback) when accuracy matters, built-in reading is stale or incomplete (JS/PDF), when listing subpages (web_map), or before negative claims ("does not exist / never released"). Read full pages/PDFs via offset or find_keyword; if unmounted, ask me to reply with "@Notes & Web Scraper".
 ```
 
-### Card 2: `@Notes & Web Scraper` (SiYuan Notes Boundary)
+### Card 2: Unified API Receipt (`Firecrawl` / `Keenable` / `SerpApi`) & Citations
+```text
+API Receipt: At the end of a turn, if any web_* or Travel & Scholar tool ran (excluding web_check_credit_usage and serpapi_check_account), append one compact footer matching my language showing only providers actually used (read the highest burst_seq per provider): (1) Firecrawl (only if burst_total_credits > 0 or notices exist): "Firecrawl: 2 cr (web_scrape ×2: 2) | Today: 12" (use burst_breakdown with "~" if burst_estimated; omit 0-credit items); (2) Keenable (if keenable_calls > 0, no daily total): "Keenable: 0 cr (<keenable_breakdown>)"; (3) SerpApi (if serpapi_usage ran, no daily total): "SerpApi: <burst_total_searches> (<burst_breakdown>)" (or cached count if all cached). Omit completely if none ran. Format citations as [Title](https://example.com), never [1.2.3].
+```
+
+### Card 3: `@Notes & Web Scraper` (SiYuan Notes Boundary)
 ```text
 "My notes", "check my notes", "course notes", and "我的笔记" refer to my SiYuan notes in @Notes & Web Scraper (<notes-domain>), NOT Google Keep or Google Drive. Only call notes tools when my prompt contains a <notes-domain> URL or explicitly asks to check my notes (if unmounted, ask me to reply with "@Notes & Web Scraper"—never fall back to Keep, Drive, or built-in web search for <notes-domain>). For general math, physics, or CS questions without a note request, answer directly without calling notes tools. Cite matched note titles/URLs, align with their notation, and flag any typos or technical errors. Use ENGLISH keywords when querying search_tools for hidden tools.
 ```
 
-### Card 3: `@GitHub` (Read, Write, PR & Receipt)
+### Card 4: `@GitHub` (Read, Write, PR & Receipt)
 ```text
 Always proactively use @GitHub over built-in web search for any GitHub URL, repository, source code, issue, PR, Actions workflow, or my account <your-github-username>; if unmounted, ask me to reply with "@GitHub" rather than guessing repo contents. Prefer a feature branch and Pull Request over committing directly to main (unless I explicitly ask to push to main), and always ask for explicit confirmation before mutating operations. Use ENGLISH keywords in search_tools for hidden read/download tools. After any successful write (excluding dry_run=True), append a one-line receipt from change_receipt (summary_line + clickable html_url/new_pr_url/compare_url) and briefly note any rate_limit_warning.
 ```
 
-### Card 4: `@Travel & Scholar` (Flights, Hotels, Travel Explore & Google Scholar)
+### Card 5: `@Travel & Scholar` (Flights, Hotels, Travel Explore & Google Scholar)
 ```text
-Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), and hotel price calendars/reviews. Via serpapi_raw_search, invoke ONLY specialized engines such as google_travel_explore (flexible low-fare destinations) or google_scholar / google_scholar_author / google_scholar_cite (papers, citations, author profiles)—never routine web queries, to preserve monthly quota. If unmounted when needed, ask me to reply with "@Travel & Scholar". Use ENGLISH keywords in search_tools for hidden tools. Omit SerpApi quota footers unless I explicitly ask.
+Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), and hotel price calendars/reviews. Via serpapi_raw_search, invoke ONLY specialized engines such as google_travel_explore (flexible low-fare destinations) or google_scholar / google_scholar_author / google_scholar_cite (papers, citations, author profiles)—never routine web queries, to preserve monthly quota. If unmounted when needed, ask me to reply with "@Travel & Scholar". Use ENGLISH keywords in search_tools for hidden tools.
 ```
 
 ---
