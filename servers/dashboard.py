@@ -1629,7 +1629,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           } else if (kb.status === 'ready') {
             kbBadge = 'badge-ok';
             kbLbl = kb.auth_mode === 'api_key' ? 'API Key 就绪' : '公共限流模式';
-          } else if (kb.status === 'cooldown') {
+          } else if (kb.status === 'cooldown' || ((kb.status === 'rate_limited' || kb.status === 'degraded') && kbCd > 0)) {
             kbBadge = 'badge-warn';
             kbLbl = `冷却剩 ${fmtDurationShort(kbCd)}`;
           } else {
@@ -1641,9 +1641,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const kbSearchHits = Number(rs.keenable_search_hits || 0);
         const kbFetchHits = Number(rs.keenable_fetch_hits || 0);
         const kbSaved = Number(nd.estimated_credits_saved_by_routing ?? rs.estimated_credits_saved_by_routing ?? 0);
+        const kbRem = typeof kb.credits_remaining === 'number'
+          ? kb.credits_remaining
+          : (typeof kb.remaining === 'number' ? kb.remaining : null);
         const kbSub = notes.online
-          ? (typeof kb.remaining === 'number'
-            ? `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 省 ${kbSaved} cr · 余 ${kb.remaining.toLocaleString()}`
+          ? (kbRem !== null
+            ? `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 省 ${kbSaved} cr · 余 ${kbRem.toLocaleString()}`
             : `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 路由省 ${kbSaved} cr`)
           : 'Notes 服务离线';
         kbEl.innerHTML = `

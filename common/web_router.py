@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -21,6 +21,61 @@ _DYNAMIC_PDF_HINTS = (
     "pdf",
 )
 _NON_PDF_EXTENSIONS = (".html", ".htm", ".md", ".txt", ".json", ".xml", ".png", ".jpg", ".jpeg", ".webp", ".svg")
+
+DEFAULT_FIRECRAWL_EXCLUDE_TAGS: tuple[str, ...] = (
+    "nav",
+    "aside",
+    "footer",
+    "[role='navigation']",
+    "[role='complementary']",
+)
+
+_REDDIT_ALT_HOSTS = {"old.reddit.com", "np.reddit.com", "m.reddit.com"}
+
+_FIRECRAWL_UNSUPPORTED_MARKERS = (
+    "do not support this site",
+    "does not support this site",
+    "website is not supported",
+    "site is not supported",
+    "not currently supported",
+)
+
+
+def rewrite_alternate_scrape_url(url: str) -> str | None:
+    """Rewrite known incompatible subdomain aliases (e.g. old.reddit.com) to their canonical host."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    hostname = (parts.hostname or "").strip().rstrip(".").lower()
+    if hostname not in _REDDIT_ALT_HOSTS:
+        return None
+    port_suffix = f":{parts.port}" if parts.port is not None else ""
+    return urlunsplit((parts.scheme, f"www.reddit.com{port_suffix}", parts.path, parts.query, parts.fragment))
+
+
+def normalize_domain_key(url: str) -> str:
+    """Extract a normalized domain key for per-domain routing caches and unsupported-site checks."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    hostname = (parts.hostname or "").strip().rstrip(".").lower()
+    if not hostname:
+        return ""
+    if hostname == "reddit.com" or hostname.endswith(".reddit.com"):
+        return "reddit.com"
+    if hostname.startswith("www."):
+        return hostname[4:]
+    return hostname
+
+
+def is_firecrawl_unsupported_error(error_text: str) -> bool:
+    """Return True when a Firecrawl HTTP 403 error indicates the target site is unsupported."""
+    lower = (error_text or "").lower()
+    if "403" not in lower:
+        return False
+    return any(marker in lower for marker in _FIRECRAWL_UNSUPPORTED_MARKERS)
 
 
 def url_looks_like_pdf(url: str) -> bool:
