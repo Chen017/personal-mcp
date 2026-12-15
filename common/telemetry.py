@@ -20,7 +20,7 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 _SENSITIVE_VALUE_RE = re.compile(
     r"(ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|fc-[A-Za-z0-9_-]{12,}|"
-    r"sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{12,})",
+    r"keen_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{12,})",
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uFF00-\uFFEF\U00020000-\U0002A6DF]")
@@ -156,6 +156,8 @@ class TelemetryStore:
                     est_input_tokens INTEGER NOT NULL DEFAULT 0,
                     est_output_tokens INTEGER NOT NULL DEFAULT 0,
                     firecrawl_credits REAL NOT NULL DEFAULT 0,
+                    routing_credits_saved REAL NOT NULL DEFAULT 0,
+                    provider TEXT NOT NULL DEFAULT '',
                     cache_hit INTEGER NOT NULL DEFAULT 0,
                     client_ip TEXT NOT NULL DEFAULT '',
                     user_agent TEXT NOT NULL DEFAULT '',
@@ -181,6 +183,11 @@ class TelemetryStore:
                 DROP TABLE IF EXISTS control_state;
                 """
             )
+            cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+            if "provider" not in cols:
+                self._conn.execute("ALTER TABLE events ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
+            if "routing_credits_saved" not in cols:
+                self._conn.execute("ALTER TABLE events ADD COLUMN routing_credits_saved REAL NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def close(self) -> None:
@@ -248,6 +255,8 @@ class TelemetryStore:
         est_input_tokens: int = 0,
         est_output_tokens: int = 0,
         firecrawl_credits: float = 0.0,
+        routing_credits_saved: float = 0.0,
+        provider: str = "",
         cache_hit: bool = False,
         client_ip: str = "",
         user_agent: str = "",
@@ -266,9 +275,10 @@ class TelemetryStore:
                     ts, service, domain, rpc_method, tool_name, is_bm25, status,
                     http_status, latency_ms, input_chars, output_chars,
                     est_input_tokens, est_output_tokens, firecrawl_credits,
+                    routing_credits_saved, provider,
                     cache_hit, client_ip, user_agent, client_name, client_version,
                     args_preview, error_summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now,
@@ -285,6 +295,8 @@ class TelemetryStore:
                     int(est_input_tokens),
                     int(est_output_tokens),
                     float(firecrawl_credits),
+                    float(routing_credits_saved),
+                    provider[:32],
                     1 if cache_hit else 0,
                     client_ip[:128],
                     user_agent[:256],
@@ -367,7 +379,23 @@ class TelemetryStore:
                             THEN 1
                             ELSE 0
                         END
-                    ) AS est_credits_saved
+                    ) AS est_credits_saved_by_cache,
+                    SUM(
+                        CASE
+                            WHEN cache_hit = 0 AND status IN ('ok', 'alert') THEN routing_credits_saved
+                            ELSE 0
+                        END
+                    ) AS est_credits_saved_by_routing,
+                    SUM(
+                        CASE
+                            WHEN rpc_method = 'tools/call'
+                                AND domain = 'firecrawl'
+                                AND status IN ('ok', 'alert')
+                                AND firecrawl_credits <= 0
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS zero_credit_web_calls
                 FROM events
                 WHERE {where_sql}
                 """,
@@ -495,7 +523,16 @@ class TelemetryStore:
         serp_credits_used = int(kpi_row["serp_credits_used"] or 0) if kpi_row else 0
         credits_used = float(kpi_row["credits_used"] or 0.0) if kpi_row else 0.0
         cache_hits = int(kpi_row["cache_hits"] or 0) if kpi_row else 0
-        est_credits_saved = int(kpi_row["est_credits_saved"] or 0) if kpi_row else 0
+        est_credits_saved_by_cache = int(kpi_row["est_credits_saved_by_cache"] or 0) if kpi_row else 0
+        raw_routing_saved = float(kpi_row["est_credits_saved_by_routing"] or 0.0) if kpi_row else 0.0
+        est_credits_saved_by_routing: int | float = (
+            int(raw_routing_saved) if raw_routing_saved.is_integer() else round(raw_routing_saved, 2)
+        )
+        raw_total_saved = est_credits_saved_by_cache + est_credits_saved_by_routing
+        est_credits_saved: int | float = (
+            int(raw_total_saved) if float(raw_total_saved).is_integer() else round(float(raw_total_saved), 2)
+        )
+        zero_credit_web_calls = int(kpi_row["zero_credit_web_calls"] or 0) if kpi_row else 0
 
         domain_tokens: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0, "travel": 0}
         domain_calls: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0, "travel": 0}
@@ -513,6 +550,7 @@ class TelemetryStore:
         cache_rate = round((cache_hits / tool_calls) * 100, 1) if tool_calls > 0 else 0.0
         web_calls = domain_calls["firecrawl"]
         web_cache_rate = round((cache_hits / web_calls) * 100, 1) if web_calls > 0 else 0.0
+        zero_credit_web_rate = round((zero_credit_web_calls / web_calls) * 100, 1) if web_calls > 0 else 0.0
 
         dom_weight_total = sum(domain_tokens.values()) or sum(domain_calls.values())
         dom_source = domain_tokens if sum(domain_tokens.values()) > 0 else domain_calls
@@ -566,7 +604,10 @@ class TelemetryStore:
                 "cache_hits": cache_hits,
                 "cache_rate": cache_rate,
                 "web_cache_rate": web_cache_rate,
+                "zero_credit_web_rate": zero_credit_web_rate,
                 "est_credits_saved": est_credits_saved,
+                "est_credits_saved_by_cache": est_credits_saved_by_cache,
+                "est_credits_saved_by_routing": est_credits_saved_by_routing,
                 "est_input_tokens": est_in_tokens,
                 "est_output_tokens": est_out_tokens,
                 "est_total_tokens": total_tok,
@@ -688,6 +729,8 @@ class TelemetryStore:
                     "est_output_tokens": int(r["est_output_tokens"]),
                     "est_total_tokens": int(r["est_input_tokens"]) + int(r["est_output_tokens"]),
                     "firecrawl_credits": float(r["firecrawl_credits"]),
+                    "routing_credits_saved": float(r["routing_credits_saved"] or 0.0),
+                    "provider": str(r["provider"] or ""),
                     "cache_hit": bool(r["cache_hit"]),
                     "client_ip": str(r["client_ip"]),
                     "user_agent": str(r["user_agent"]),

@@ -1,5 +1,5 @@
 [Unit]
-Description=Personal FastMCP Server - Notes & Web (SiYuan Notes + Firecrawl v2)
+Description=Personal FastMCP Server - Notes & Web (SiYuan Notes + Keenable Primary / Firecrawl v2 Fallback)
 After=network.target docker.service
 
 [Service]

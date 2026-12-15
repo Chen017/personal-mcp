@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  面向 Google Gemini Custom Apps 与标准 MCP 客户端的个人自建三 <strong>FastMCP</strong> 服务端（个人笔记 + Firecrawl v2 网页抓取 + GitHub 全功能读写 + SerpApi 机票酒店比价），支持 <strong>BM25 工具折叠</strong>、<strong>无状态 Streamable HTTP</strong> 与独立 <strong>Apple Motion UI 探针看板</strong>。
+  面向 Google Gemini Custom Apps、Antigravity 2.0 与标准 MCP 客户端的个人自建 <strong>FastMCP</strong> 服务端（个人笔记 + Keenable 主路由 / Firecrawl v2 网页与 PDF 智能读取 + GitHub 全功能读写 + SerpApi 机票酒店比价），支持 <strong>BM25 工具折叠</strong>、<strong>无状态 Streamable HTTP</strong> 与独立 <strong>Apple Motion UI 探针看板</strong>。
 </p>
 
 <p align="center">
@@ -48,8 +48,8 @@
 │ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
 │ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
 │                              │ │                              │ │                              │
-│ • 17 工具 -> 对外暴露 8 个   │ │ • 26 工具 -> 对外暴露 13 个  │ │ • 零 CDN Apple Motion UI     │
-│ • 思源 RPC + Firecrawl v2    │ │ • GitHub REST API + PAT      │ │ • 公网全链路 HTTPS+MCP 探针  │
+│ • 10 工具 -> 对外暴露 8 个   │ │ • 26 工具 -> 对外暴露 13 个  │ │ • 零 CDN Apple Motion UI     │
+│ • 思源 RPC + Keenable/FC 路由│ │ • GitHub REST API + PAT      │ │ • 公网全链路 HTTPS+MCP 探针  │
 │ • ASGI 遥测中间件            │ │ • ASGI 遥测中间件            │ │ • SQLite WAL 统计与实时日志  │
 └──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
                │                                └──────────────┬─────────────────┘
@@ -63,7 +63,7 @@
 
 | 服务 | 监听地址 | 对外暴露 (`list_tools`) | 后端总工具 | 置顶工具 (`always_visible`) | BM25 隐藏工具 (`search_tools` + `call_tool`) |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **8** | **17** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_crawl`, `web_crawl_status`, `web_batch_scrape`, `web_extract_structured`, `web_scrape_pdf`, `web_interact_start`, `web_interact_action`, `web_interact_stop`, `web_check_credit_usage` |
+| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **8** | **10** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_batch_scrape`, `web_check_credit_usage` |
 | **GitHub** (`servers.github_personal`) | `127.0.0.1:8102` | **13** | **26** | **4 读**：`gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`<br>**7 写 (`destructiveHint=True`)**：`gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **15 只读/下载**：`gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_fetch_directory_bundle` |
 | **Travel & Scholar** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 只读 (`readOnlyHint=True`)**：`flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 只读/诊断**：`hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 
@@ -74,10 +74,11 @@
 - **无状态 Streamable HTTP（`stateless_http=True`）**：每个 JSON-RPC 请求独立处理，服务端重启或移动端长时间休眠后不会出现 `404 Session terminated`。
 - **写操作原生确认与白名单双保险**：全部 7 个 GitHub 写工具均直出并标记 `destructiveHint=True`（绝不藏进 BM25 代理），且由服务端 `GITHUB_ALLOWED_WRITE_OWNERS` 硬限制（未配置时默认拒绝所有写操作）。
 - **服务端局部补丁、变更回执与防截断护栏**：`gh_patch_files` 在服务端内存拉取完整文件并执行严格唯一匹配的局部替换与单次原子提交（保留原文件 CRLF/LF 与权限位，失配或歧义时返回最相近片段与行号定位）；`gh_create_or_update_file` 与 `gh_push_multiple_files` 默认拦截大文件危险缩减/截断覆盖（除非传 `allow_large_overwrite=True`），支持 `delete_paths` 原子删除；全部 7 个写工具返回结构化 `change_receipt`，并在 GitHub 剩余配额偏低时静默附带 `rate_limit_warning`。
-- **0 额度本地缓存分页、并发去重与质量哨兵**：`web_scrape`、`web_scrape_pdf`、`web_map` 与 `web_batch_scrape` 共享规范化 URL 的 LRU + TTL 本地缓存（默认 30 分钟）并自动合并同 URL 并发在途请求；空页面或 Cloudflare/反爬提示会附带 `quality_warning` 且拒绝污染缓存，而 `offset` 翻页、TOC `outline` 目录跳转与 `find_keyword` 均**消耗 0 额外 Firecrawl 额度**（单次上限 `MAX_SINGLE_READ_CHARS=32000`）。
-- **Firecrawl 多账号自动切号与浏览器会话止损**：支持 `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3`（兼容单 `FIRECRAWL_API_KEY`），遇到 `402`/`401`/`429` 自动切号，异步任务绑定原账号，`web_check_credit_usage` 并发汇总多账号余额及缓存命中率/运行时长/Git 提交版本等自检信息；`web_interact_*` 支持空闲超时（默认 `300s`）自动关闭止损。
-- **服务端单轮 Burst 与当日累计额度账本**：所有 Firecrawl `web_*` 工具统一返回 `credit_usage` 与服务端汇总的 `burst_summary`（`burst_seq`、`burst_total_credits`、`burst_breakdown`、`today_credits_used` 及切号/低余额/自动止损 `notices`），彻底避免大模型并行调用时手算或漏算 credits。
-- **软上限护栏而不堵死大任务**：`web_search` 在代码层强制禁止 `scrapeOptions` 且 `limit <= 10`（严格固定 2 credits/次，同查询本地缓存命中 0 消耗），作为内置搜索后的二次核查兜底；`web_crawl`、`web_batch_scrape` 与 `web_extract_structured` 超出默认阈值时先返回 `needs_confirmation=True`，确认后传 `confirm_large=True` 即可放行。
+- **Keenable 优先智能网页与 PDF 路由（`web_search` / `web_scrape` / `web_batch_scrape`）**：`web_search` 默认走免费 Keenable Search（0 Firecrawl 额度），遇到限流/冷却或显式传 `provider="firecrawl"` 时无感回退 Firecrawl；`web_scrape` 与 `web_batch_scrape` 通过后缀与 SSRF 安全的重定向/`HEAD`/`Range %PDF-` 探测自动识别普通网页与动态链接 PDF，PDF 直转 Firecrawl 远程解析，普通网页先走 0 额度 Keenable Fetch，经质量哨兵判定为反爬/WAF/JS 空壳后自动升级 Firecrawl `/scrape`。
+- **0 额度本地缓存分页、并发去重与质量哨兵**：`web_scrape`、`web_map` 与 `web_batch_scrape` 共享规范化 URL 的 LRU + TTL 本地缓存（默认 30 分钟）并自动合并同 URL 并发在途请求；空页面或 Cloudflare/反爬提示会附带 `quality_warning` 且拒绝污染缓存，而 `offset` 翻页、TOC `outline` 目录跳转与 `find_keyword` 均**消耗 0 额外额度**（单次上限 `MAX_SINGLE_READ_CHARS=32000`）。
+- **Firecrawl 多账号自动切号与路由器诊断**：支持 `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3`（兼容单 `FIRECRAWL_API_KEY`），遇到 `402`/`401`/`429` 自动切号；`web_check_credit_usage` 并发汇总 Keenable 主路由状态、Firecrawl 多账号余额以及缓存/路由省额度自检信息。
+- **服务端单轮 Burst 与当日累计额度账本**：所有 `web_*` 工具统一返回 `credit_usage`（含 `provider` 与 `routing_credits_saved`）及服务端汇总的 `burst_summary`，彻底避免大模型并行调用时手算或漏算实际消耗的 Firecrawl credits。
+- **软上限护栏而不堵死大任务**：`web_search` 强制 `limit <= 10` 且不抓正文（主通道 Keenable 为 0 Firecrawl 额度，Firecrawl 回退固定 2 credits，同查询缓存命中 0 消耗）；`web_batch_scrape` 超出 `BATCH_SOFT_MAX_URLS` 时先返回 `needs_confirmation=True`，确认后传 `confirm_large=True` 即可放行。
 - **隐私与防探测**：Capability URL 采用 64 位随机十六进制路径，搭配反代 `access_log off`（Nginx）/ `log_skip`（Caddy）和 `proxy_buffering off`。
 - **独立探针与分析看板**：独立运行的 `servers.dashboard`（`:8103`）与双 MCP 服务共享 SQLite WAL 遥测库，提供 `1H`/`24H`/`7D`/`30D` 趋势与速率图表、三域估算 I/O Tokens、Firecrawl 多 Key 池余额与 GitHub 配额、3 秒无刷新实时活动日志，以及真实公网 HTTPS + MCP `tools/list` 端到端探针（见 [docs/DASHBOARD.md](docs/DASHBOARD.md) 与 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)）。
 

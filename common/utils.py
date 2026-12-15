@@ -49,9 +49,12 @@ _LOW_QUALITY_SCRAPE_RE = re.compile(
     r"(?:cloudflare|just a moment|attention required|checking your browser|"
     r"verify you are human|enable javascript|javascript is required|"
     r"please enable cookies|access denied|403 forbidden|captcha|"
-    r"bot protection|perimeterx|ddos-guard)",
+    r"bot protection|perimeterx|ddos-guard|error 1020|ray id|"
+    r"incapsula|akamai|request blocked|human verification|"
+    r"login required|sign in to continue)",
     re.IGNORECASE,
 )
+_JS_LOADING_SHELL_RE = re.compile(r"(?:loading\.{0,3}|redirecting\.{0,3}|please wait\.{0,3})", re.IGNORECASE)
 
 
 def validate_github_slug(value: str, field_name: str = "slug") -> tuple[str, str | None]:
@@ -109,16 +112,22 @@ def encode_github_segment(value: str) -> str:
     return quote(value.strip(), safe="")
 
 
-def detect_low_quality_scrape(markdown: str) -> str | None:
-    """Return a quality warning if scraped markdown is empty or looks like an anti-bot/JS shell."""
+def detect_low_quality_scrape(markdown: str, *, status_code: int | None = None) -> str | None:
+    """Return a quality warning if scraped markdown is empty, raw PDF, or looks like an anti-bot/JS shell."""
+    if status_code in {401, 403, 429, 503}:
+        return f"Upstream returned HTTP {status_code}; target may be blocking automated requests."
     stripped = (markdown or "").strip()
     if not stripped:
         return "Empty page content returned; page may require JavaScript rendering (try wait_for_ms) or be blocked."
+    if stripped.startswith("%PDF-"):
+        return "Raw PDF binary content detected; requires PDF parser."
     if len(stripped) < 400 and _LOW_QUALITY_SCRAPE_RE.search(stripped):
         return (
             "Scraped content looks like an anti-bot challenge, login wall, or JS placeholder; "
             "not cached locally. Try retrying with wait_for_ms=3000 or check access."
         )
+    if len(stripped) < 120 and _JS_LOADING_SHELL_RE.search(stripped):
+        return "Scraped content looks like an incomplete JS loading shell; requires rendered scraping."
     return None
 
 

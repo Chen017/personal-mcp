@@ -19,7 +19,7 @@ Repository engineering contract for **Personal MCP Suite**.
 
 ## Root Structure
 
-- `common/` — shared utilities (`utils.py`), SQLite WAL telemetry (`telemetry.py`), ASGI telemetry middleware (`guard.py`)
+- `common/` — shared utilities (`utils.py`), Keenable API client & cooldown state (`keenable.py`), SSRF-safe dynamic PDF probe helpers (`web_router.py`), SQLite WAL telemetry (`telemetry.py`), ASGI telemetry middleware (`guard.py`)
 - `servers/` — FastMCP servers (`notes_web.py`, `github_personal.py`, `travel_serpapi.py`) and independent probe dashboard (`dashboard.py`)
 - `deploy/` — idempotent installer (`deploy.sh`), `systemd` unit files, `nginx` / `caddy` reverse proxy templates
 - `docs/` — [MAINTENANCE.md](docs/MAINTENANCE.md), [DASHBOARD.md](docs/DASHBOARD.md), [1PANEL.md](docs/1PANEL.md), [GEMINI_SETUP.md](docs/GEMINI_SETUP.md)

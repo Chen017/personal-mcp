@@ -336,8 +336,14 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                     "cache_hit_rate": 0.5,
                     "cache_entries": 4,
                     "estimated_credits_saved": 8,
+                    "estimated_credits_saved_by_cache": 5,
+                    "estimated_credits_saved_by_routing": 3,
                     "today_credits_used": 12,
-                    "active_interact_sessions": 0,
+                },
+                "keenable": {
+                    "enabled": True,
+                    "auth_mode": "keyless",
+                    "status": "ready",
                 },
                 "firecrawl_pool": {
                     "configured": True,
@@ -411,6 +417,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="serpQuotaMeta"' in r_home.text
         assert 'id="kpiFcRemaining"' in r_home.text
         assert 'id="kpiSerpRemaining"' in r_home.text
+        assert 'id="keenableStatusWrap"' in r_home.text
         assert "API 配额与重置" in r_home.text
         assert "firecrawl账号剩余" not in r_home.text
         assert 'id="ghCoreBar"' not in r_home.text
@@ -514,11 +521,16 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         r_probes = await client.get("/api/probes", headers={"Host": "mcp.example.com"})
         assert r_probes.status_code == 200
         assert r_probes.json()["probes"]["notes_web"]["online"] is True
+        assert "keenable" in r_probes.json()
 
         r_fast = await client.get("/api/overview?include_probes=0&range=24h", headers={"Host": "mcp.example.com"})
         assert r_fast.status_code == 200
         assert "probes" not in r_fast.json()
         assert "overview" in r_fast.json()
+        kpis = r_fast.json()["overview"]["kpis"]
+        assert "est_credits_saved_by_cache" in kpis
+        assert "est_credits_saved_by_routing" in kpis
+        assert "zero_credit_web_rate" in kpis
 
         # Untrusted Host header must NOT leak secret paths or probe token externally
         seen_mcp_urls.clear()
@@ -649,25 +661,21 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
                     },
                 )
             if path == "/v2/scrape":
+                payload = json.loads(request.content.decode("utf-8"))
+                if payload.get("url", "").endswith(".pdf"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "success": True,
+                            "creditsUsed": 5,
+                            "data": {"markdown": "# PDF Guide\n5 pages", "metadata": {"creditsUsed": 5, "numPages": 5}},
+                        },
+                    )
                 return httpx.Response(
                     200,
                     json={
                         "success": True,
                         "data": {"markdown": "# Page 1\nBody text", "metadata": {"creditsUsed": 1}},
-                    },
-                )
-            if path == "/v2/crawl/crawl_dedup_1":
-                return httpx.Response(
-                    200,
-                    json={
-                        "status": "completed",
-                        "total": 2,
-                        "completed": 2,
-                        "creditsUsed": 5,
-                        "data": [
-                            {"markdown": "# C1", "metadata": {"sourceURL": "https://example.com/c1"}},
-                            {"markdown": "# C2", "metadata": {"sourceURL": "https://example.com/c2"}},
-                        ],
                     },
                 )
             return httpx.Response(404, json={"error": "not found"})
@@ -727,10 +735,7 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
                     "jsonrpc": "2.0",
                     "id": 4,
                     "method": "tools/call",
-                    "params": {
-                        "name": "call_tool",
-                        "arguments": {"name": "web_crawl_status", "arguments": {"crawl_id": "crawl_dedup_1"}},
-                    },
+                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/guide.pdf"}},
                 },
             )
             assert r4.status_code == 200
@@ -743,11 +748,8 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
                     "id": 5,
                     "method": "tools/call",
                     "params": {
-                        "name": "call_tool",
-                        "arguments": {
-                            "name": "web_crawl_status",
-                            "arguments": {"crawl_id": "crawl_dedup_1", "page_offset": 1},
-                        },
+                        "name": "web_scrape",
+                        "arguments": {"url": "https://example.com/guide.pdf", "offset": 0},
                     },
                 },
             )
@@ -759,11 +761,11 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
         "web_search",
         "web_scrape",
         "web_scrape",
-        "web_crawl_status",
-        "web_crawl_status",
+        "web_scrape",
+        "web_scrape",
     ]
     assert [item["firecrawl_credits"] for item in logs] == [2.0, 1.0, 0.0, 5.0, 0.0]
-    assert [item["cache_hit"] for item in logs] == [False, False, True, False, False]
+    assert [item["cache_hit"] for item in logs] == [False, False, True, False, True]
 
     ov = store.get_overview(range_key="1h", service="notes_web")
     assert ov["kpis"]["credits_used"] == 8

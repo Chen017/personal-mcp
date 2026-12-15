@@ -98,15 +98,18 @@ if [ ! -f "$ENV_FILE" ]; then
     if [ "${NON_INTERACTIVE:-0}" != "1" ] && [ -r /dev/tty ]; then
         printf "Enter your GitHub username (GITHUB_DEFAULT_OWNER, leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_OWNER < /dev/tty || true
+        printf "Enter KEENABLE_API_KEY (optional free API key; leave blank for keyless tier): " > /dev/tty
+        IFS= read -r INPUT_KEENABLE < /dev/tty || true
         printf "Enter FIRECRAWL_API_KEY (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_FC < /dev/tty || true
         printf "Enter GITHUB_PAT (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_GH < /dev/tty || true
         printf "Enter SERPAPI_API_KEY (leave blank to fill later): " > /dev/tty
         IFS= read -r INPUT_SERPAPI < /dev/tty || true
-        if [ -n "${INPUT_OWNER:-}" ] || [ -n "${INPUT_FC:-}" ] || [ -n "${INPUT_GH:-}" ] || [ -n "${INPUT_SERPAPI:-}" ]; then
+        if [ -n "${INPUT_OWNER:-}" ] || [ -n "${INPUT_KEENABLE:-}" ] || [ -n "${INPUT_FC:-}" ] || [ -n "${INPUT_GH:-}" ] || [ -n "${INPUT_SERPAPI:-}" ]; then
             MCP_ENV_FILE="$ENV_FILE" \
             MCP_INPUT_OWNER="${INPUT_OWNER:-}" \
+            MCP_INPUT_KEENABLE="${INPUT_KEENABLE:-}" \
             MCP_INPUT_FC="${INPUT_FC:-}" \
             MCP_INPUT_GH="${INPUT_GH:-}" \
             MCP_INPUT_SERPAPI="${INPUT_SERPAPI:-}" \
@@ -118,6 +121,8 @@ updates = {}
 if os.environ.get("MCP_INPUT_OWNER"):
     updates["GITHUB_DEFAULT_OWNER"] = os.environ["MCP_INPUT_OWNER"]
     updates["GITHUB_ALLOWED_WRITE_OWNERS"] = os.environ["MCP_INPUT_OWNER"]
+if os.environ.get("MCP_INPUT_KEENABLE"):
+    updates["KEENABLE_API_KEY"] = os.environ["MCP_INPUT_KEENABLE"]
 if os.environ.get("MCP_INPUT_FC"):
     updates["FIRECRAWL_API_KEY"] = os.environ["MCP_INPUT_FC"]
 if os.environ.get("MCP_INPUT_GH"):
@@ -126,6 +131,12 @@ if os.environ.get("MCP_INPUT_SERPAPI"):
     updates["SERPAPI_API_KEY"] = os.environ["MCP_INPUT_SERPAPI"]
 out = []
 for ln in lines:
+    raw = ln.strip()
+    if raw.startswith("#") and "=" in raw:
+        cand = raw.lstrip("#").strip().split("=", 1)[0].strip()
+        if cand in updates:
+            out.append(f"{cand}={updates[cand]}")
+            continue
     k = ln.split("=", 1)[0] if "=" in ln and not ln.lstrip().startswith("#") else None
     out.append(f"{k}={updates[k]}" if k in updates else ln)
 p.write_text("\n".join(out) + "\n", encoding="utf-8")

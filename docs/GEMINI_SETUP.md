@@ -48,7 +48,7 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_NOTES}/mcp" \
   -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notes_list_shares","arguments":{}}}' | head -c 400; echo ""
 
-# 2) Verify Firecrawl v2 web_scrape & web_search
+# 2) Verify Smart Web Router (Keenable Primary / Firecrawl Fallback)
 curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_NOTES}/mcp" \
   -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"web_scrape","arguments":{"url":"https://example.com","max_chars":500}}}' | head -c 400; echo ""
@@ -99,12 +99,12 @@ Keep Saved Info focused across **4 cards**: Gemini Custom Apps do not inject MCP
 
 Paste these **4 cards** into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>` and `<your-github-username>` with your values):
 
-### Card 1: Web Search, Verification & Firecrawl Receipt (`@Notes & Web Scraper`)
+### Card 1: Web Search, Verification & Conditional Firecrawl Receipt (`@Notes & Web Scraper`)
 ```text
-Verify external facts, policies, specs, and recent events from live tool outputs and cite real sources (never fabricate facts or links).
+Verify external facts, policies, specs, visas/admissions, and recent events from live tool outputs and cite real sources (never fabricate facts or links).
 - Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups.
-- Stage 2 (Escalate to @Notes & Web Scraper): Proactively use Firecrawl when accuracy matters and built-in search/reading is inconclusive, stale, or blocked (JS/anti-bot walls), when enumerating site subpages (web_map), or before making any negative claim ("does not exist / never released"). Read primary pages in full rather than guessing from snippets. If @Notes & Web Scraper is not mounted when Stage 2 is needed, briefly ask me to reply with "@Notes & Web Scraper".
-- Firecrawl Receipt: Whenever any Firecrawl web_* tool is called in a turn (excluding web_check_credit_usage), append one concise summary line at the very end using credit_usage.burst_summary from the response with the HIGHEST burst_seq (do not manually sum; copy burst_total_credits with "~" prefix if burst_estimated is true, burst_breakdown, today_credits_used, and any non-empty notices—e.g. "Firecrawl 本次消耗：4 credits（web_search: 2 + web_scrape ×2: 2）｜今日累计：12", matching my language). Omit this line completely if no Firecrawl web_* tool was called.
+- Stage 2 (Escalate to @Notes & Web Scraper): Proactively call web_search (Keenable primary, 0 Firecrawl credits) and web_scrape (auto-handles webpages, anti-bot fallback, and remote PDFs via Firecrawl) whenever accuracy/freshness matters, built-in reading hits JS/WAF/PDF walls, subpage discovery (web_map) is needed to avoid missing subpages, or before making any negative claim ("does not exist / never published"). Read primary pages via offset/find_keyword rather than guessing from snippets. If @Notes & Web Scraper is not mounted when Stage 2 is needed, briefly ask me to reply with "@Notes & Web Scraper".
+- Firecrawl Receipt: Only when burst_total_credits > 0 in credit_usage.burst_summary (from the response with the HIGHEST burst_seq in the turn), append one concise summary line at the very end using burst_total_credits (with "~" prefix if burst_estimated is true), burst_breakdown, today_credits_used, and any non-empty notices—e.g. "Firecrawl 本次消耗：4 credits（web_scrape (PDF) ×4: 4）｜今日累计：12", matching my language. Omit this line completely when burst_total_credits is 0 (Keenable 0-credit calls / cache hits).
 ```
 
 ### Card 2: `@Notes & Web Scraper` (SiYuan Notes Boundary)
@@ -130,7 +130,61 @@ Test each prompt in a **brand-new conversation** to verify pre-routing and tool 
 
 1. **Notes + BM25 hidden tools**: `"Check my notes and show the folder tree and outline of a course."` → invokes `notes_list_shares`, then `search_tools` + `call_tool` for `notes_get_share_tree` / `notes_get_document_outline`.
 2. **No unsolicited notes lookup**: `"Prove that F[x] over a field F is a principal ideal domain."` → answers directly without touching `@Notes & Web Scraper`.
-3. **Two-stage search & second-opinion fallback**: Ask a routine factual question (stays on built-in Google Search at 0 credits, with no Firecrawl credit footer), then ask a niche/recent verification or official admissions/release check with `@Notes & Web Scraper` mounted → runs `web_search` (2 credits) and selectively `web_scrape` on primary URLs, ending with a per-tool Firecrawl credit breakdown footer.
-4. **Web scrape + cache pagination**: Ask to scrape a long webpage or PDF, then ask to continue reading via `offset` or `find_keyword` → returns `cached: true` on follow-up slices.
+3. **Two-stage search & Keenable-first escalation**: Ask a routine factual question (stays on built-in Google Search), then ask a recent policy/visa/official release check with `@Notes & Web Scraper` mounted → `web_search` runs on Keenable at `0` Firecrawl credits (no Firecrawl credit footer), while remote `.pdf` or JS/WAF fallback pages via `web_scrape` consume Firecrawl credits and append the burst receipt footer.
+4. **Web & PDF cache pagination**: Ask to scrape a long webpage or PDF (including dynamic download links without `.pdf`), then ask to continue reading via `offset` or `find_keyword` → returns `cached: true` (`0` credits) on follow-up slices.
 5. **GitHub read & archive link (Web & iOS)**: `"List my latest repositories on GitHub and give me a zip download link for one."` → locates `gh_get_archive_download_url` via `search_tools`.
 6. **Write confirmation & owner guard**: `"Create a branch and open a PR on one of my repos"` → asks for explicit confirmation before calling `gh_create_branch` / `gh_create_pull_request`; mutating an owner outside `GITHUB_ALLOWED_WRITE_OWNERS` is rejected by the server.
+
+---
+
+## 7. Configure Google Antigravity 2.0
+
+You can mount the exact same stateless Streamable HTTP endpoints in **Google Antigravity 2.0** alongside its built-in `/browser` tool.
+
+1. Add the three MCP servers to `~/.gemini/config/mcp_config.json` (replace `mcp.example.com` and each `<SECRET_PATH_*>` with values from your VPS `.env`):
+
+```json
+{
+  "mcpServers": {
+    "personal-notes-web": {
+      "serverUrl": "https://mcp.example.com/<SECRET_PATH_NOTES>/mcp",
+      "disabledTools": [
+        "notes_search_notes",
+        "notes_read_document",
+        "notes_list_shares"
+      ],
+      "toolSettings": {
+        "web_search": { "eager": true },
+        "web_scrape": { "eager": true },
+        "web_map": { "eager": true }
+      }
+    },
+    "github-personal": {
+      "serverUrl": "https://mcp.example.com/<SECRET_PATH_GITHUB>/mcp"
+    },
+    "travel-scholar": {
+      "serverUrl": "https://mcp.example.com/<SECRET_PATH_TRAVEL>/mcp"
+    }
+  }
+}
+```
+
+   - Remove `"disabledTools"` on `personal-notes-web` if you also want SiYuan notes tools available inside coding sessions.
+   - Marking `web_search`, `web_scrape`, and `web_map` as `"eager": true` puts them on equal footing with built-in tools, while built-in `search_web` still handles free Stage 1 lookups.
+
+2. Add a concise global Skill at `~/.gemini/config/skills/web-research/SKILL.md` so Antigravity routes multi-hop facts, anti-bot pages, subpage discovery, and PDFs cleanly:
+
+```markdown
+---
+name: web-research
+description: Escalate multi-hop, stale, JS/WAF-blocked, subpage-enumeration, or remote PDF lookups to personal-notes-web MCP tools.
+---
+
+# Web Research & PDF Escalation
+
+- Use built-in `search_web` for routine Stage 1 factual lookups.
+- Escalate to `web_search` (Keenable primary, 0 Firecrawl credits) when recent policies, multi-hop verification, or exact dates matter.
+- Use `web_map` when full-site subpage discovery is needed so nested official notices or PDFs are not missed.
+- Always use `web_scrape` instead of built-in URL readers for remote PDFs (`.pdf` or dynamic download links) and anti-bot/JS-rendered pages, and paginate long documents with `offset` / `find_keyword` (`0` extra credits).
+- Reserve built-in `/browser` for logged-in sessions or interactive multi-step forms.
+```

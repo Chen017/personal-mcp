@@ -128,7 +128,7 @@ async def test_firecrawl_no_failover_on_404_or_422(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
-async def test_firecrawl_job_affinity_for_crawl_batch_and_interact(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_firecrawl_job_affinity_and_pool_failover(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
     monkeypatch.setenv("FIRECRAWL_API_KEYS", "fc-acc-1-aaaa,fc-acc-2-bbbb")
 
@@ -141,49 +141,29 @@ async def test_firecrawl_job_affinity_for_crawl_batch_and_interact(monkeypatch: 
         path = request.url.path
         recorded.append((token, request.method, path))
 
-        if path == "/v2/crawl" and request.method == "POST":
-            return httpx.Response(200, json={"success": True, "id": "crawl_acc1"})
-        if path == "/v2/crawl/crawl_acc1" and request.method == "GET":
-            if token != "fc-acc-1-aaaa":
-                return httpx.Response(404, json={"error": "Job not found"})
-            return httpx.Response(200, json={"status": "completed", "data": []})
-
         if path == "/v2/scrape" and request.method == "POST":
             if token == "fc-acc-1-aaaa" and acc1_exhausted:
                 return httpx.Response(402, json={"error": "Insufficient credits"})
             return httpx.Response(
                 200,
-                json={"success": True, "data": {"markdown": "hello", "metadata": {"scrapeId": "scr_acc1"}}},
+                json={"success": True, "creditsUsed": 1, "data": {"markdown": "hello", "metadata": {"title": "OK"}}},
             )
-        if path == "/v2/scrape/scr_acc1/interact":
-            if token != "fc-acc-1-aaaa":
-                return httpx.Response(404, json={"error": "Session not found"})
-            return httpx.Response(200, json={"success": True, "output": "ok"})
 
-        if path == "/v2/batch/scrape" and request.method == "POST":
-            return httpx.Response(200, json={"success": True, "id": "batch_acc2"})
-        if path == "/v2/batch/scrape/batch_acc2" and request.method == "GET":
-            if token != "fc-acc-2-bbbb":
-                return httpx.Response(404, json={"error": "Batch not found"})
-            return httpx.Response(200, json={"status": "completed", "data": []})
+        if path == "/v2/map" and request.method == "POST":
+            return httpx.Response(200, json={"success": True, "creditsUsed": 1, "links": ["https://example.com/a"]})
 
         return httpx.Response(404, json={"error": "unexpected"})
 
     notes_web.set_test_transports(firecrawl=httpx.MockTransport(handler))
     try:
-        async with Client(notes_web.mcp) as client:
-            # Start crawl and interact session on Account 1
-            crawl_res = _parse_tool_payload(
-                await client.call_tool("call_tool", {"name": "web_crawl", "arguments": {"url": "https://example.com"}})
-            )
-            assert crawl_res["id"] == "crawl_acc1"
+        notes_web._firecrawl_pool.sync()
+        notes_web._firecrawl_pool.bind_job("batch", "job_acc1", 0, only_main_content=True)
+        assert notes_web._firecrawl_pool.get_job_slot("batch", "job_acc1") == 0
 
-            interact_res = _parse_tool_payload(
-                await client.call_tool(
-                    "call_tool", {"name": "web_interact_start", "arguments": {"url": "https://example.com"}}
-                )
-            )
-            assert interact_res["scrape_id"] == "scr_acc1"
+        async with Client(notes_web.mcp) as client:
+            first_res = _parse_tool_payload(await client.call_tool("web_scrape", {"url": "https://example.com/init"}))
+            assert first_res["markdown"] == "hello"
+            assert recorded[-1] == ("fc-acc-1-aaaa", "POST", "/v2/scrape")
 
             # Now Account 1 runs out of credits -> new scrape flips active_index to Account 2
             acc1_exhausted = True
@@ -193,41 +173,18 @@ async def test_firecrawl_job_affinity_for_crawl_batch_and_interact(monkeypatch: 
             assert scrape_res["markdown"] == "hello"
             assert notes_web._firecrawl_pool.active_index == 1
 
-            # Existing crawl_acc1 and scr_acc1 MUST still route to Account 1 via job affinity
-            recorded.clear()
-            status_res = _parse_tool_payload(
-                await client.call_tool(
-                    "call_tool", {"name": "web_crawl_status", "arguments": {"crawl_id": "crawl_acc1"}}
-                )
-            )
-            assert status_res["status"] == "completed"
-            assert recorded == [("fc-acc-1-aaaa", "GET", "/v2/crawl/crawl_acc1")]
+            # Job affinity still remembers slot 0 while active index shifted to 1
+            assert notes_web._firecrawl_pool.get_job_slot("batch", "job_acc1") == 0
+            notes_web._firecrawl_pool.unbind_job("batch", "job_acc1")
+            assert notes_web._firecrawl_pool.get_job_slot("batch", "job_acc1") is None
 
+            # Subsequent map + batch_scrape run on active Account 2
             recorded.clear()
-            act_res = _parse_tool_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {"name": "web_interact_action", "arguments": {"scrape_id": "scr_acc1", "prompt": "click"}},
-                )
-            )
-            assert act_res["output"] == "ok"
-            stop_res = _parse_tool_payload(
-                await client.call_tool(
-                    "call_tool", {"name": "web_interact_stop", "arguments": {"scrape_id": "scr_acc1"}}
-                )
-            )
-            assert stop_res["success"] is True
-            assert [r[0] for r in recorded] == ["fc-acc-1-aaaa", "fc-acc-1-aaaa"]
-
-            # New batch job runs on Account 2 and polls on Account 2
-            recorded.clear()
+            map_res = _parse_tool_payload(await client.call_tool("web_map", {"url": "https://example.com"}))
+            assert map_res["links"] == ["https://example.com/a"]
             batch_res = _parse_tool_payload(
                 await client.call_tool(
-                    "call_tool",
-                    {
-                        "name": "web_batch_scrape",
-                        "arguments": {"urls": ["https://example.com/1"], "wait": True, "poll_interval_sec": 0.01},
-                    },
+                    "call_tool", {"name": "web_batch_scrape", "arguments": {"urls": ["https://example.com/1"]}}
                 )
             )
             assert batch_res["status"] == "completed"

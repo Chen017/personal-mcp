@@ -192,6 +192,8 @@ def _inspect_jsonrpc_response(
 ) -> dict[str, Any]:
     status = "error" if http_status >= 400 else "ok"
     firecrawl_credits = 0.0
+    routing_credits_saved = 0.0
+    provider = ""
     cache_hit = False
     error_summary = "" if http_status < 400 else f"HTTP {http_status}"
 
@@ -202,6 +204,8 @@ def _inspect_jsonrpc_response(
             return {
                 "status": "error",
                 "firecrawl_credits": firecrawl_credits,
+                "routing_credits_saved": routing_credits_saved,
+                "provider": provider,
                 "cache_hit": cache_hit,
                 "error_summary": err_msg[:400],
             }
@@ -244,11 +248,25 @@ def _inspect_jsonrpc_response(
             if payload.get("cached") is True:
                 cache_hit = True
 
+            if not provider and isinstance(payload.get("provider"), str) and payload["provider"].strip():
+                provider = payload["provider"].strip()
+
             cu = payload.get("credit_usage")
             if isinstance(cu, dict) and not credits_recorded_for_msg:
                 credits_recorded_for_msg = True
                 if cu.get("cached") is True:
                     cache_hit = True
+                if isinstance(cu.get("provider"), str) and cu["provider"].strip():
+                    provider = cu["provider"].strip()
+                saved_val = cu.get("routing_credits_saved")
+                if (
+                    not cache_hit
+                    and status != "error"
+                    and isinstance(saved_val, (int, float))
+                    and not isinstance(saved_val, bool)
+                    and saved_val > 0
+                ):
+                    routing_credits_saved += float(saved_val)
                 scope_val = str(cu.get("scope") or "")
                 credits_val = cu.get("credits_used")
                 job_id = str(cu.get("job_id") or "").strip()
@@ -276,6 +294,8 @@ def _inspect_jsonrpc_response(
     return {
         "status": status,
         "firecrawl_credits": firecrawl_credits,
+        "routing_credits_saved": routing_credits_saved,
+        "provider": provider,
         "cache_hit": cache_hit,
         "error_summary": error_summary,
     }
@@ -383,6 +403,8 @@ class MCPTelemetryMiddleware:
                     resp_meta: dict[str, Any] = {
                         "status": "error",
                         "firecrawl_credits": 0.0,
+                        "routing_credits_saved": 0.0,
+                        "provider": "",
                         "cache_hit": False,
                         "error_summary": f"Unhandled exception: {exc_raised}"[:400],
                     }
@@ -418,6 +440,8 @@ class MCPTelemetryMiddleware:
                     est_input_tokens=in_tokens,
                     est_output_tokens=out_tokens,
                     firecrawl_credits=float(resp_meta["firecrawl_credits"]),
+                    routing_credits_saved=float(resp_meta.get("routing_credits_saved") or 0.0),
+                    provider=str(resp_meta.get("provider") or ""),
                     cache_hit=bool(resp_meta["cache_hit"]),
                     client_ip=client_ip,
                     user_agent=user_agent,

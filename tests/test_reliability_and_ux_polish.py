@@ -121,12 +121,13 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
 
         if request.method == "POST" and request.url.path == "/v2/scrape":
             url = payload.get("url", "")
+            md_val = "Fresh page B" if url == "https://site.example.com/b" else long_md
             return httpx.Response(
                 200,
                 json={
                     "success": True,
                     "creditsUsed": 1,
-                    "data": {"markdown": long_md, "metadata": {"sourceURL": url, "title": "Long Doc"}},
+                    "data": {"markdown": md_val, "metadata": {"sourceURL": url, "title": "Long Doc"}},
                 },
             )
 
@@ -214,16 +215,13 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
             assert isinstance(m2["cache_age_sec"], int)
             assert m2["credit_usage"]["credits_used"] == 0
 
-            # web_batch_scrape reuses cached /a and only sends uncached /b to Firecrawl
+            # web_batch_scrape reuses cached /a and only sends uncached /b through the router
             b1 = _parse_payload(
                 await client.call_tool(
                     "call_tool",
                     {
                         "name": "web_batch_scrape",
-                        "arguments": {
-                            "urls": ["https://site.example.com/a", "https://site.example.com/b"],
-                            "poll_interval_sec": 0.01,
-                        },
+                        "arguments": {"urls": ["https://site.example.com/a", "https://site.example.com/b"]},
                     },
                 )
             )
@@ -247,34 +245,6 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
             assert b2["cached"] is True
             assert b2["cache_hits"] == 2
             assert b2["credit_usage"]["credits_used"] == 0
-
-            # web_extract_structured supports wait=False + polling via batch_id
-            ext_start = _parse_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {
-                        "name": "web_extract_structured",
-                        "arguments": {
-                            "urls": ["https://shop.example.com/1", "https://shop.example.com/2"],
-                            "prompt": "Extract prices",
-                            "wait": False,
-                        },
-                    },
-                )
-            )
-            assert ext_start["id"] == "ext_batch_42"
-            ext_done = _parse_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {
-                        "name": "web_extract_structured",
-                        "arguments": {"batch_id": "ext_batch_42"},
-                    },
-                )
-            )
-            assert ext_done["status"] == "completed"
-            assert [item["data"]["price"] for item in ext_done["results"]] == [10, 20]
-            assert ext_done["credit_usage"]["credits_used"] == 10
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
 
@@ -931,34 +901,9 @@ async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.Mon
             assert {p_a["credit_usage"]["credits_used"], p_b["credit_usage"]["credits_used"]} == {0, 1}
             assert any(p.get("deduped_in_flight") is True for p in (p_a, p_b))
 
-            # F) web_crawl(only_main_content=False) -> web_crawl_status preserves main=False variant + 429 affinity recovery
-            c_start = _parse_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {
-                        "name": "web_crawl",
-                        "arguments": {"url": "https://example.com", "only_main_content": False},
-                    },
-                )
-            )
-            assert c_start["id"] == "crawl_raw_1"
-            # Simulate server restart losing job affinity, while slot 1 returns 429
-            notes_web._firecrawl_pool._job_affinity.clear()
-            notes_web._firecrawl_pool.active_index = 0
-            c_poll = _parse_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {"name": "web_crawl_status", "arguments": {"crawl_id": "crawl_raw_1"}},
-                )
-            )
-            assert c_poll["status"] == "completed"
-            # Cached under main=False (does NOT pollute main=True)
-            assert notes_web._get_cached_web("scrape", "https://example.com/raw-page", "main=False") is not None
-            assert notes_web._get_cached_web("scrape", "https://example.com/raw-page", "main=True") is None
-
-            # G) web_batch_scrape deduplicates URLs and preserves cached_pages when wait=False
+            # F) web_batch_scrape deduplicates tracking-param URLs and mixes cached + uncached results
             notes_web._set_cached_web("scrape", "https://example.com/cached-one", "main=True", "Cached body", {})
-            b_async = _parse_payload(
+            b_dedup = _parse_payload(
                 await client.call_tool(
                     "call_tool",
                     {
@@ -969,17 +914,18 @@ async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.Mon
                                 "https://example.com/cached-one?utm_medium=email",
                                 "https://example.com/uncached-two",
                             ],
-                            "wait": False,
                         },
                     },
                 )
             )
-            assert b_async["deduped_urls"] == 1
-            assert b_async["cache_hits"] == 1
-            assert len(b_async["cached_pages"]) == 1
-            assert b_async["cached_pages"][0]["url"] == "https://example.com/cached-one"
+            assert b_dedup["deduped_urls"] == 1
+            assert b_dedup["cache_hits"] == 1
+            assert b_dedup["total_pages"] == 2
+            assert b_dedup["pages"][0]["url"] == "https://example.com/cached-one"
+            assert b_dedup["pages"][0]["cached"] is True
+            assert b_dedup["provider_breakdown"]["cache"] == 1
 
-            # H) web_check_credit_usage refreshes expired rate_limited cooldown & returns server_diagnostics
+            # G) web_check_credit_usage refreshes expired rate_limited cooldown & returns server_diagnostics
             slot1_probe_503 = True
             notes_web._firecrawl_pool.mark_status(
                 0, "rate_limited", cooldown_sec=0.01, error="HTTP 429", now=time.monotonic() - 5.0
@@ -990,26 +936,10 @@ async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.Mon
             assert diag_res["accounts"][0]["status"] == "active"
             assert diag_res["accounts"][0]["cooldown_remaining_sec"] == 0
             assert "server_diagnostics" in diag_res
+            assert "keenable" in diag_res
             assert diag_res["server_diagnostics"]["cache_hits"] >= 1
             assert diag_res["server_diagnostics"]["today_credits_used"] >= 1
             slot1_probe_503 = False
-
-            # I) Interact idle auto-cleanup timer fires and surfaces notice on next call
-            fc_calls.clear()
-            i_start = _parse_payload(
-                await client.call_tool(
-                    "call_tool",
-                    {"name": "web_interact_start", "arguments": {"url": "https://example.com/interact-reap"}},
-                )
-            )
-            assert i_start["scrape_id"] == "scr_reap_1"
-            await asyncio.sleep(0.16)
-            assert any(c[1] == "DELETE" and c[2] == "/v2/scrape/scr_reap_1/interact" for c in fc_calls)
-            after_reap = _parse_payload(await client.call_tool("web_scrape", {"url": "https://example.com/js-page"}))
-            assert any(
-                "Auto-closed idle interact session 'scr_reap_1'" in n
-                for n in after_reap["credit_usage"]["burst_summary"].get("notices", [])
-            )
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
 

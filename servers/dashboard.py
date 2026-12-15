@@ -334,6 +334,15 @@ async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[
         if isinstance(notes_probe.get("firecrawl_pool"), dict)
         else {"configured": False, "total_accounts": 0, "total_remaining_credits": 0, "accounts": []}
     )
+    raw_keenable = notes_probe.get("keenable")
+    if not isinstance(raw_keenable, dict):
+        diag_obj = notes_probe.get("diagnostics")
+        raw_keenable = diag_obj.get("keenable") if isinstance(diag_obj, dict) else None
+    keenable_info = (
+        raw_keenable
+        if isinstance(raw_keenable, dict)
+        else {"enabled": False, "auth_mode": "disabled", "status": "disabled"}
+    )
     serpapi_account = (
         travel_probe.get("serpapi_account")
         if isinstance(travel_probe.get("serpapi_account"), dict)
@@ -375,6 +384,7 @@ async def _run_probes(request: Request, *, refresh_quota: bool = False) -> dict[
             "siyuan": siyuan,
         },
         "firecrawl_pool": firecrawl_pool,
+        "keenable": keenable_info,
     }
 
 
@@ -1082,7 +1092,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div id="barTravel" class="spring-smooth" style="width:0%;background:var(--chart-4);"></div>
         </div>
         <div class="domain-legend">
-          <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Web</span>
+          <span><span class="legend-dot" style="background:var(--chart-2);"></span>Web 路由</span>
           <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub</span>
           <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
           <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & Scholar</span>
@@ -1098,6 +1108,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <h2 class="card-title">API 配额与重置</h2>
             <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新配额</button>
           </div>
+
+          <div id="keenableStatusWrap"></div>
 
           <div class="quota-group-head">
             <span><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Key 池</span>
@@ -1629,6 +1641,47 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('cacheSavedTotal').textContent = (notes.online || travel.online) ? `${totalCacheSaved} cr` : '--';
       document.getElementById('todayCreditsUsed').textContent = notes.online ? `${nd.today_credits_used ?? 0} cr` : '--';
 
+      const kb = data.keenable || nd.keenable || {};
+      const kbEl = document.getElementById('keenableStatusWrap');
+      if (kbEl) {
+        const kbCd = typeof kb.cooldown_remaining_sec === 'number' ? kb.cooldown_remaining_sec : 0;
+        let kbBadge = 'badge-neutral';
+        let kbLbl = '未启用';
+        if (notes.online) {
+          if (!kb.enabled || kb.auth_mode === 'disabled') {
+            kbBadge = 'badge-neutral';
+            kbLbl = '仅 Firecrawl';
+          } else if (kb.status === 'ready') {
+            kbBadge = 'badge-ok';
+            kbLbl = kb.auth_mode === 'api_key' ? 'API Key 就绪' : '公共限流模式';
+          } else if (kb.status === 'cooldown') {
+            kbBadge = 'badge-warn';
+            kbLbl = `冷却剩 ${fmtDurationShort(kbCd)}`;
+          } else {
+            kbBadge = 'badge-err';
+            kbLbl = esc(kb.status || '降级');
+          }
+        }
+        const rs = nd.routing_stats || {};
+        const kbSearchHits = Number(rs.keenable_search_hits || 0);
+        const kbFetchHits = Number(rs.keenable_fetch_hits || 0);
+        const kbSaved = Number(nd.estimated_credits_saved_by_routing ?? rs.estimated_credits_saved_by_routing ?? 0);
+        const kbSub = notes.online
+          ? (typeof kb.remaining === 'number'
+            ? `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 省 ${kbSaved} cr · 余 ${kb.remaining.toLocaleString()}`
+            : `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 路由省 ${kbSaved} cr`)
+          : 'Notes 服务离线';
+        kbEl.innerHTML = `
+          <div style="padding:10px 12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-weight:600;">Keenable 主路由</span>
+              <span class="badge ${kbBadge}">${kbLbl}</span>
+            </div>
+            <span class="muted num">${esc(kbSub)}</span>
+          </div>
+        `;
+      }
+
       const slotsEl = document.getElementById('fcSlotsWrap');
       const accounts = fc.accounts || [];
       if (!accounts.length) {
@@ -1689,7 +1742,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       healthEl.textContent = errCount > 0 ? `${errCount} 次异常` : '运行稳定';
       healthEl.style.color = errCount > 0 ? 'var(--error)' : 'var(--muted)';
 
-      document.getElementById('kpiSavedBadge').textContent = `省 ${kpis.est_credits_saved ?? 0}`;
+      const savedBadge = document.getElementById('kpiSavedBadge');
+      savedBadge.textContent = `省 ${kpis.est_credits_saved ?? 0}`;
+      savedBadge.title = `缓存省 ${kpis.est_credits_saved_by_cache ?? 0} · 路由省 ${kpis.est_credits_saved_by_routing ?? 0}`;
       document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
       document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
       document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
@@ -1697,7 +1752,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cacheRateEl = document.getElementById('kpiCacheRate');
       if (state.service !== 'github' && state.service !== 'travel' && typeof kpis.web_cache_rate === 'number') {
         cacheRateEl.textContent = `Web ${kpis.web_cache_rate}%`;
-        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}%`;
+        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}% · Web 零额度率: ${kpis.zero_credit_web_rate ?? 0}%`;
       } else {
         cacheRateEl.textContent = `${kpis.cache_rate ?? 0}%`;
         cacheRateEl.title = '';
@@ -1984,7 +2039,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="log-left">
               <span class="badge ${badgeCls}">${badgeTxt}</span>
               <span class="mono truncate" style="font-weight:600;">${esc(label)}</span>
+              ${ev.provider === 'keenable' ? '<span class="badge badge-ok">Keenable</span>' : ev.provider === 'mixed' ? '<span class="badge badge-info">Mixed</span>' : ''}
               ${ev.cache_hit ? '<span class="badge badge-info">Cached</span>' : ''}
+              ${ev.routing_credits_saved ? `<span class="badge badge-ok">省 ${ev.routing_credits_saved} cr</span>` : ''}
               ${ev.is_bm25 ? '<span class="badge badge-neutral">BM25</span>' : ''}
             </div>
             <div class="log-right num">
@@ -2001,6 +2058,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div style="display:flex;flex-wrap:wrap;gap:14px;" class="muted">
                   <span>方法: <strong class="mono" style="color:var(--fg);">${esc(ev.rpc_method)}</strong></span>
                   <span>HTTP: <strong class="mono" style="color:var(--fg);">${ev.http_status}</strong></span>
+                  ${ev.provider ? `<span>后端: <strong class="mono" style="color:var(--fg);">${esc(ev.provider)}</strong></span>` : ''}
                   <span>Token: <strong class="num" style="color:var(--fg);">输入 ${ev.est_input_tokens} / 输出 ${ev.est_output_tokens}</strong></span>
                   <span>IP: <strong class="mono" style="color:var(--fg);">${esc(ev.client_ip || 'N/A')}</strong></span>
                   <span>客户端: <strong style="color:var(--fg);">${esc((ev.client_name + ' ' + ev.client_version).trim() || ev.user_agent || 'N/A')}</strong></span>

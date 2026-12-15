@@ -14,6 +14,8 @@ This guide documents repository layout, module ownership, architectural invarian
 │   └── release.yml                 # SemVer tag/manual release: runs ci.yml, packages tar.gz/zip + SHA256SUMS
 ├── common/
 │   ├── utils.py                    # Ignored tree patterns, URL normalization/encoding, outline/quality helpers
+│   ├── keenable.py                 # Keenable Search/Fetch HTTP client & non-blocking cooldown circuit breaker
+│   ├── web_router.py               # SSRF-safe dynamic remote PDF detector (redirect/HEAD/Range %PDF- probe)
 │   ├── telemetry.py                # Shared SQLite WAL store, CJK/ASCII token estimation, pruning & query APIs
 │   └── guard.py                    # Streaming-safe ASGI telemetry middleware, BM25 unwrap & probe token check
 ├── deploy/
@@ -31,13 +33,14 @@ This guide documents repository layout, module ownership, architectural invarian
 │   ├── GEMINI_SETUP.md             # Token setup, Gemini registration, Saved Info cards & checks
 │   └── MAINTENANCE.md              # This file
 ├── servers/
-│   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (5) + Firecrawl v2 (12)
+│   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (5) + Smart Web Router (5)
 │   ├── github_personal.py          # Server 2: GitHub REST API wrapper (26)
 │   ├── travel_serpapi.py           # Server 3: Travel & SerpApi Google Flights/Hotels wrapper (9)
 │   └── dashboard.py                # Server 4: Independent probe & analytics dashboard (:8103)
 ├── tests/
 │   ├── test_bm25_recall.py              # Tool counts, annotations, BM25 recall, mock integration & HTTP smoke
 │   ├── test_firecrawl_key_pool.py       # Multi-key sticky failover, cooldowns, and job affinity
+│   ├── test_web_router.py               # Keenable primary routing, Firecrawl fallback, dynamic PDF probe & schema migration
 │   ├── test_reliability_and_ux_polish.py# Burst ledger, single-flight, quality guard, URL encoding & receipts
 │   ├── test_travel_serpapi.py           # Travel & SerpApi mock integration, validation, cache & single-flight
 │   ├── test_telemetry_and_dashboard.py  # SQLite WAL, token estimation, middleware, public probes & dashboard UI
@@ -59,7 +62,7 @@ This guide documents repository layout, module ownership, architectural invarian
 
 | Module | Ownership & Responsibility |
 | :--- | :--- |
-| [servers/notes_web.py](../servers/notes_web.py) | Exposes 8 pinned/BM25 MCP tools over `:8101/mcp` plus `/internal/status` (Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
+| [servers/notes_web.py](../servers/notes_web.py) | Exposes 8 pinned/BM25 MCP tools (10 backend: 5 Notes + 5 Web) over `:8101/mcp` plus `/internal/status` (routing stats, Keenable state, Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
 | [servers/github_personal.py](../servers/github_personal.py) | Exposes 13 pinned/BM25 MCP tools over `:8102/mcp` plus `/internal/status` (uptime, git SHA, GitHub `core`/`search` rate limits). |
 | [servers/travel_serpapi.py](../servers/travel_serpapi.py) | Exposes 7 pinned/BM25 MCP tools (9 backend) over `:8104/mcp` plus `/internal/status` (uptime, git SHA, LRU cache stats, 300s cached SerpApi `/account.json` snapshot). |
 | [servers/dashboard.py](../servers/dashboard.py) | Independent Starlette UI & API server (`:8103`); executes fresh-connection public MCP `tools/list` handshake probes and serves SQLite metrics/logs. |
@@ -83,8 +86,11 @@ The SiYuan Share MCP backend is stateless POST-only JSON-RPC (`GET`/`DELETE` ret
 ### 3. Why `SERVER_INSTRUCTIONS` Stays Positive While Saved Info Enforces Restraint
 Gemini's pre-router evaluates App name, `instructions`, and exposed tool descriptions **before** built-in web search or Saved Info run. Putting negative clauses (`ONLY invoke...`, `Do NOT use...`, `only when built-in browsing fails`) inside `SERVER_INSTRUCTIONS` causes the pre-router to skip mounting the MCP server on turn 1. Keep `SERVER_INSTRUCTIONS` purely descriptive and positive; place restraint rules (such as avoiding unsolicited notes lookups) in client-side Saved Info.
 
-### 4. Local Cache Pagination, Single-Flight & Quality Guard
-`web_scrape` and `web_scrape_pdf` cache full extracted Markdown in an in-memory `OrderedDict` (LRU + TTL, keyed by normalized URL without tracking params/fragments). Concurrent duplicate requests are deduplicated in flight, empty/anti-bot pages return `quality_warning` without poisoning the cache, and `offset`, TOC `outline`, and `find_keyword` allow reading long pages from local memory at zero extra Firecrawl credits (capped at `[1000, MAX_SINGLE_READ_CHARS]` per read). Interactive browser sessions (`web_interact_*`) also arm an idle auto-cleanup timer to prevent runaway duration billing.
+### 4. Smart Web Routing (Keenable Primary + Firecrawl Fallback), Cache & Quality Guard
+`web_search`, `web_scrape`, and `web_batch_scrape` implement a Facade router:
+- **`web_search`**: Defaults to Keenable Search (0 Firecrawl credits) with single-flight deduplication, query-normalized cache, and automatic Firecrawl `/search` failover when Keenable enters non-blocking cooldown (`HTTP 429`/`5xx`/transport error) or when `provider="firecrawl"` is explicitly requested.
+- **`web_scrape` & `web_batch_scrape`**: Auto-detect `.pdf` URLs plus dynamic PDF download links via `probe_remote_pdf()` (redirect-by-redirect `validate_http_url` SSRF check + `HEAD` + `Range: bytes=0-15` `%PDF-` sniff) and route PDFs directly to remote Firecrawl PDF parsing (keeping `MemoryMax=512M`). Non-PDF pages try Keenable Fetch first (0 Firecrawl credits), inspect results with `detect_low_quality_scrape()` (403/429/WAF/empty SPA shells), and transparently escalate low-quality responses or `force_firecrawl=True` / `wait_for_ms` calls to Firecrawl `/scrape`.
+- **Zero-Credit Local Cache Pagination**: Qualified web/PDF Markdown is stored in an in-memory `OrderedDict` (LRU + TTL, keyed by normalized URL without tracking params/fragments). Concurrent identical requests are deduplicated in flight, low-quality pages emit `quality_warning` without polluting the cache, and `offset`, TOC `outline`, and `find_keyword` allow reading long pages from local memory at zero extra credits (capped at `[1000, MAX_SINGLE_READ_CHARS]` per read).
 
 ### 5. Server-Side Patching, Change Receipts & Actions Log Redirect Safety
 - **Server-side patching (`gh_patch_files`)**: Large files (e.g., 100+ KB JS/CSS) exceed LLM single-turn output limits if passed whole. `gh_patch_files` fetches full file bytes on the server, decodes strictly as UTF-8 (never `errors="replace"` on writes), enforces single unique matches (with closest-match/location diagnostics on miss/ambiguity), preserves CRLF/LF line endings and git file modes (`100644`/`100755`), supports `expected_head_sha` and `dry_run`, and returns a unified diff summary.
