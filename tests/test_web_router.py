@@ -9,7 +9,9 @@ import httpx
 import pytest
 from fastmcp import Client
 
+from common.keenable import keenable_fetch
 from common.telemetry import TelemetryStore
+from common.web_router import DEFAULT_FIRECRAWL_EXCLUDE_TAGS
 from servers import notes_web
 
 
@@ -140,6 +142,9 @@ async def test_web_search_keenable_primary_cooldown_fallback_and_provider_overri
             # 5) During cooldown, auto skips Keenable cleanly without hitting Keenable again
             r_cd = _parse_payload(await client.call_tool("web_search", {"query": "during cooldown"}))
             assert r_cd["provider"] == "firecrawl"
+            assert "cooldown" in r_cd["keenable_skip_reason"]
+            assert notes_web.keenable_state.snapshot()["cooldown_skip_count"] == 1
+            assert "credits_note" in notes_web.keenable_state.snapshot()
             assert len(k_calls) == 2
 
             # 6) Explicit provider='keenable' during cooldown errors without falling back to Firecrawl
@@ -190,9 +195,10 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
                         "url": u,
                         "title": "Exchange Fact Sheet",
                         "content": long_article,
+                        "usage": {"credits": 1, "credits_remaining": 88000},
                     }
                 )
-        return httpx.Response(200, json={"results": results, "usage": {"credits_remaining": 88000}})
+        return httpx.Response(200, json={"results": results})
 
     def fc_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8")) if request.content else {}
@@ -491,3 +497,237 @@ def test_telemetry_store_migrates_legacy_schema(tmp_path: Path) -> None:
         assert ov["kpis"]["est_credits_saved_by_routing"] == 0
     finally:
         store.close()
+
+
+def _u(host: str, path: str = "") -> str:
+    return "://".join(("https", f"{host}{path}"))
+
+
+@pytest.mark.asyncio
+async def test_keenable_fetch_schema_isolated_cooldown_reddit_and_error_traces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEENABLE_ENABLED", "true")
+    monkeypatch.setenv("KEENABLE_API_KEY", "keen_secret_key")
+    monkeypatch.setenv("KEENABLE_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("KEENABLE_ERROR_COOLDOWN_SECONDS", "30")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-router-test-key")
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.delenv("FIRECRAWL_UNSUPPORTED_DOMAINS", raising=False)
+
+    # 1) Direct keenable_fetch unit check: nested content.max_chars + chunk size 20 (keyed) vs 10 (keyless)
+    direct_payloads: list[dict[str, Any]] = []
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        direct_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": f"{u}/",
+                        "title": "OK",
+                        "content": f"Body for {u}",
+                        "usage": {"credits": 1, "credits_remaining": 42000},
+                    }
+                    for u in body["urls"]
+                ]
+            },
+        )
+
+    notes_web.reset_firecrawl_key_pool()
+    async with httpx.AsyncClient(
+        base_url=_u("api.keenable.ai", "/v1"),
+        transport=httpx.MockTransport(direct_handler),
+    ) as direct_client:
+        urls_21 = [_u("example.com", f"/p/{i}") for i in range(21)]
+        res_keyed = await keenable_fetch(direct_client, urls=urls_21, max_chars=2500, api_key="keen_secret_key")
+        assert res_keyed["ok"] is True
+        assert [len(p["urls"]) for p in direct_payloads] == [20, 1]
+        assert direct_payloads[0]["content"] == {"max_chars": 2500}
+        assert "max_chars" not in direct_payloads[0]
+        assert urls_21[0] in res_keyed["items"]
+        assert res_keyed["items"][urls_21[0]]["final_url"] == f"{urls_21[0]}/"
+        snap = notes_web.keenable_state.snapshot()
+        assert snap["credits_remaining"] == 42000
+        assert snap["credits_used_session"] == 21
+
+        direct_payloads.clear()
+        urls_11 = [_u("example.com", f"/k/{i}") for i in range(11)]
+        res_keyless = await keenable_fetch(direct_client, urls=urls_11, api_key="")
+        assert res_keyless["ok"] is True
+        assert [len(p["urls"]) for p in direct_payloads] == [10, 1]
+
+    # 2) Isolated cooldowns, last_error retention, Reddit rewrite, Firecrawl 403 negative cache, & exclude_tags
+    k_fetch_calls: list[dict[str, Any]] = []
+    k_search_calls: list[dict[str, Any]] = []
+    fc_calls: list[tuple[str, dict[str, Any]]] = []
+    batch_timeout_once = True
+
+    def k_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal batch_timeout_once
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if request.url.path.endswith("/search"):
+            k_search_calls.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"title": "Search OK", "url": _u("example.com", "/s"), "snippet": "ok"}],
+                    "usage": {"credits": 1, "credits_remaining": 41999},
+                },
+            )
+
+        k_fetch_calls.append(body)
+        urls = body.get("urls") or []
+        if len(urls) == 2 and batch_timeout_once and any("timeout-batch" in u for u in urls):
+            batch_timeout_once = False
+            raise httpx.ReadTimeout("batch timed out", request=request)
+        if any("always-timeout" in u for u in urls):
+            raise httpx.ReadTimeout("slow origin", request=request)
+        if any("bad-400" in u for u in urls):
+            return httpx.Response(400, json={"error": "unknown_parameter"})
+
+        results = []
+        for u in urls:
+            if "old.reddit.com" in u:
+                results.append({"url": u, "error": {"code": "target_paywalled", "message": "HTTP 422 paywalled"}})
+            elif "www.reddit.com/r/fail" in u:
+                results.append({"url": u, "error": "target_blocked"})
+            elif "www.reddit.com" in u:
+                results.append(
+                    {
+                        "url": f"{u}/",
+                        "title": "Reddit Thread",
+                        "content": "# Thread Title\n" + ("Detailed reddit discussion body. " * 20),
+                        "usage": {"credits": 1, "credits_remaining": 41990},
+                    }
+                )
+            elif "escalate-and-fail" in u:
+                results.append({"url": u, "error": "anti_bot_wall"})
+            else:
+                results.append(
+                    {
+                        "url": f"{u}/",
+                        "title": "Clean Page",
+                        "content": f"# Clean Body for {u}\n" + ("Article paragraph text. " * 15),
+                        "usage": {"credits": 1, "credits_remaining": 41995},
+                    }
+                )
+        return httpx.Response(200, json={"results": results})
+
+    def fc_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        fc_calls.append((request.url.path, body))
+        url = str(body.get("url") or "")
+        if "reddit.com" in url:
+            return httpx.Response(403, json={"error": "We do not support this site."})
+        if "escalate-and-fail" in url:
+            return httpx.Response(500, json={"error": "upstream crash"})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "creditsUsed": 1,
+                "data": {"markdown": f"# Firecrawl Body for {url}", "metadata": {"title": "FC"}},
+            },
+        )
+
+    notes_web.set_test_transports(
+        keenable=httpx.MockTransport(k_handler),
+        firecrawl=httpx.MockTransport(fc_handler),
+    )
+    try:
+        async with Client(notes_web.mcp) as client:
+            # A) HTTP 400 on fetch must NOT trigger cooldown
+            r_400 = _parse_payload(await client.call_tool("web_scrape", {"url": _u("example.com", "/bad-400")}))
+            assert r_400["provider"] == "firecrawl"
+            assert r_400["escalated_from"] == "keenable"
+            assert "400" in r_400["escalation_reason"]
+            assert notes_web.keenable_state.is_available("fetch") is True
+            assert fc_calls[-1][1]["excludeTags"] == list(DEFAULT_FIRECRAWL_EXCLUDE_TAGS)
+
+            # B) Custom exclude_tags / include_tags bypass Keenable and forward to Firecrawl
+            k_before = len(k_fetch_calls)
+            r_tags = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {
+                        "url": _u("example.com", "/forum-post"),
+                        "exclude_tags": [".sidebar", "nav"],
+                        "include_tags": ["article"],
+                    },
+                )
+            )
+            assert len(k_fetch_calls) == k_before
+            assert r_tags["provider"] == "firecrawl"
+            assert fc_calls[-1][1]["excludeTags"] == [".sidebar", "nav"]
+            assert fc_calls[-1][1]["includeTags"] == ["article"]
+
+            # C) old.reddit.com automatically retries www.reddit.com on Keenable (0 Firecrawl credits)
+            fc_before = len(fc_calls)
+            old_reddit_url = _u("old.reddit.com", "/r/python/comments/abc/post")
+            r_old = _parse_payload(await client.call_tool("web_scrape", {"url": old_reddit_url}))
+            assert r_old["provider"] == "keenable"
+            assert r_old["rewritten_url"] == _u("www.reddit.com", "/r/python/comments/abc/post")
+            assert len(fc_calls) == fc_before
+
+            # D) Batch scrape directly exposed, aligns canonicalized URLs, and retries per-URL on timeout
+            fc_before = len(fc_calls)
+            batch_urls = [_u("example.com", "/timeout-batch-1"), _u("example.com", "/timeout-batch-2")]
+            r_batch = _parse_payload(await client.call_tool("web_batch_scrape", {"urls": batch_urls}))
+            assert r_batch["provider_breakdown"] == {"cache": 0, "keenable": 2, "firecrawl": 0, "failed": 0}
+            assert len(fc_calls) == fc_before
+
+            # E) Firecrawl 403 unsupported site populates negative cache; next call short-circuits
+            red_f1 = _u("www.reddit.com", "/r/fail/1")
+            r_red1 = _parse_payload(await client.call_tool("web_scrape", {"url": red_f1}))
+            assert r_red1["isError"] is True
+            assert r_red1["escalated_from"] == "keenable"
+            assert "target_blocked" in r_red1["escalation_reason"]
+
+            fc_before = len(fc_calls)
+            red_f2 = _u("www.reddit.com", "/r/fail/2")
+            r_red2 = _parse_payload(await client.call_tool("web_scrape", {"url": red_f2}))
+            assert r_red2["isError"] is True
+            assert len(fc_calls) == fc_before
+            assert "firecrawl_skipped_reason" in r_red2
+            assert r_red2["escalated_from"] == "keenable"
+
+            # force_firecrawl=True overrides negative cache
+            red_f3 = _u("www.reddit.com", "/r/fail/3")
+            r_red3 = _parse_payload(await client.call_tool("web_scrape", {"url": red_f3, "force_firecrawl": True}))
+            assert r_red3["isError"] is True
+            assert len(fc_calls) == fc_before + 1
+
+            # F) Both Keenable & Firecrawl failing still preserves escalated_from / escalation_reason
+            fail_url = _u("example.com", "/escalate-and-fail")
+            r_both = _parse_payload(await client.call_tool("web_scrape", {"url": fail_url}))
+            assert r_both["isError"] is True
+            assert r_both["escalated_from"] == "keenable"
+            assert "anti_bot_wall" in r_both["escalation_reason"]
+
+            # G) 2 consecutive fetch timeouts trigger fetch cooldown ONLY; search stays ready & last_error persists
+            await client.call_tool("web_scrape", {"url": _u("example.com", "/always-timeout-1")})
+            assert notes_web.keenable_state.is_available("fetch") is True
+            await client.call_tool("web_scrape", {"url": _u("example.com", "/always-timeout-2")})
+            assert notes_web.keenable_state.is_available("fetch") is False
+            assert notes_web.keenable_state.is_available("search") is True
+
+            r_search = _parse_payload(await client.call_tool("web_search", {"query": "still works"}))
+            assert r_search["provider"] == "keenable"
+            assert len(k_search_calls) == 1
+
+            r_skip = _parse_payload(await client.call_tool("web_scrape", {"url": _u("example.com", "/during-cd")}))
+            assert r_skip["provider"] == "firecrawl"
+            assert "fetch cooldown" in r_skip["keenable_skip_reason"]
+            assert notes_web.keenable_state.snapshot()["cooldown_skip_count"] >= 1
+
+            # After cooldown expires, status returns to ready while last_error & last_error_at remain traceable
+            future_snap = notes_web.keenable_state.snapshot(now=notes_web.keenable_state.cooldown_until + 5.0)
+            assert future_snap["status"] == "ready"
+            assert future_snap["endpoints"]["fetch"]["status"] == "ready"
+            assert "timed out" in future_snap["last_error"].lower()
+            assert future_snap["last_error_at"] != ""
+    finally:
+        notes_web.set_test_transports()

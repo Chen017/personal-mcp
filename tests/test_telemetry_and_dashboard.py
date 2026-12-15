@@ -386,7 +386,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
                 },
             }
         ),
-        notes_web_mcp=_MockMCPHandshake(8, sse=True),
+        notes_web_mcp=_MockMCPHandshake(9, sse=True),
         github_mcp=_MockMCPHandshake(13, sse=False),
         travel_mcp=_MockMCPHandshake(7, sse=False),
     )
@@ -482,7 +482,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert ov_data["probed_at"] > 0
         assert ov_data["probes"]["notes_web"]["online"] is True
         assert ov_data["probes"]["notes_web"]["probe_mode"] == "public"
-        assert ov_data["probes"]["notes_web"]["tools_count"] == 8
+        assert ov_data["probes"]["notes_web"]["tools_count"] == 9
         assert ov_data["probes"]["github"]["online"] is True
         assert ov_data["probes"]["github"]["probe_mode"] == "public"
         assert ov_data["probes"]["github"]["tools_count"] == 13
@@ -502,7 +502,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
             notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
             github=_MockProbe({"ok": True, "rate_limits": {}}),
             travel=_MockProbe({"ok": True, "serpapi_account": {"configured": False, "ok": False}}),
-            notes_web_mcp=_MockMCPHandshake(8, fail=True),
+            notes_web_mcp=_MockMCPHandshake(9, fail=True),
             github_mcp=_MockMCPHandshake(13),
             travel_mcp=_MockMCPHandshake(7),
         )
@@ -522,7 +522,7 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
             notes_web=_MockProbe({"ok": True, "diagnostics": {}}),
             github=_MockProbe({"ok": True, "rate_limits": {}}),
             travel=_MockProbe({"ok": True, "serpapi_account": {"configured": False, "ok": False}}),
-            notes_web_mcp=_MockMCPHandshake(8, sse=True),
+            notes_web_mcp=_MockMCPHandshake(9, sse=True),
             github_mcp=_MockMCPHandshake(13),
             travel_mcp=_MockMCPHandshake(7),
         )

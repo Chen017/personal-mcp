@@ -616,10 +616,13 @@ async def test_firecrawl_burst_ledger_accuracy_dedup_and_idle_reset(monkeypatch:
             bs = last_res["credit_usage"]["burst_summary"]
             assert bs["burst_seq"] == 8
             assert bs["burst_total_credits"] == 10
-            assert "web_search ×5: 10" in bs["burst_breakdown"]
-            assert "web_search [0/unbilled]: 0" in bs["burst_breakdown"]
-            assert "web_search [cached]: 0" in bs["burst_breakdown"]
-            assert "web_scrape [error/unbilled]: 0" in bs["burst_breakdown"]
+            assert bs["burst_breakdown"] == "web_search ×5: 10"
+            assert bs["burst_unbilled_calls"] == 1
+            assert bs["burst_cached_calls"] == 1
+            assert bs["burst_error_calls"] == 1
+            assert "[error/unbilled]" not in bs["burst_breakdown"]
+            assert "[cached]" not in bs["burst_breakdown"]
+            assert "[0/unbilled]" not in bs["burst_breakdown"]
 
             # web_check_credit_usage must not attach or mutate burst_summary
             chk = _parse_payload(
