@@ -86,7 +86,7 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_TRAVEL}/mcp" \
    - **MCP Server URL**: `https://mcp.example.com/<SECRET_PATH_TRAVEL>/mcp`
    - **Authentication**: `No authentication`
 5. Open `https://gemini.google.com/devmode`, select each app, and click **Sync schema**:
-   - `Notes & Web Scraper` should list **8** tools (including `web_search`).
+   - `Notes & Web Scraper` should list **9** tools (including `web_search` and `web_batch_scrape`).
    - `GitHub` should list **13** tools (with `destructiveHint=True` on all 7 write tools).
    - `Travel & Scholar` should list **7** tools (5 pinned flights/hotels tools + `search_tools` / `call_tool`).
 6. **Prevent note-tool hijacking**: If you do not store study notes in Google Keep, consider disabling the built-in **Google Keep** extension under Connected Apps so prompts like `"Check my notes..."` are not diverted away from your MCP server. Toggle the custom apps off/on once and refresh the browser tab after syncing schemas.

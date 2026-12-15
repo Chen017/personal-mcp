@@ -20,7 +20,7 @@ Every dashboard probe check (`GET /api/probes` or `GET /api/overview` with `incl
 1. **Public / End-to-End MCP Handshake Probes (`notes_web`, `github`, & `travel`)**:
    - `_resolve_mcp_probe_target()` constructs `https://<host>/<SECRET_PATH_*>/mcp` when `MCP_PUBLIC_BASE_URL` is configured or when the request `Host` header passes strict RFC hostname validation and matches `MCP_ALLOWED_HOSTS` (or the configured `NOTES_SITE_DOMAIN` / `BLOG_SITE_DOMAIN` domain family), falling back to `http://127.0.0.1:8101/mcp`, `http://127.0.0.1:8102/mcp`, and `http://127.0.0.1:8104/mcp` otherwise to prevent `Host`-header SSRF and path leakage.
    - `_probe_mcp_endpoint()` opens a **fresh `httpx.AsyncClient`** with `Connection: close` (no connection pooling) so each probe measures a real **TCP handshake → TLS negotiation → CDN/Reverse Proxy → FastMCP Streamable HTTP → JSON-RPC `tools/list`** roundtrip.
-   - A node reports `online: true` **only** if HTTP status is `200` and `result.tools` parses with `len(tools) > 0` (expected `8` tools for Notes & Web Scraper, `13` tools for GitHub, `7` tools for Travel & Scholar).
+   - A node reports `online: true` **only** if HTTP status is `200` and `result.tools` parses with `len(tools) > 0` (expected `9` tools for Notes & Web Scraper, `13` tools for GitHub, `7` tools for Travel & Scholar).
    - **Telemetry Isolation**: Probes include `X-MCP-Probe-Token` derived from `SHA-256("mcp-probe:" + SECRET_PATH_DASHBOARD)` (or `INTERNAL_PROBE_TOKEN`), so `NOTES_INTERNAL_TOKEN` is never sent over external HTTPS and `tools/list` probes never pollute user activity logs (while `tools/call` events are always logged).
 
 2. **Internal Diagnostics & Live Upstream Probes (`GET /internal/status`)**:
