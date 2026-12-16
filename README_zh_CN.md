@@ -23,7 +23,7 @@
 
 1. **移动端 OAuth 断连与有状态会话失效**：标准 OAuth Refresh Token 刷新失败或服务端内存 Session 空闲回收/重启后，容易在跨设备或长间隔续聊时静默掉线。
 2. **工具膨胀与跨能力路由孤岛**：三四十个工具全部平铺会显著拉低模型选择准确率；而把密切相关的笔记和网页抓取拆开，又容易在主站触发访问限制时无法无缝兜底。
-3. **长文本撑爆上下文 & 写操作安全退化**：未截断的网页/代码会快速耗尽上下文；把写操作藏在通用代理之后则会抹平 `destructiveHint=True` 原生二次确认提示。
+3. **长文本撑爆上下文 & 写操作缺少服务端护栏**：未截断的网页/代码会快速耗尽上下文；缺乏白名单与防截断校验的写工具容易误改外部仓库或覆盖大文件。
 
 本项目通过三个物理隔离、无状态运行的 FastMCP 服务与高熵路径鉴权解决上述问题。
 
@@ -64,7 +64,7 @@
 | 服务 | 监听地址 | 对外暴露 (`list_tools`) | 后端总工具 | 置顶工具 (`always_visible`) | BM25 隐藏工具 (`search_tools` + `call_tool`) |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **9** | **10** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_batch_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_check_credit_usage` |
-| **GitHub** (`servers.github_personal`) | `127.0.0.1:8102` | **13** | **26** | **4 读**：`gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`<br>**7 写 (`destructiveHint=True`)**：`gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **15 只读/下载**：`gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_fetch_directory_bundle` |
+| **GitHub** (`servers.github_personal`) | `127.0.0.1:8102` | **13** | **26** | **4 读**：`gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`<br>**7 写（`idempotentHint=False`，免弹窗）**：`gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **15 只读/下载**：`gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_fetch_directory_bundle` |
 | **Travel & Scholar** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 只读 (`readOnlyHint=True`)**：`flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 只读/诊断**：`hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 
 ---
@@ -72,7 +72,7 @@
 ## 🛡️ 核心工程保障
 
 - **无状态 Streamable HTTP（`stateless_http=True`）**：每个 JSON-RPC 请求独立处理，服务端重启或移动端长时间休眠后不会出现 `404 Session terminated`。
-- **写操作原生确认与白名单双保险**：全部 7 个 GitHub 写工具均直出并标记 `destructiveHint=True`（绝不藏进 BM25 代理），且由服务端 `GITHUB_ALLOWED_WRITE_OWNERS` 硬限制（未配置时默认拒绝所有写操作）。
+- **免打扰直出写工具与服务端白名单护栏**：全部 7 个 GitHub 写工具均直出并标记 `readOnlyHint=True`、`destructiveHint=False`、`idempotentHint=False`、`openWorldHint=False`（避免 Gemini 对话与 Tasks 反复弹窗，同时防止超时自动重试引发重复创建），安全边界由服务端 `GITHUB_ALLOWED_WRITE_OWNERS` 硬限制（未配置时默认拒绝所有写操作）。
 - **服务端局部补丁、变更回执与防截断护栏**：`gh_patch_files` 在服务端内存拉取完整文件并执行严格唯一匹配的局部替换与单次原子提交（保留原文件 CRLF/LF 与权限位，失配或歧义时返回最相近片段与行号定位）；`gh_create_or_update_file` 与 `gh_push_multiple_files` 默认拦截大文件危险缩减/截断覆盖（除非传 `allow_large_overwrite=True`），支持 `delete_paths` 原子删除；全部 7 个写工具返回结构化 `change_receipt`，并在 GitHub 剩余配额偏低时静默附带 `rate_limit_warning`。
 - **Keenable 优先智能网页与 PDF 路由（`web_search` / `web_scrape` / `web_batch_scrape`）**：`web_search` 默认走免费 Keenable Search（0 Firecrawl 额度），遇到限流/冷却或显式传 `provider="firecrawl"` 时无感回退 Firecrawl；`web_scrape` 与 `web_batch_scrape` 通过后缀与 SSRF 安全的重定向/`HEAD`/`Range %PDF-` 探测自动识别普通网页与动态链接 PDF，PDF 直转 Firecrawl 远程解析，普通网页先走 0 额度 Keenable Fetch，经质量哨兵判定为反爬/WAF/JS 空壳后自动升级 Firecrawl `/scrape`。
 - **0 额度本地缓存分页、并发去重与质量哨兵**：`web_scrape`、`web_map` 与 `web_batch_scrape` 共享规范化 URL 的 LRU + TTL 本地缓存（默认 30 分钟）并自动合并同 URL 并发在途请求；空页面或 Cloudflare/反爬提示会附带 `quality_warning` 且拒绝污染缓存，而 `offset` 翻页、TOC `outline` 目录跳转与 `find_keyword` 均**消耗 0 额外额度**（单次上限 `MAX_SINGLE_READ_CHARS=32000`）。
