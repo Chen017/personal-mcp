@@ -1268,3 +1268,213 @@ async def test_change_receipt_summary_line_wording(monkeypatch: pytest.MonkeyPat
             assert "updated 0" not in deleted_only["change_receipt"]["summary_line"]
     finally:
         github_personal.set_test_transport(None)
+
+
+def test_sanitize_github_code_search_query_quotes_double_dash_tokens() -> None:
+    fn = github_personal._sanitize_github_code_search_query
+    assert fn("--card-bg") == '"--card-bg"'
+    assert fn("color --card-bg --voyage-ease path:src") == 'color "--card-bg" "--voyage-ease" path:src'
+    assert fn('"--card-bg"') == '"--card-bg"'
+    assert fn("-path:tests foo-bar") == "-path:tests foo-bar"
+    assert fn('"use --strict mode" --other') == '"use --strict mode" "--other"'
+
+
+@pytest.mark.asyncio
+async def test_search_code_sanitizes_double_dash_query_in_rest_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    seen_q: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/search/code":
+            seen_q.append(request.url.params.get("q", ""))
+            return httpx.Response(200, json={"total_count": 0, "items": []})
+        return httpx.Response(404, json={"message": f"Unhandled {request.url.path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            res = _parse_payload(await client.call_tool("gh_search_code", {"query": "--card-bg", "repo": "alice/app"}))
+            assert "isError" not in res
+            assert seen_q == ['"--card-bg" repo:alice/app']
+    finally:
+        github_personal.set_test_transport(None)
+
+
+def test_trim_ci_post_failure_noise_preserves_errors_and_strips_cleanup() -> None:
+    fn = github_personal._trim_ci_post_failure_noise
+
+    # 1. Windows CRLF log with upload-artifact + Post job cleanup after ##[error]
+    noisy = (
+        "2026-12-16T12:57:32.100Z FAILED tests/navigation.spec.mjs\r\n"
+        "2026-12-16T12:57:32.200Z ##[error]Process completed with exit code 1.\r\n"
+        "2026-12-16T12:57:32.300Z ##[group]Run actions/upload-artifact@v4\r\n"
+        + "".join(f"2026-12-16T12:57:33.{i:03d}Z Uploaded bytes {i * 1024}\r\n" for i in range(50))
+        + "2026-12-16T12:57:35.000Z Post job cleanup.\r\n"
+        "2026-12-16T12:57:36.000Z Cleaning up orphan processes\r\n"
+    )
+    trimmed = fn(noisy)
+    assert "FAILED tests/navigation.spec.mjs" in trimmed
+    assert "##[error]Process completed with exit code 1." in trimmed
+    assert "Uploaded bytes" not in trimmed
+    assert "Post job cleanup." not in trimmed
+    assert "omitted 53 trailing artifact/cleanup log line(s)" in trimmed
+
+    # 2. If upload-artifact itself fails, its ##[error] is preserved; only cleanup after it is stripped
+    artifact_fail = (
+        "2026-12-16T12:57:32.000Z ##[group]Run actions/upload-artifact@v4\n"
+        "2026-12-16T12:57:32.500Z ##[error]Artifact upload failed: 503\n"
+        "2026-12-16T12:57:33.000Z Post job cleanup.\n"
+        "2026-12-16T12:57:34.000Z Cleaning up\n"
+    )
+    trimmed_af = fn(artifact_fail)
+    assert "##[error]Artifact upload failed: 503" in trimmed_af
+    assert "Post job cleanup." not in trimmed_af
+
+    # 3. Log without ##[error] still strips Post job cleanup.
+    no_error_marker = "line 1\nline 2\n2026-12-16T12:57:35.000Z Post job cleanup.\nbye\n"
+    trimmed_no_err = fn(no_error_marker)
+    assert "line 2" in trimmed_no_err
+    assert "Post job cleanup." not in trimmed_no_err
+
+    # 4. Plain short log without noise markers stays untouched
+    plain = "step 1 ok\nAssertionError: boom\n"
+    assert fn(plain) == plain
+
+
+@pytest.mark.asyncio
+async def test_check_ci_success_returns_compact_jobs_and_failure_trims_artifact_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+
+    log_requests = 0
+    huge_artifact_noise = "".join(
+        f"2026-12-16T12:57:33.{i:03d}Z Uploaded bytes {i * 8388608} {'x' * 60}\r\n" for i in range(250)
+    )
+    raw_failed_log = (
+        "2026-12-16T12:57:32.100Z AssertionError: real root cause failure\r\n"
+        "2026-12-16T12:57:32.200Z ##[error]Process completed with exit code 1.\r\n"
+        "2026-12-16T12:57:32.300Z ##[group]Run actions/upload-artifact@v4\r\n"
+        + huge_artifact_noise
+        + "2026-12-16T12:57:35.000Z Post job cleanup.\r\n"
+    ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal log_requests
+        if request.url.host == "pipelines.actions.githubusercontent.com":
+            return httpx.Response(200, content=raw_failed_log)
+        path = request.url.path
+        if request.method == "GET" and path == "/repos/alice/app/actions/runs":
+            sha = request.url.params.get("head_sha")
+            if sha == "ok123":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total_count": 1,
+                        "workflow_runs": [
+                            {
+                                "id": 801,
+                                "name": "CI",
+                                "head_branch": "main",
+                                "head_sha": "ok123",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "html_url": _gh_url("/alice/app/actions/runs/801"),
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 1,
+                    "workflow_runs": [
+                        {
+                            "id": 802,
+                            "name": "CI",
+                            "head_branch": "main",
+                            "head_sha": "fail123",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "html_url": _gh_url("/alice/app/actions/runs/802"),
+                        }
+                    ],
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/actions/runs/801/jobs":
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 2,
+                    "jobs": [
+                        {
+                            "id": 9801,
+                            "name": "verify",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "html_url": _gh_url("/alice/app/actions/runs/801/job/9801"),
+                            "steps": [{"number": 1, "name": "pytest", "status": "completed", "conclusion": "success"}],
+                        },
+                        {
+                            "id": 9802,
+                            "name": "release",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                            "html_url": _gh_url("/alice/app/actions/runs/801/job/9802"),
+                            "steps": [],
+                        },
+                    ],
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/actions/runs/802/jobs":
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 1,
+                    "jobs": [
+                        {
+                            "id": 9803,
+                            "name": "validate / checks",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "html_url": _gh_url("/alice/app/actions/runs/802/job/9803"),
+                            "steps": [{"number": 1, "name": "browser", "status": "completed", "conclusion": "failure"}],
+                        }
+                    ],
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/actions/jobs/9803/logs":
+            log_requests += 1
+            return httpx.Response(302, headers={"Location": _log_url("/logs/9803")})
+        return httpx.Response(404, json={"message": f"Unhandled {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 1) Completed success run in list/track mode still includes compact jobs (catching skipped release)
+            ok_res = _parse_payload(
+                await client.call_tool("gh_check_ci", {"owner": "alice", "repo": "app", "head_sha": "ok123"})
+            )
+            assert ok_res["overall_status"] == "success"
+            assert len(ok_res["inspected_runs"]) == 1
+            assert ok_res["inspected_runs"][0]["jobs"] == [
+                {"name": "verify", "status": "completed", "conclusion": "success"},
+                {"name": "release", "status": "completed", "conclusion": "skipped"},
+            ]
+            assert log_requests == 0
+
+            # 2) Failed run with >20KB trailing artifact upload noise still surfaces real root cause in 12KB budget
+            fail_res = _parse_payload(
+                await client.call_tool("gh_check_ci", {"owner": "alice", "repo": "app", "head_sha": "fail123"})
+            )
+            assert fail_res["overall_status"] == "failure"
+            tail = fail_res["inspected_runs"][0]["jobs"][0]["log_tail"]
+            assert "AssertionError: real root cause failure" in tail
+            assert "Uploaded bytes" not in tail
+            assert log_requests == 1
+    finally:
+        github_personal.set_test_transport(None)

@@ -1436,12 +1436,20 @@ async def _search_code_in_ref(
     return _with_rate_limit_warning(out)
 
 
+def _sanitize_github_code_search_query(query: str) -> str:
+    """Quote bare `--flag` / `--css-var` tokens so GitHub REST /search/code does not 422."""
+    parts = re.split(r'("[^"]*")', query)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = re.sub(r'(?<!\S)(--[^\s"]+)', r'"\1"', parts[idx])
+    return "".join(parts)
+
+
 @mcp.tool(annotations={"title": "Search GitHub Code", **READ_ANNOTATIONS})
 async def gh_search_code(
     query: Annotated[
         str,
         Field(
-            description="GitHub code search query string (keywords, symbols, or path/language qualifiers; or regex when ref + is_regex=True)."
+            description="GitHub code search query string (keywords, symbols, or path/language qualifiers; default-branch REST search does not support OR — run separate queries or pass ref + is_regex=True for regex/OR)."
         ),
     ],
     repo: Annotated[
@@ -1518,7 +1526,8 @@ async def gh_search_code(
             return {"isError": True, "error": format_http_error("GitHub", exc)}
 
     try:
-        q = f"{clean_query} repo:{clean_repo}" if clean_repo else clean_query
+        sanitized_query = _sanitize_github_code_search_query(clean_query)
+        q = f"{sanitized_query} repo:{clean_repo}" if clean_repo else sanitized_query
         data = await _gh_request(
             "GET",
             "/search/code",
@@ -3113,6 +3122,43 @@ def _serialize_workflow_run(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_CI_LINE_TS_RE = re.compile(r"^(?:\ufeff)?(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+)?")
+_CI_POST_NOISE_RE = re.compile(
+    r"^(?:##\[group\]Run\s+actions/upload-artifact|##\[group\]Post\s+|Post job cleanup\.$)",
+    re.IGNORECASE,
+)
+
+
+def _trim_ci_post_failure_noise(log_text: str) -> str:
+    """Strip post-failure artifact upload / runner cleanup noise so truncate_tail keeps real errors."""
+    if not log_text:
+        return log_text
+    lines = log_text.splitlines()
+    last_error_idx = -1
+    for idx, line in enumerate(lines):
+        stripped = _CI_LINE_TS_RE.sub("", line, count=1).lstrip()
+        if stripped.startswith("##[error]"):
+            last_error_idx = idx
+
+    scan_start = last_error_idx + 1 if last_error_idx >= 0 else 0
+    cut_idx: int | None = None
+    for idx in range(scan_start, len(lines)):
+        stripped = _CI_LINE_TS_RE.sub("", lines[idx], count=1).strip()
+        if last_error_idx >= 0:
+            if _CI_POST_NOISE_RE.match(stripped):
+                cut_idx = idx
+                break
+        elif stripped.lower() == "post job cleanup.":
+            cut_idx = idx
+            break
+
+    if cut_idx is None or cut_idx == 0:
+        return log_text
+    omitted = len(lines) - cut_idx
+    trimmed = "\n".join(lines[:cut_idx])
+    return f"{trimmed}\n[... omitted {omitted} trailing artifact/cleanup log line(s) ...]"
+
+
 async def _fetch_run_jobs_summary(
     owner: str,
     repo: str,
@@ -3121,6 +3167,7 @@ async def _fetch_run_jobs_summary(
     include_failed_logs: bool = True,
     max_log_chars: int = 12000,
     max_log_jobs: int = 3,
+    compact: bool = False,
 ) -> dict[str, Any]:
     data = await _gh_request(
         "GET",
@@ -3137,6 +3184,15 @@ async def _fetch_run_jobs_summary(
     jobs_out: list[dict[str, Any]] = []
     for j in raw_jobs:
         conclusion = j.get("conclusion") or ""
+        if compact:
+            jobs_out.append(
+                {
+                    "name": j.get("name") or "",
+                    "status": j.get("status") or "",
+                    "conclusion": conclusion,
+                }
+            )
+            continue
         steps = [
             {
                 "number": s.get("number", 0),
@@ -3158,7 +3214,8 @@ async def _fetch_run_jobs_summary(
             logs_fetched += 1
             log_text, log_err = await _gh_fetch_job_log(owner, repo, int(j["id"]))
             if log_text is not None:
-                job_entry["log_tail"] = truncate_tail(log_text, max_chars=per_job_budget)
+                cleaned_log = _trim_ci_post_failure_noise(log_text)
+                job_entry["log_tail"] = truncate_tail(cleaned_log, max_chars=per_job_budget)
             else:
                 job_entry["log_error"] = log_err or "Unable to fetch job logs."
         jobs_out.append(job_entry)
@@ -3372,6 +3429,18 @@ async def gh_check_ci(
                         int(ar["id"]),
                         include_failed_logs=False,
                         max_log_chars=max_log_chars,
+                    )
+                )
+        else:
+            for cr in tracked_runs[:2]:
+                inspected_runs.append(
+                    await _fetch_run_jobs_summary(
+                        owner,
+                        repo,
+                        int(cr["id"]),
+                        include_failed_logs=False,
+                        max_log_chars=max_log_chars,
+                        compact=True,
                     )
                 )
 
