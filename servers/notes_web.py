@@ -143,7 +143,9 @@ _in_flight_requests: dict[tuple[str, str, str], asyncio.Task[tuple[dict[str, Any
 _cached_git_sha: str | None = None
 _fc_quota_cache: tuple[float, dict[str, Any]] | None = None
 _FIRECRAWL_UNSUPPORTED_TTL_SECONDS = 3600.0
-_firecrawl_unsupported_domains_cache: dict[str, tuple[float, str]] = {}
+_FIRECRAWL_UNSUPPORTED_MAX_ENTRIES = 512
+_BATCH_TOTAL_BUDGET_SECONDS = 48.0
+_firecrawl_unsupported_domains_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
 def _get_git_short_sha() -> str:
@@ -241,6 +243,9 @@ def _remember_firecrawl_unsupported(url: str, reason: str, now: float | None = N
         ts + _FIRECRAWL_UNSUPPORTED_TTL_SECONDS,
         reason.strip()[:220] or f"Firecrawl does not support domain '{domain}'.",
     )
+    _firecrawl_unsupported_domains_cache.move_to_end(domain)
+    while len(_firecrawl_unsupported_domains_cache) > _FIRECRAWL_UNSUPPORTED_MAX_ENTRIES:
+        _firecrawl_unsupported_domains_cache.popitem(last=False)
 
 
 def _clean_tag_list(tags: list[str] | None) -> list[str]:
@@ -2659,11 +2664,19 @@ async def web_batch_scrape(
     escalation_reasons: dict[str, str] = {}
     batch_keenable_skip_reason = ""
 
+    batch_deadline = started_at + _BATCH_TOTAL_BUDGET_SECONDS
+
     if web_urls and not force_firecrawl and only_main_content and pdf_mode == "auto":
         if _can_use_keenable("fetch"):
             k_client = _get_keenable_client()
             k_key = keenable_api_key()
-            batch_timeout = min(45.0, keenable_timeout_seconds() + 5.0 * max(0, len(web_urls) - 1))
+            base_k_timeout = keenable_timeout_seconds()
+            rem_for_batch = max(5.0, batch_deadline - time.monotonic() - 12.0)
+            batch_timeout = min(
+                25.0,
+                rem_for_batch,
+                max(base_k_timeout, 15.0) + 2.5 * max(0, len(web_urls) - 1),
+            )
             k_res = await keenable_fetch(
                 k_client,
                 urls=web_urls,
@@ -2678,15 +2691,25 @@ async def web_batch_scrape(
                 k_items = k_res.get("items") or {}
                 have_item_results = True
             elif len(web_urls) > 1 and k_res.get("timed_out"):
-                have_item_results = True
-                k_sem = asyncio.Semaphore(4)
+                rem_after_batch = batch_deadline - time.monotonic()
+                if rem_after_batch > 8.0:
+                    have_item_results = True
+                    per_url_timeout = min(base_k_timeout, max(5.0, rem_after_batch - 6.0))
+                    k_sem = asyncio.Semaphore(4)
 
-                async def _retry_single_keenable(target: str) -> tuple[str, dict[str, Any]]:
-                    async with k_sem:
-                        res_one = await keenable_fetch(k_client, urls=[target], api_key=k_key)
-                        return target, res_one
+                    async def _retry_single_keenable(target: str) -> tuple[str, dict[str, Any]]:
+                        async with k_sem:
+                            res_one = await keenable_fetch(
+                                k_client,
+                                urls=[target],
+                                api_key=k_key,
+                                timeout_override=per_url_timeout,
+                            )
+                            return target, res_one
 
-                single_results = await asyncio.gather(*(_retry_single_keenable(u) for u in web_urls))
+                    single_results = await asyncio.gather(*(_retry_single_keenable(u) for u in web_urls))
+                else:
+                    single_results = []
                 for target, res_one in single_results:
                     if res_one.get("ok"):
                         one_items = res_one.get("items") or {}
@@ -2817,25 +2840,53 @@ async def web_batch_scrape(
         esc_reason = escalation_reasons.get(target_url, "")
         esc_from = "keenable" if target_url in escalation_reasons else ""
         async with sem:
-            if is_pdf_target:
-                res_obj, slot = await _run_firecrawl_pdf_scrape(
+            remaining = batch_deadline - time.monotonic()
+            if remaining <= 1.5:
+                timeout_err: dict[str, Any] = {
+                    "isError": True,
+                    "error": "Batch scrape time budget exceeded before Firecrawl fallback could run.",
+                    "provider": "firecrawl",
+                }
+                if esc_from:
+                    timeout_err["escalated_from"] = esc_from
+                    timeout_err["escalation_reason"] = esc_reason
+                if batch_keenable_skip_reason:
+                    timeout_err["keenable_skip_reason"] = batch_keenable_skip_reason
+                return target_url, timeout_err, None
+            coro = (
+                _run_firecrawl_pdf_scrape(
                     target_url,
                     pdf_mode=pdf_mode,
                     escalated_from=esc_from,
                     escalation_reason=esc_reason,
                 )
-                return target_url, res_obj, slot
-            res_obj, slot = await _fetch_or_scrape_single(
-                target_url,
-                only_main_content=only_main_content,
-                pdf_mode="auto",
-                force_firecrawl=force_firecrawl,
-                skip_keenable=True,
-                escalated_from=esc_from,
-                escalation_reason=esc_reason,
-                keenable_skip_reason=batch_keenable_skip_reason,
+                if is_pdf_target
+                else _fetch_or_scrape_single(
+                    target_url,
+                    only_main_content=only_main_content,
+                    pdf_mode="auto",
+                    force_firecrawl=force_firecrawl,
+                    skip_keenable=True,
+                    escalated_from=esc_from,
+                    escalation_reason=esc_reason,
+                    keenable_skip_reason=batch_keenable_skip_reason,
+                )
             )
-            return target_url, res_obj, slot
+            try:
+                res_obj, slot = await asyncio.wait_for(coro, timeout=max(3.0, remaining))
+                return target_url, res_obj, slot
+            except TimeoutError:
+                timeout_err = {
+                    "isError": True,
+                    "error": "Batch scrape time budget exceeded while waiting for Firecrawl fallback.",
+                    "provider": "firecrawl",
+                }
+                if esc_from:
+                    timeout_err["escalated_from"] = esc_from
+                    timeout_err["escalation_reason"] = esc_reason
+                if batch_keenable_skip_reason:
+                    timeout_err["keenable_skip_reason"] = batch_keenable_skip_reason
+                return target_url, timeout_err, None
 
     fc_results = await asyncio.gather(*(_scrape_via_fc(u, is_p) for u, is_p in fc_targets)) if fc_targets else []
 

@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
-from common.utils import format_http_error
+from common.utils import format_http_error, normalize_cache_url
 
 
 def _utc_now_iso() -> str:
@@ -580,6 +580,14 @@ async def keenable_fetch(
 
         raw_results = body.get("results") if isinstance(body, dict) else None
         if isinstance(raw_results, list):
+            exact_chunk = {u.strip(): u.strip() for u in chunk if u.strip()}
+            norm_chunk: dict[str, str] = {}
+            for u in chunk:
+                cu = u.strip()
+                if cu:
+                    norm_chunk.setdefault(normalize_cache_url(cu), cu)
+            can_use_positional = len(raw_results) == len(chunk)
+
             for idx, entry in enumerate(raw_results):
                 if not isinstance(entry, dict):
                     continue
@@ -594,9 +602,20 @@ async def keenable_fetch(
                         item_credits_sum += entry_used
                         saw_item_credits = True
 
-                req_url = chunk[idx].strip() if idx < len(chunk) else ""
                 returned_url = str(entry.get("url") or "").strip()
-                target_url = req_url or returned_url
+                target_url = ""
+                if returned_url in exact_chunk:
+                    target_url = exact_chunk[returned_url]
+                elif returned_url:
+                    norm_ret = normalize_cache_url(returned_url)
+                    if norm_ret in norm_chunk:
+                        target_url = norm_chunk[norm_ret]
+                if not target_url and can_use_positional and idx < len(chunk):
+                    pos_url = chunk[idx].strip()
+                    if pos_url and pos_url not in items_map:
+                        target_url = pos_url
+                if not target_url:
+                    target_url = returned_url
                 if not target_url:
                     continue
                 err_obj = entry.get("error")

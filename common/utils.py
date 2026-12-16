@@ -257,8 +257,9 @@ def slice_lines(
     end_line: int | None = None,
     default_max_lines: int = 350,
     max_chars: int = 0,
+    include_line_numbers: bool = True,
 ) -> dict:
-    """Slice 1-based line ranges with line numbers prefixed and optional character cap."""
+    """Slice 1-based line ranges with optional line numbers prefixed and optional character cap."""
     lines = text.splitlines()
     total = len(lines)
     if total == 0:
@@ -284,7 +285,9 @@ def slice_lines(
     if e < s:
         e = s
     if max_chars <= 0:
-        chunk = "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines[s - 1 : e], start=s))
+        chunk = "\n".join(
+            f"{idx}: {line}" if include_line_numbers else line for idx, line in enumerate(lines[s - 1 : e], start=s)
+        )
         return {
             "total_lines": total,
             "start_line": s,
@@ -299,13 +302,14 @@ def slice_lines(
     truncated_by_chars = False
     actual_end = s - 1
     for idx, line in enumerate(lines[s - 1 : e], start=s):
-        formatted = f"{idx}: {line}"
+        formatted = f"{idx}: {line}" if include_line_numbers else line
         sep = 1 if parts else 0
         if used + sep + len(formatted) > max_chars:
             truncated_by_chars = True
             if not parts:
                 keep = max(200, max_chars)
-                parts.append(f"{idx}: {line[:keep]} ... [LINE TRUNCATED: {len(line):,} chars total]")
+                prefix = f"{idx}: " if include_line_numbers else ""
+                parts.append(f"{prefix}{line[:keep]} ... [LINE TRUNCATED: {len(line):,} chars total]")
                 actual_end = idx
             else:
                 actual_end = idx - 1

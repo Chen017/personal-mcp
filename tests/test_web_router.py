@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -732,3 +733,82 @@ async def test_keenable_fetch_schema_isolated_cooldown_reddit_and_error_traces(
             assert future_snap["last_error_at"] != ""
     finally:
         notes_web.set_test_transports()
+
+
+@pytest.mark.asyncio
+async def test_keenable_fetch_url_mapping_out_of_order_and_partial() -> None:
+    url_a = _u("example.com", "/alpha")
+    url_b = _u("example.com", "/beta")
+
+    # 1) Out-of-order response binds each page to its exact URL (no cross-URL swap)
+    def ooo_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"url": url_b, "title": "Beta", "content": "Beta body"},
+                    {"url": url_a, "title": "Alpha", "content": "Alpha body"},
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url=_u("api.keenable.ai", "/v1"),
+        transport=httpx.MockTransport(ooo_handler),
+    ) as client:
+        res = await keenable_fetch(client, urls=[url_a, url_b], api_key="k")
+        assert res["ok"] is True
+        assert res["items"][url_a]["markdown"] == "Alpha body"
+        assert res["items"][url_b]["markdown"] == "Beta body"
+
+    # 2) Partial response (url_a omitted) must NOT bind url_b's content to url_a
+    def partial_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"url": _u("cdn.example.org", "/final-beta"), "title": "Beta", "content": "Beta body"},
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url=_u("api.keenable.ai", "/v1"),
+        transport=httpx.MockTransport(partial_handler),
+    ) as client:
+        res_partial = await keenable_fetch(client, urls=[url_a, url_b], api_key="k")
+        assert res_partial["ok"] is True
+        assert url_a not in res_partial["items"]
+
+
+@pytest.mark.asyncio
+async def test_web_batch_scrape_budget_and_unsupported_cache_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KEENABLE_ENABLED", "false")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-budget-test")
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setattr(notes_web, "_BATCH_TOTAL_BUDGET_SECONDS", 0.25)
+    notes_web.reset_firecrawl_key_pool()
+
+    # Unsupported cache enforces LRU cap
+    for idx in range(notes_web._FIRECRAWL_UNSUPPORTED_MAX_ENTRIES + 15):
+        notes_web._remember_firecrawl_unsupported(_u(f"site-{idx}.example.org", "/p"), "403 unsupported")
+    assert len(notes_web._firecrawl_unsupported_domains_cache) == notes_web._FIRECRAWL_UNSUPPORTED_MAX_ENTRIES
+    notes_web._firecrawl_unsupported_domains_cache.clear()
+
+    async def slow_fc_scrape(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], int | None]:
+        await asyncio.sleep(5.0)
+        return {"markdown": "too late"}, 0
+
+    monkeypatch.setattr(notes_web, "_fetch_or_scrape_single", slow_fc_scrape)
+    try:
+        async with Client(notes_web.mcp) as client:
+            res = _parse_payload(
+                await client.call_tool(
+                    "web_batch_scrape",
+                    {"urls": [_u("slow.example.org", "/1")], "force_firecrawl": True},
+                )
+            )
+            assert res["isError"] is True
+            assert "time budget exceeded" in res["error"].lower()
+    finally:
+        notes_web.reset_firecrawl_key_pool()
