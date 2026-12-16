@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import time
 from pathlib import Path
@@ -419,20 +420,26 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="probeTravelBadge"' in r_home.text
         assert 'id="serpQuotaBar"' in r_home.text
         assert 'id="serpQuotaMeta"' in r_home.text
+        assert '<html lang="en">' in r_home.text
+        assert not re.search(r"[\u4e00-\u9fff]", r_home.text)
+        assert "Travel & Scholar" not in r_home.text
+        assert 'id="kpiFcUsed"' in r_home.text
+        assert 'id="kpiSerpUsed"' in r_home.text
         assert 'id="kpiFcRemaining"' in r_home.text
         assert 'id="kpiSerpRemaining"' in r_home.text
         assert 'id="keenableStatusWrap"' in r_home.text
-        assert "search ${kbSearchHits} · scrape ${kbFetchHits}" in r_home.text
+        assert "Keenable Router" in r_home.text
         assert "路由省" not in r_home.text
         assert 'id="fcSlotsWrap"' in r_home.text
-        assert "Firecrawl 配额" in r_home.text
+        assert "Firecrawl Credits" in r_home.text
+        assert "SerpApi Monthly Searches" in r_home.text
         assert "fc-slot-list" in r_home.text
         assert 'id="fcPoolSummary"' not in r_home.text
         assert 'id="cacheEntries"' not in r_home.text
         assert 'id="cacheSavedTotal"' not in r_home.text
         assert 'id="todayCreditsUsed"' not in r_home.text
         assert "cache-summary-grid" not in r_home.text
-        assert "API 配额与重置" in r_home.text
+        assert "Quotas &amp; Limits" in r_home.text
         assert "firecrawl账号剩余" not in r_home.text
         assert 'id="ghCoreBar"' not in r_home.text
         assert 'id="ghSearchBar"' not in r_home.text
@@ -444,8 +451,9 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert "billing_period_end" in r_home.text
         assert "plan_renewal_date" in r_home.text
         assert 'id="barTravel"' in r_home.text
-        assert "API Credits" in r_home.text
-        assert "Firecrawl Credits" not in r_home.text
+        assert "Billed Usage" in r_home.text
+        assert 'data-val="firecrawl_credits"' in r_home.text
+        assert 'data-val="serpapi_credits"' in r_home.text
         assert "All Systems Operational" not in r_home.text
         assert "含 BM25 展开" not in r_home.text
         assert "BM25 隐藏工具触发占比" not in r_home.text

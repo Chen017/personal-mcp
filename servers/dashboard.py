@@ -492,7 +492,7 @@ async def api_logs(request: Request) -> JSONResponse:
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -750,6 +750,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     @media (min-width: 640px) { .kpi-val { font-size: 32px; } }
     .kpi-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); }
     .kpi-foot strong { color: var(--fg); }
+    .kpi-split {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+      margin: 10px 0 8px;
+    }
+    .kpi-split-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .kpi-split-col + .kpi-split-col { padding-left: 10px; border-left: 1px solid var(--border); }
+    .kpi-split-val { font-size: 22px; font-weight: 600; line-height: 1.15; letter-spacing: -0.02em; }
+    @media (min-width: 640px) { .kpi-split-val { font-size: 24px; } }
+    .kpi-split-unit { font-size: 11px; font-weight: 500; color: var(--muted); }
+    .quota-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px; font-size: 12px; margin-bottom: 7px;
+    }
+    .quota-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; }
+    .quota-title .legend-dot { margin-right: 0; flex-shrink: 0; }
 
     .chart-box { position: relative; width: 100%; height: 260px; margin-top: 12px; user-select: none; touch-action: pan-y; }
     canvas#trendCanvas { width: 100%; height: 100%; display: block; }
@@ -865,6 +880,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       .probe-card { padding: 10px 12px; border-radius: 14px; }
       .grid-kpi .card-head { flex-wrap: wrap; align-items: center; gap: 4px 6px; }
       .kpi-val { font-size: 24px; margin: 8px 0 6px; }
+      .kpi-split-val { font-size: 20px; }
       .kpi-foot { gap: 4px 8px; line-height: 1.35; }
       .probe-meta { gap: 6px; padding-top: 10px; margin-top: 10px; }
 
@@ -945,25 +961,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div style="min-width:0;">
           <div class="title-row">
             <h1>Personal MCP</h1>
-            <span id="globalStatusDot" class="dot-wrap" title="探测中...">
+            <span id="globalStatusDot" class="dot-wrap" title="Probing services…">
               <span id="globalPulse" class="dot-pulse"></span>
               <span id="globalDot" class="dot-core"></span>
             </span>
           </div>
-          <p class="subtitle truncate" id="hostLabel">最后探测 --</p>
+          <p class="subtitle truncate" id="hostLabel">Last probe --</p>
         </div>
       </div>
 
       <div class="controls-row">
-        <div class="segmented-track" id="serviceSeg" role="tablist" aria-label="服务筛选">
+        <div class="segmented-track" id="serviceSeg" role="tablist" aria-label="Filter by service">
           <div class="segmented-thumb" id="serviceThumb"></div>
-          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">全部服务</button>
-          <button class="segmented-btn" role="tab" aria-selected="false" data-val="notes_web">Notes & Web</button>
+          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">All</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="notes_web">Notes &amp; Web</button>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="github">GitHub</button>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="travel">Travel</button>
         </div>
 
-        <div class="segmented-track" id="rangeSeg" role="tablist" aria-label="时间范围">
+        <div class="segmented-track" id="rangeSeg" role="tablist" aria-label="Time range">
           <div class="segmented-thumb" id="rangeThumb"></div>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="1h">1H</button>
           <button class="segmented-btn active" role="tab" aria-selected="true" data-val="24h">24H</button>
@@ -971,7 +987,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button class="segmented-btn" role="tab" aria-selected="false" data-val="30d">30D</button>
         </div>
 
-        <button id="manualRefreshBtn" class="btn-pill spring-fast" title="立即刷新探针与统计">刷新</button>
+        <button id="manualRefreshBtn" class="btn-pill spring-fast" title="Refresh probes and metrics">Refresh</button>
       </div>
     </div>
   </header>
@@ -982,7 +998,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section class="grid-probes stagger-in" style="animation-delay: 40ms;">
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">Notes & Web Scraper</h2>
+          <h2 class="card-title truncate">Notes &amp; Web</h2>
           <span id="probeNotesBadge" class="badge badge-neutral">-- ms</span>
         </div>
       </div>
@@ -996,14 +1012,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">Travel & Scholar</h2>
+          <h2 class="card-title truncate">Travel</h2>
           <span id="probeTravelBadge" class="badge badge-neutral">-- ms</span>
         </div>
       </div>
 
       <div class="apple-card probe-card">
         <div class="card-head">
-          <h2 class="card-title truncate">SiYuan Share 后端</h2>
+          <h2 class="card-title truncate">SiYuan Share</h2>
           <span id="probeSyBadge" class="badge badge-neutral">--</span>
         </div>
       </div>
@@ -1013,47 +1029,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section class="grid-kpi stagger-in" style="animation-delay: 100ms;">
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">工具调用次数</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">Tool Calls</span>
           <span id="kpiRateBadge" class="badge badge-info num">0 /min</span>
         </div>
         <div class="kpi-val num" id="kpiCalls">0</div>
         <div class="kpi-foot">
-          <span>成功率 <strong class="num" id="kpiSuccess">100%</strong></span>
-          <span class="num" id="kpiHealthNote">暂无异常</span>
+          <span>Success <strong class="num" id="kpiSuccess">100%</strong></span>
+          <span class="num" id="kpiHealthNote">Healthy</span>
         </div>
       </div>
 
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">API Credits</span>
-          <span id="kpiSavedBadge" class="badge badge-warn num">缓存省 0</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">Billed Usage</span>
+          <span id="kpiSavedBadge" class="badge badge-warn num">Saved 0</span>
         </div>
-        <div class="kpi-val num" id="kpiCredits">0</div>
+        <div class="kpi-split">
+          <div class="kpi-split-col">
+            <span class="kpi-split-val num" id="kpiFcUsed">0</span>
+            <span class="kpi-split-unit" id="kpiFcUnit">Firecrawl credits</span>
+          </div>
+          <div class="kpi-split-col">
+            <span class="kpi-split-val num" id="kpiSerpUsed">0</span>
+            <span class="kpi-split-unit" id="kpiSerpUnit">SerpApi searches</span>
+          </div>
+        </div>
         <div class="kpi-foot" id="kpiQuotaFoot">
-          <span id="kpiFcWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-2);margin-right:3px;"></span>Firecrawl <strong class="num" id="kpiFcRemaining">--</strong></span>
-          <span id="kpiSerpWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-4);margin-right:3px;"></span>SerpApi <strong class="num" id="kpiSerpRemaining">--</strong></span>
+          <span id="kpiFcWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-2);margin-right:3px;"></span><strong class="num" id="kpiFcRemaining">--</strong> left</span>
+          <span id="kpiSerpWrap" class="quota-chip"><span class="legend-dot" style="background:var(--chart-4);margin-right:3px;"></span><strong class="num" id="kpiSerpRemaining">--</strong> left</span>
         </div>
       </div>
 
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">估算 I/O Tokens</span>
-          <span id="kpiTokenAvg" class="badge badge-ok num">~0 /次</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">Estimated Tokens</span>
+          <span id="kpiTokenAvg" class="badge badge-ok num">~0 /call</span>
         </div>
         <div class="kpi-val num" id="kpiTokens">0</div>
         <div class="kpi-foot">
-          <span id="kpiTokenSplit" class="num">输入 0 · 输出 0</span>
+          <span id="kpiTokenSplit" class="num">In 0 · Out 0</span>
         </div>
       </div>
 
       <div class="apple-card">
         <div class="card-head">
-          <span class="muted" style="font-size:12px;font-weight:500;">响应延迟 (P95)</span>
-          <span id="kpiP50Badge" class="badge badge-info num">P50 0ms</span>
+          <span class="muted" style="font-size:12px;font-weight:500;">Latency (P95)</span>
+          <span id="kpiP50Badge" class="badge badge-info num">P50 0 ms</span>
         </div>
-        <div class="kpi-val num" id="kpiP95">0ms</div>
+        <div class="kpi-val num" id="kpiP95">0 ms</div>
         <div class="kpi-foot">
-          <span>缓存命中 <strong class="num" id="kpiCacheHits">0 次</strong></span>
+          <span>Cache hits <strong class="num" id="kpiCacheHits">0</strong></span>
           <strong class="num" id="kpiCacheRate">0%</strong>
         </div>
       </div>
@@ -1063,14 +1088,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section class="apple-card-static stagger-in" style="animation-delay: 160ms;">
       <div class="card-head" style="flex-wrap:wrap;">
         <div>
-          <h2 class="card-title">时间轴趋势与速率</h2>
-          <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">过去 24 小时 · 15 分钟采样</p>
+          <h2 class="card-title">Activity Timeline</h2>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;" id="chartSubtitle">Last 24 hours · 15-min intervals</p>
         </div>
-        <div class="segmented-track" id="metricSeg" role="tablist" aria-label="趋势指标">
+        <div class="segmented-track" id="metricSeg" role="tablist" aria-label="Chart metric">
           <div class="segmented-thumb" id="metricThumb"></div>
-          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="calls">调用次数</button>
-          <button class="segmented-btn" role="tab" aria-selected="false" data-val="tokens">估算 Tokens</button>
-          <button class="segmented-btn" role="tab" aria-selected="false" data-val="credits">Credits</button>
+          <button class="segmented-btn active" role="tab" aria-selected="true" data-val="calls">Calls</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="tokens">Tokens</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="firecrawl_credits">Firecrawl</button>
+          <button class="segmented-btn" role="tab" aria-selected="false" data-val="serpapi_credits">SerpApi</button>
         </div>
       </div>
 
@@ -1090,75 +1116,75 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div id="barTravel" class="spring-smooth" style="width:0%;background:var(--chart-4);"></div>
         </div>
         <div class="domain-legend">
-          <span><span class="legend-dot" style="background:var(--chart-2);"></span>Web 路由</span>
+          <span><span class="legend-dot" style="background:var(--chart-2);"></span>Web Router</span>
           <span><span class="legend-dot" style="background:var(--chart-1);"></span>GitHub</span>
           <span><span class="legend-dot" style="background:var(--chart-3);"></span>SiYuan Notes</span>
-          <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel & Scholar</span>
+          <span><span class="legend-dot" style="background:var(--chart-4);"></span>Travel</span>
         </div>
       </div>
     </section>
 
-    <!-- Section 4: Unified API Quotas + Top Tools -->
+    <!-- Section 4: Quotas & Limits + Top Tools -->
     <section class="grid-12 stagger-in" style="animation-delay: 220ms;">
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:12px;">
         <div class="card-head" style="align-items:center;">
-          <h2 class="card-title">API 配额与重置</h2>
-          <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">刷新配额</button>
+          <h2 class="card-title">Quotas &amp; Limits</h2>
+          <button id="refreshQuotaBtn" class="btn-pill spring-fast" style="padding:4px 11px;">Refresh</button>
         </div>
 
         <div id="keenableStatusWrap"></div>
         <div id="fcSlotsWrap"></div>
 
         <div class="quota-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
-            <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi 月度配额</span>
+          <div class="quota-head">
+            <span class="quota-title"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi Monthly Searches</span>
             <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
           </div>
           <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
-          <div class="quota-sub num" id="serpQuotaMeta">重置：--</div>
+          <div class="quota-sub num" id="serpQuotaMeta">Resets --</div>
         </div>
       </div>
 
       <div class="apple-card-static col-6" style="display:flex;flex-direction:column;gap:14px;">
         <div>
           <div class="card-head" style="margin-bottom:12px;">
-            <h2 class="card-title">热门工具分布</h2>
+            <h2 class="card-title">Top Tools</h2>
           </div>
           <div id="toolList" style="display:flex;flex-direction:column;gap:12px;"></div>
         </div>
       </div>
     </section>
 
-    <!-- Section 5: Live Activity Log -->
+    <!-- Section 5: Activity Log -->
     <section class="apple-card-static stagger-in" style="animation-delay: 280ms;">
       <div class="card-head" style="flex-wrap:wrap;align-items:center;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <h2 class="card-title">实时活动日志</h2>
+          <h2 class="card-title">Activity Log</h2>
           <button id="liveToggleBtn" class="btn-pill spring-fast" style="padding:2px 10px;font-size:12px;">
             <span id="liveDot" style="width:7px;height:7px;border-radius:999px;background:var(--success);display:inline-block;"></span>
-            <span id="liveLabel">Live 3s</span>
+            <span id="liveLabel">Live · 3s</span>
           </button>
           <button id="pendingLogsBtn" class="badge badge-info spring-fast" style="display:none;border:0;cursor:pointer;padding:3px 10px;">
-            有新动态 · 点击查看
+            New events · Load
           </button>
         </div>
 
         <div class="log-toolbar">
-          <div class="segmented-track" id="logFilterSeg" role="tablist" aria-label="日志筛选">
+          <div class="segmented-track" id="logFilterSeg" role="tablist" aria-label="Filter logs">
             <div class="segmented-thumb" id="logFilterThumb"></div>
-            <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">全部</button>
-            <button class="segmented-btn" role="tab" aria-selected="false" data-val="call">工具调用</button>
-            <button class="segmented-btn" role="tab" aria-selected="false" data-val="error">异常</button>
+            <button class="segmented-btn active" role="tab" aria-selected="true" data-val="all">All</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="call">Tool Calls</button>
+            <button class="segmented-btn" role="tab" aria-selected="false" data-val="error">Errors</button>
           </div>
-          <input id="logSearch" class="search-input" type="search" aria-label="搜索活动日志" placeholder="搜索工具名 / IP / 参数..." />
+          <input id="logSearch" class="search-input" type="search" aria-label="Search activity log" placeholder="Search tool, IP, or args…" />
         </div>
       </div>
 
       <div id="logList" class="log-list"></div>
 
       <div id="logFooter" style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:12px;">
-        <span class="muted num" id="logCountInfo">已加载 0 条</span>
-        <button id="loadMoreBtn" class="btn-pill spring-fast" style="display:none;">加载更早记录</button>
+        <span class="muted num" id="logCountInfo">Showing 0 of 0 events</span>
+        <button id="loadMoreBtn" class="btn-pill spring-fast" style="display:none;">Load Older</button>
       </div>
     </section>
 
@@ -1166,7 +1192,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <div id="toast" class="toast-pill" role="status" aria-live="polite">
     <span id="toastDot" style="width:8px;height:8px;border-radius:999px;background:var(--success);"></span>
-    <span id="toastMsg">操作成功</span>
+    <span id="toastMsg">Done</span>
   </div>
 
   <script>
@@ -1287,6 +1313,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     }
 
+    function fmtUnit(n, singular, plural) {
+      const val = Number(n || 0);
+      const txt = Number.isInteger(val) ? val.toLocaleString() : String(Math.round(val * 100) / 100);
+      return `${txt} ${Math.abs(val) === 1 ? singular : plural}`;
+    }
+
     function fmtDurationShort(sec) {
       const s = Math.max(0, Math.round(Number(sec || 0)));
       if (s < 60) return `${s}s`;
@@ -1297,7 +1329,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (h < 48) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
       const d = Math.floor(h / 24);
       const remH = h % 24;
-      return remH > 0 ? `${d}天 ${remH}h` : `${d}天`;
+      return remH > 0 ? `${d}d ${remH}h` : `${d}d`;
     }
 
     function fmtResetHint(value, kind = 'cycle') {
@@ -1309,8 +1341,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const d = new Date(ts * 1000);
         const diffSec = Math.round((d.getTime() - nowMs) / 1000);
         const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-        if (diffSec <= 0) return `重置：${clock}（即将重置）`;
-        return `重置：${clock}（${fmtDurationShort(diffSec)}后）`;
+        if (diffSec <= 0) return `Resets ${clock} (soon)`;
+        return `Resets ${clock} (in ${fmtDurationShort(diffSec)})`;
       }
       const raw = String(value).trim();
       const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
@@ -1323,15 +1355,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         todayStart.setHours(0, 0, 0, 0);
         const diffDays = Math.round((target.getTime() - todayStart.getTime()) / 86400000);
         const label = `${pad2(mo)}/${pad2(da)}`;
-        if (diffDays <= 0) return `重置：${label}（今日）`;
-        return `重置：${label}（${diffDays}天后）`;
+        if (diffDays <= 0) return `Resets ${label} (today)`;
+        return `Resets ${label} (in ${diffDays}d)`;
       }
       const d = new Date(raw);
       if (Number.isNaN(d.getTime())) return null;
       const diffSec = Math.round((d.getTime() - nowMs) / 1000);
       const label = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-      if (diffSec <= 0) return `重置：${label}（即将重置）`;
-      return `重置：${label}（${fmtDurationShort(diffSec)}后）`;
+      if (diffSec <= 0) return `Resets ${label} (soon)`;
+      return `Resets ${label} (in ${fmtDurationShort(diffSec)})`;
     }
 
     function animateValue(el, toNum, formatter) {
@@ -1429,12 +1461,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function updateHostLabel() {
       const el = document.getElementById('hostLabel');
       if (!state.probedAt) {
-        el.textContent = '最后探测 --';
+        el.textContent = 'Last probe --';
         return;
       }
       const agoSec = Math.max(0, Math.round(Date.now() / 1000 - state.probedAt));
-      const agoText = agoSec < 60 ? `${agoSec}s 前` : `${Math.floor(agoSec / 60)}m 前`;
-      el.textContent = `最后探测 ${fmtLocalClock(state.probedAt)} (${agoText})`;
+      const agoText = agoSec < 60 ? `${agoSec}s ago` : `${Math.floor(agoSec / 60)}m ago`;
+      el.textContent = `Last probe ${fmtLocalClock(state.probedAt)} (${agoText})`;
     }
 
     function setProbeErrorState(errMsg) {
@@ -1444,7 +1476,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       dot.style.background = 'var(--error)';
       pulse.style.background = 'var(--error)';
       pulse.style.display = 'none';
-      if (statusWrap) statusWrap.title = errMsg || '探测异常';
+      if (statusWrap) statusWrap.title = errMsg || 'Probe error';
     }
 
     async function loadProbes(refreshQuota = false, triggerBtn = null) {
@@ -1455,7 +1487,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const prevBtnText = triggerBtn ? triggerBtn.textContent : '';
       if (triggerBtn) {
         triggerBtn.disabled = true;
-        triggerBtn.textContent = '刷新中...';
+        triggerBtn.textContent = 'Refreshing…';
       }
       try {
         const url = `./api/probes${refreshQuota ? '?refresh=1' : ''}`;
@@ -1464,11 +1496,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const data = await res.json();
         if (mySeq !== reqSeq.probes) return;
         renderProbes(data);
-        if (refreshQuota) showToast('已刷新服务探针与实时配额', 'success');
+        if (refreshQuota) showToast('Probes & quotas refreshed', 'success');
       } catch (err) {
         if (err && err.name === 'AbortError') return;
-        setProbeErrorState(err?.message || '请求失败');
-        if (refreshQuota) showToast('刷新失败: ' + err.message, 'error');
+        setProbeErrorState(err?.message || 'Request failed');
+        if (refreshQuota) showToast('Refresh failed: ' + err.message, 'error');
       } finally {
         if (triggerBtn) {
           triggerBtn.disabled = false;
@@ -1496,13 +1528,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const kbHitsEl = document.getElementById('keenableRoutingHits');
           if (kbHitsEl) {
             const kr = data.keenable_routing;
-            kbHitsEl.textContent = `search ${Number(kr.keenable_search_hits || 0)} · scrape ${Number(kr.keenable_fetch_hits || 0)}`;
+            kbHitsEl.textContent = `${fmtUnit(kr.keenable_search_hits || 0, 'search', 'searches')} · ${fmtUnit(kr.keenable_fetch_hits || 0, 'fetch', 'fetches')}`;
           }
         }
         renderOverview(data);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
-        showToast('统计加载失败: ' + err.message, 'error');
+        showToast('Failed to load overview: ' + err.message, 'error');
       }
     }
 
@@ -1525,38 +1557,38 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       dot.style.background = tone;
       pulse.style.background = tone;
       pulse.style.display = anyOffline ? 'none' : 'inline-flex';
-      if (statusWrap) statusWrap.title = anyOffline ? '部分节点离线' : '服务运行正常';
+      if (statusWrap) statusWrap.title = anyOffline ? 'Some nodes offline' : 'All nodes operational';
 
       const notes = probes.notes_web || {};
       const nd = notes.diagnostics || {};
       const nb = document.getElementById('probeNotesBadge');
-      nb.textContent = notes.online ? `${notes.latency_ms} ms` : '离线';
-      nb.title = notes.error || '完整 TCP+TLS+MCP 握手往返耗时';
+      nb.textContent = notes.online ? `${notes.latency_ms} ms` : 'Offline';
+      nb.title = notes.error || 'End-to-end TCP + TLS + MCP handshake latency';
       nb.className = `badge ${notes.online ? 'badge-ok' : 'badge-err'}`;
 
       const gh = probes.github || {};
       const gb = document.getElementById('probeGhBadge');
-      gb.textContent = gh.online ? `${gh.latency_ms} ms` : '离线';
-      gb.title = gh.error || '完整 TCP+TLS+MCP 握手往返耗时';
+      gb.textContent = gh.online ? `${gh.latency_ms} ms` : 'Offline';
+      gb.title = gh.error || 'End-to-end TCP + TLS + MCP handshake latency';
       gb.className = `badge ${gh.online ? 'badge-ok' : 'badge-err'}`;
 
       const tb = document.getElementById('probeTravelBadge');
       if (travel.online) {
-        tb.textContent = travelAcc.configured === false ? `${travel.latency_ms} ms · 未配置` : `${travel.latency_ms} ms`;
-        tb.title = travelAcc.configured === false ? '服务在线，但未配置 SERPAPI_API_KEY' : (travel.error || '完整 TCP+TLS+MCP 握手往返耗时');
+        tb.textContent = travelAcc.configured === false ? `${travel.latency_ms} ms · No Key` : `${travel.latency_ms} ms`;
+        tb.title = travelAcc.configured === false ? 'Service online, but SERPAPI_API_KEY is not configured' : (travel.error || 'End-to-end TCP + TLS + MCP handshake latency');
         tb.className = `badge ${travelAcc.configured === false ? 'badge-warn' : 'badge-ok'}`;
       } else {
-        tb.textContent = '离线';
-        tb.title = travel.error || '服务不可达';
+        tb.textContent = 'Offline';
+        tb.title = travel.error || 'Service unreachable';
         tb.className = 'badge badge-err';
       }
 
       const sb = document.getElementById('probeSyBadge');
       if (!sy.configured) {
-        sb.textContent = '未配置';
+        sb.textContent = 'Not configured';
         sb.className = 'badge badge-neutral';
       } else {
-        sb.textContent = sy.ok ? `${sy.latency_ms} ms` : '异常';
+        sb.textContent = sy.ok ? `${sy.latency_ms} ms` : 'Error';
         sb.title = sy.error || '';
         sb.className = `badge ${sy.ok ? 'badge-ok' : 'badge-err'}`;
       }
@@ -1570,49 +1602,49 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const fcRemNum = typeof fc.total_remaining_credits === 'number' ? fc.total_remaining_credits : null;
         const fcRemTxt = fcRemNum !== null ? fcRemNum.toLocaleString() : '--';
         fcRemEl.textContent = fcRemTxt;
-        fcWrapEl.title = `Firecrawl (${fc.total_accounts || 0} 个账号) 剩余 ${fcRemTxt} cr`;
+        fcWrapEl.title = `Firecrawl (${fmtUnit(fc.total_accounts || 0, 'key', 'keys')}): ${fcRemTxt} credits remaining`;
       } else {
-        fcRemEl.textContent = '未配置';
-        fcWrapEl.title = '未配置 Firecrawl API Key';
+        fcRemEl.textContent = 'N/A';
+        fcWrapEl.title = 'Firecrawl API key not configured';
       }
 
       const serpRemEl = document.getElementById('kpiSerpRemaining');
       const serpWrapEl = document.getElementById('kpiSerpWrap');
       if (travelAcc.configured === false) {
-        serpRemEl.textContent = '未配置';
-        serpWrapEl.title = '未配置 SERPAPI_API_KEY';
+        serpRemEl.textContent = 'N/A';
+        serpWrapEl.title = 'SERPAPI_API_KEY not configured';
       } else if (serpLeft !== null) {
         serpRemEl.textContent = serpLeft.toLocaleString();
         serpWrapEl.title = serpLim !== null
-          ? `SerpApi 月度剩余 ${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`
-          : `SerpApi 剩余 ${serpLeft.toLocaleString()}`;
+          ? `SerpApi monthly remaining: ${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`
+          : `SerpApi remaining: ${fmtUnit(serpLeft, 'search', 'searches')}`;
       } else {
         serpRemEl.textContent = '--';
-        serpWrapEl.title = 'SerpApi 配额状态未知';
+        serpWrapEl.title = 'SerpApi quota unavailable';
       }
 
       const serpMetaEl = document.getElementById('serpQuotaMeta');
       if (travelAcc.configured === false) {
-        document.getElementById('serpQuotaText').textContent = '未配置';
+        document.getElementById('serpQuotaText').textContent = 'Not configured';
         document.getElementById('serpQuotaBar').style.width = '0%';
-        serpMetaEl.innerHTML = '<span>未配置 SERPAPI_API_KEY</span>';
+        serpMetaEl.innerHTML = '<span>SERPAPI_API_KEY is not configured</span>';
       } else if (serpLeft !== null && serpLim !== null) {
-        document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()}`;
+        document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`;
         document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
         const renewalHint = fmtResetHint(travelAcc.plan_renewal_date, 'cycle');
         const resetTxt = renewalHint
-          ? `${renewalHint}${travelAcc.reset_source === 'configured' ? ' · 配置' : ''}`
-          : '重置：未返回（按账单周期）';
+          ? `${renewalHint}${travelAcc.reset_source === 'configured' ? ' · Manual' : ''}`
+          : 'Billing cycle reset';
         const planParts = [];
         if (travelAcc.plan_name) planParts.push(travelAcc.plan_name);
         if (typeof travelAcc.account_rate_limit_per_hour === 'number') {
-          planParts.push(`${travelAcc.account_rate_limit_per_hour}/h`);
+          planParts.push(`${travelAcc.account_rate_limit_per_hour.toLocaleString()}/hr`);
         }
         serpMetaEl.innerHTML = `<span>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
       } else {
         document.getElementById('serpQuotaText').textContent = '--';
         document.getElementById('serpQuotaBar').style.width = '0%';
-        serpMetaEl.innerHTML = '<span>重置：--</span>';
+        serpMetaEl.innerHTML = '<span>Resets --</span>';
       }
 
       const kb = data.keenable || nd.keenable || {};
@@ -1620,35 +1652,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (kbEl) {
         const kbCd = typeof kb.cooldown_remaining_sec === 'number' ? kb.cooldown_remaining_sec : 0;
         let kbBadge = 'badge-neutral';
-        let kbLbl = '未启用';
+        let kbLbl = 'Disabled';
         if (notes.online) {
           if (!kb.enabled || kb.auth_mode === 'disabled') {
             kbBadge = 'badge-neutral';
-            kbLbl = '仅 Firecrawl';
+            kbLbl = 'Firecrawl Only';
           } else if (kb.status === 'ready') {
             kbBadge = 'badge-ok';
-            kbLbl = kb.auth_mode === 'api_key' ? 'API Key 就绪' : '公共限流模式';
+            kbLbl = kb.auth_mode === 'api_key' ? 'API Key Ready' : 'Public Tier';
           } else if (kb.status === 'cooldown' || ((kb.status === 'rate_limited' || kb.status === 'degraded') && kbCd > 0)) {
             kbBadge = 'badge-warn';
-            kbLbl = `冷却剩 ${fmtDurationShort(kbCd)}`;
+            kbLbl = `Cooldown ${fmtDurationShort(kbCd)}`;
           } else {
             kbBadge = 'badge-err';
-            kbLbl = esc(kb.status || '降级');
+            kbLbl = esc(kb.status || 'Degraded');
           }
         }
         const rs = data.keenable_routing || nd.routing_stats || {};
         const kbSearchHits = Number(rs.keenable_search_hits || 0);
         const kbFetchHits = Number(rs.keenable_fetch_hits || 0);
         const kbSub = notes.online
-          ? `search ${kbSearchHits} · scrape ${kbFetchHits}`
-          : 'Notes 服务离线';
+          ? `${fmtUnit(kbSearchHits, 'search', 'searches')} · ${fmtUnit(kbFetchHits, 'fetch', 'fetches')}`
+          : 'Notes & Web offline';
         kbEl.innerHTML = `
-          <div style="padding:10px 12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span style="font-weight:600;">Keenable 主路由</span>
-              <span class="badge ${kbBadge}">${kbLbl}</span>
+          <div class="quota-card" style="padding:10px 12px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="quota-title"><span class="legend-dot" style="background:var(--chart-5);"></span>Keenable Router</span>
+                <span class="badge ${kbBadge}">${kbLbl}</span>
+              </div>
+              <span id="keenableRoutingHits" class="muted num" title="Persisted in SQLite across restarts">${esc(kbSub)}</span>
             </div>
-            <span id="keenableRoutingHits" class="muted num" title="基于 SQLite 持久化统计（跨重启保留）">${esc(kbSub)}</span>
           </div>
         `;
       }
@@ -1658,12 +1692,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (!accounts.length) {
         slotsEl.innerHTML = `
           <div class="quota-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
-              <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl 配额</span>
-              <span class="num muted">${fc.configured ? '--' : '未配置'}</span>
+            <div class="quota-head">
+              <span class="quota-title"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Credits</span>
+              <span class="num muted">${fc.configured ? '--' : 'Not configured'}</span>
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:0%;background:var(--chart-2);"></div></div>
-            <div class="quota-sub"><span>尚未探测到 Firecrawl Key 池配置或 Notes 服务离线</span></div>
+            <div class="quota-sub"><span>No Firecrawl keys detected or Notes &amp; Web is offline</span></div>
           </div>
         `;
       } else {
@@ -1690,19 +1724,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ? (effPlan > 0 ? Math.max(0, Math.min(100, Math.round((totalRem / effPlan) * 100))) : (totalRem > 0 ? 100 : 0))
           : 0;
         const totalQuotaTxt = hasAnyRem
-          ? (effPlan > 0 ? `${totalRem.toLocaleString()} / ${effPlan.toLocaleString()} cr` : `${totalRem.toLocaleString()} cr`)
+          ? (effPlan > 0 ? `${totalRem.toLocaleString()} / ${effPlan.toLocaleString()} credits` : fmtUnit(totalRem, 'credit', 'credits'))
           : '--';
         const rowsHtml = accounts.map(acc => {
           const rem = typeof acc.remaining_credits === 'number' ? acc.remaining_credits : null;
           const hasPlan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0;
           const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
-          const statusLbl = acc.is_active ? '当前活跃' : acc.status === 'active' ? '热备就绪' : esc(acc.status);
+          const statusLbl = acc.is_active ? 'Active' : acc.status === 'active' ? 'Standby' : esc(acc.status);
           const quotaTxt = rem !== null
-            ? (hasPlan ? `${rem.toLocaleString()} / ${acc.plan_credits.toLocaleString()} cr` : `${rem.toLocaleString()} cr`)
+            ? (hasPlan ? `${rem.toLocaleString()} / ${acc.plan_credits.toLocaleString()} credits` : fmtUnit(rem, 'credit', 'credits'))
             : esc(acc.error || '--');
-          const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || '一次性额度 / 无自动重置';
+          const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || 'One-time balance';
           const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
-          const cdTxt = cdSec > 0 ? `冷却剩 ${fmtDurationShort(cdSec)}` : '';
+          const cdTxt = cdSec > 0 ? `Cooldown ${fmtDurationShort(cdSec)}` : '';
           return `
             <div class="fc-slot-item">
               <div class="fc-slot-head">
@@ -1722,10 +1756,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }).join('');
         slotsEl.innerHTML = `
           <div class="quota-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:7px;">
+            <div class="quota-head">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span style="font-weight:600;"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl 配额</span>
-                ${accounts.length > 1 ? `<span class="muted num">${accounts.length} 账号</span>` : ''}
+                <span class="quota-title"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Credits</span>
+                ${accounts.length > 1 ? `<span class="muted num">${fmtUnit(accounts.length, 'key', 'keys')}</span>` : ''}
               </div>
               <span class="num" style="font-weight:600;">${totalQuotaTxt}</span>
             </div>
@@ -1744,30 +1778,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const ov = data.overview || {};
       const kpis = ov.kpis || {};
 
+      const fcUsed = Number(kpis.firecrawl_credits_used ?? 0);
+      const serpUsed = Number(kpis.serpapi_credits_used ?? 0);
       animateValue(document.getElementById('kpiCalls'), kpis.calls || 0, v => Math.round(v).toLocaleString());
-      animateValue(document.getElementById('kpiCredits'), kpis.credits_used || 0, v => String(Math.round(v * 100) / 100));
+      animateValue(document.getElementById('kpiFcUsed'), fcUsed, v => String(Math.round(v * 100) / 100));
+      animateValue(document.getElementById('kpiSerpUsed'), serpUsed, v => Math.round(v).toLocaleString());
+      document.getElementById('kpiFcUnit').textContent = Math.abs(fcUsed) === 1 ? 'Firecrawl credit' : 'Firecrawl credits';
+      document.getElementById('kpiSerpUnit').textContent = Math.abs(serpUsed) === 1 ? 'SerpApi search' : 'SerpApi searches';
       animateValue(document.getElementById('kpiTokens'), kpis.est_total_tokens || 0, fmtCompact);
-      animateValue(document.getElementById('kpiP95'), kpis.p95_ms || 0, v => `${Math.round(v)}ms`);
+      animateValue(document.getElementById('kpiP95'), kpis.p95_ms || 0, v => `${Math.round(v)} ms`);
 
       document.getElementById('kpiRateBadge').textContent = `${kpis.rpm ?? 0} /min`;
       document.getElementById('kpiSuccess').textContent = `${kpis.success_rate ?? 100}%`;
       const errCount = Number(kpis.error_requests || 0);
       const healthEl = document.getElementById('kpiHealthNote');
-      healthEl.textContent = errCount > 0 ? `${errCount} 次异常` : '运行稳定';
+      healthEl.textContent = errCount > 0 ? fmtUnit(errCount, 'error', 'errors') : 'Healthy';
       healthEl.style.color = errCount > 0 ? 'var(--error)' : 'var(--muted)';
 
       const savedBadge = document.getElementById('kpiSavedBadge');
       const cacheSaved = kpis.est_credits_saved_by_cache ?? kpis.est_credits_saved ?? 0;
-      savedBadge.textContent = `缓存省 ${cacheSaved}`;
-      savedBadge.title = `本地缓存节省估算：${cacheSaved} credits`;
-      document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
-      document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
-      document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
-      document.getElementById('kpiCacheHits').textContent = `${kpis.cache_hits || 0} 次`;
+      savedBadge.textContent = `Saved ${cacheSaved}`;
+      savedBadge.title = `Estimated Firecrawl credits saved by local cache: ${fmtUnit(cacheSaved, 'credit', 'credits')}`;
+      document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /call`;
+      document.getElementById('kpiTokenSplit').textContent = `In ${fmtCompact(kpis.est_input_tokens || 0)} · Out ${fmtCompact(kpis.est_output_tokens || 0)}`;
+      document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)} ms`;
+      document.getElementById('kpiCacheHits').textContent = `${(kpis.cache_hits || 0).toLocaleString()}`;
       const cacheRateEl = document.getElementById('kpiCacheRate');
       if (state.service !== 'github' && state.service !== 'travel' && typeof kpis.web_cache_rate === 'number') {
         cacheRateEl.textContent = `Web ${kpis.web_cache_rate}%`;
-        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}%`;
+        cacheRateEl.title = `Overall cache hit rate: ${kpis.cache_rate ?? 0}%`;
       } else {
         cacheRateEl.textContent = `${kpis.cache_rate ?? 0}%`;
         cacheRateEl.title = '';
@@ -1785,20 +1824,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const tools = ov.top_tools || [];
       const toolEl = document.getElementById('toolList');
       if (!tools.length) {
-        toolEl.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center;font-size:12px;">当前时间窗口暂无工具调用记录</div>`;
+        toolEl.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center;font-size:12px;">No tool calls in this time window</div>`;
       } else {
         const maxC = Math.max(...tools.map(t => t.calls), 1);
         toolEl.innerHTML = tools.map(t => {
           const pct = Math.round((t.calls / maxC) * 100);
           const col = t.domain === 'github' ? 'var(--chart-1)' : t.domain === 'notes' ? 'var(--chart-3)' : t.domain === 'travel' ? 'var(--chart-4)' : 'var(--chart-2)';
           return `
-            <button type="button" class="tool-row-btn" data-tool="${esc(t.name)}" title="点击检索 ${esc(t.name)} 的活动日志">
+            <button type="button" class="tool-row-btn" data-tool="${esc(t.name)}" title="Filter activity log by ${esc(t.name)}">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:5px;">
                 <div style="display:flex;align-items:center;gap:6px;min-width:0;">
                   <span class="mono truncate" style="font-weight:500;">${esc(t.name)}</span>
                   ${t.is_bm25 ? '<span class="badge badge-neutral" style="padding:0 6px;">BM25</span>' : ''}
                 </div>
-                <span class="num muted" style="flex-shrink:0;"><strong style="color:var(--fg);">${t.calls}</strong> 次 · ~${fmtCompact(t.est_tokens)}</span>
+                <span class="num muted" style="flex-shrink:0;"><strong style="color:var(--fg);">${t.calls.toLocaleString()}</strong> ${t.calls === 1 ? 'call' : 'calls'} · ~${fmtCompact(t.est_tokens)} tok</span>
               </div>
               <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${col};"></div></div>
             </button>
@@ -1807,12 +1846,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const rangeNames = {
-        '1h': '过去 1 小时 · 1 分钟采样',
-        '24h': '过去 24 小时 · 15 分钟采样',
-        '7d': '过去 7 天 · 2 小时采样',
-        '30d': '过去 30 天 · 12 小时采样',
+        '1h': 'Last 1 hour · 1-min intervals',
+        '24h': 'Last 24 hours · 15-min intervals',
+        '7d': 'Last 7 days · 2-hour intervals',
+        '30d': 'Last 30 days · 12-hour intervals',
       };
-      document.getElementById('chartSubtitle').textContent = rangeNames[state.range] || '过去 24 小时 · 15 分钟采样';
+      document.getElementById('chartSubtitle').textContent = rangeNames[state.range] || 'Last 24 hours · 15-min intervals';
       scheduleDrawChart();
     }
 
@@ -1845,7 +1884,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const W = rect.width;
       const H = rect.height;
-      const series = state.overview?.overview?.series || { labels: ['--'], calls: [0], tokens: [0], credits: [0] };
+      const series = state.overview?.overview?.series || { labels: ['--'], calls: [0], tokens: [0], firecrawl_credits: [0], serpapi_credits: [0] };
       const labels = getChartLabels(series);
       const data = series[state.metric] && series[state.metric].length ? series[state.metric] : [0];
       const maxVal = Math.max(...data, 1) * 1.15;
@@ -1862,6 +1901,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const accent = state.metric === 'calls' ? (state.service === 'travel' ? getCssVar('--chart-4') : getCssVar('--chart-1'))
                    : state.metric === 'tokens' ? getCssVar('--chart-3')
+                   : state.metric === 'serpapi_credits' ? getCssVar('--chart-4')
                    : getCssVar('--chart-2');
       const borderCol = getCssVar('--border');
       const mutedCol = getCssVar('--muted');
@@ -1978,14 +2018,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         ? fmtLocalBucketRange(tsList[idx], series.bucket_seconds, state.range)
         : labels[idx];
       document.getElementById('ttTime').textContent = ttTitle;
-      const crTotal = series.credits[idx] || 0;
       const crFc = series.firecrawl_credits ? (series.firecrawl_credits[idx] || 0) : 0;
       const crSerp = series.serpapi_credits ? (series.serpapi_credits[idx] || 0) : 0;
-      const crSplit = crTotal > 0 ? ` <span class="muted">(FC ${crFc} · Serp ${crSerp})</span>` : '';
       document.getElementById('ttBody').innerHTML = `
-        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">调用次数</span><strong>${(series.calls[idx] || 0).toLocaleString()}</strong></div>
-        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">估算 Tokens</span><strong>${fmtCompact(series.tokens[idx] || 0)}</strong></div>
-        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Credits</span><strong>${crTotal} cr${crSplit}</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Calls</span><strong>${(series.calls[idx] || 0).toLocaleString()}</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Est. Tokens</span><strong>${fmtCompact(series.tokens[idx] || 0)}</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">Firecrawl</span><strong>${fmtUnit(crFc, 'credit', 'credits')}</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:14px;"><span class="muted">SerpApi</span><strong>${fmtUnit(crSerp, 'search', 'searches')}</strong></div>
       `;
       const tipWidth = tooltip.offsetWidth || 168;
       const preferLeft = x > rect.width * 0.56;
@@ -2034,7 +2073,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function buildLogItemHtml(ev, isFlash = false) {
       const isErr = ev.status !== 'ok';
       const badgeCls = isErr ? 'badge-err' : 'badge-ok';
-      const badgeTxt = isErr ? '异常' : '成功';
+      const badgeTxt = isErr ? 'Error' : 'OK';
       const label = ev.tool_name || ev.rpc_method;
       const expanded = state.expandedIds.has(ev.id) ? 'expanded' : '';
       const flashCls = isFlash ? 'new-flash' : '';
@@ -2046,7 +2085,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         && !isErr
         && ev.tool_name
         && !['serpapi_check_account', 'search_tools', 'call_tool'].includes(ev.tool_name);
-      const evCredits = ev.domain === 'firecrawl' && ev.firecrawl_credits ? ev.firecrawl_credits : (isBillableSerp ? 1 : 0);
+      const evBillingTxt = ev.domain === 'firecrawl' && ev.firecrawl_credits
+        ? fmtUnit(ev.firecrawl_credits, 'credit', 'credits')
+        : (isBillableSerp ? '1 search' : '—');
 
       return `
         <div class="log-item ${flashCls}" data-item-id="${ev.id}">
@@ -2056,14 +2097,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="mono truncate" style="font-weight:600;">${esc(label)}</span>
               ${ev.provider === 'keenable' ? '<span class="badge badge-ok">Keenable</span>' : ev.provider === 'mixed' ? '<span class="badge badge-info">Mixed</span>' : ''}
               ${ev.cache_hit ? '<span class="badge badge-info">Cached</span>' : ''}
-              ${ev.routing_credits_saved ? `<span class="badge badge-ok">省 ${ev.routing_credits_saved} cr</span>` : ''}
+              ${ev.routing_credits_saved ? `<span class="badge badge-ok">Saved ${fmtUnit(ev.routing_credits_saved, 'credit', 'credits')}</span>` : ''}
               ${ev.is_bm25 ? '<span class="badge badge-neutral">BM25</span>' : ''}
             </div>
             <div class="log-right num">
               <span>${esc(svcLabel)}</span>
               <span>~${fmtCompact(ev.est_total_tokens)} tok</span>
-              <span>${evCredits ? evCredits + ' cr' : '0 cr'}</span>
-              <span>${Math.round(ev.latency_ms)}ms</span>
+              <span>${evBillingTxt}</span>
+              <span>${Math.round(ev.latency_ms)} ms</span>
               <span class="mono log-time">${esc(localTime)}</span>
             </div>
           </button>
@@ -2071,16 +2112,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="log-detail-inner">
               <div class="log-drawer">
                 <div style="display:flex;flex-wrap:wrap;gap:14px;" class="muted">
-                  <span>方法: <strong class="mono" style="color:var(--fg);">${esc(ev.rpc_method)}</strong></span>
+                  <span>Method: <strong class="mono" style="color:var(--fg);">${esc(ev.rpc_method)}</strong></span>
                   <span>HTTP: <strong class="mono" style="color:var(--fg);">${ev.http_status}</strong></span>
-                  ${ev.provider ? `<span>后端: <strong class="mono" style="color:var(--fg);">${esc(ev.provider)}</strong></span>` : ''}
-                  <span>Token: <strong class="num" style="color:var(--fg);">输入 ${ev.est_input_tokens} / 输出 ${ev.est_output_tokens}</strong></span>
+                  ${ev.provider ? `<span>Provider: <strong class="mono" style="color:var(--fg);">${esc(ev.provider)}</strong></span>` : ''}
+                  <span>Tokens: <strong class="num" style="color:var(--fg);">In ${ev.est_input_tokens} / Out ${ev.est_output_tokens}</strong></span>
                   <span>IP: <strong class="mono" style="color:var(--fg);">${esc(ev.client_ip || 'N/A')}</strong></span>
-                  <span>客户端: <strong style="color:var(--fg);">${esc((ev.client_name + ' ' + ev.client_version).trim() || ev.user_agent || 'N/A')}</strong></span>
+                  <span>Client: <strong style="color:var(--fg);">${esc((ev.client_name + ' ' + ev.client_version).trim() || ev.user_agent || 'N/A')}</strong></span>
                 </div>
-                ${ev.args_preview ? `<div class="mono muted" style="word-break:break-all;">参数: ${esc(ev.args_preview)}</div>` : ''}
-                ${ev.error_summary ? `<div class="mono" style="color:var(--error);word-break:break-all;">错误: ${esc(ev.error_summary)}</div>` : ''}
-                <button type="button" class="btn-pill spring-fast copy-log-btn" data-copy-id="${ev.id}" style="padding:2px 10px;align-self:flex-start;">复制详情</button>
+                ${ev.args_preview ? `<div class="mono muted" style="word-break:break-all;">Args: ${esc(ev.args_preview)}</div>` : ''}
+                ${ev.error_summary ? `<div class="mono" style="color:var(--error);word-break:break-all;">Error: ${esc(ev.error_summary)}</div>` : ''}
+                <button type="button" class="btn-pill spring-fast copy-log-btn" data-copy-id="${ev.id}" style="padding:2px 10px;align-self:flex-start;">Copy JSON</button>
               </div>
             </div>
           </div>
@@ -2091,7 +2132,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function updateLogFooter() {
       const loadMoreBtn = document.getElementById('loadMoreBtn');
       const infoEl = document.getElementById('logCountInfo');
-      infoEl.textContent = `已加载 ${state.logs.length} 条 · 匹配总计 ${state.totalMatching} 条`;
+      infoEl.textContent = `Showing ${state.logs.length.toLocaleString()} of ${state.totalMatching.toLocaleString()} events`;
       loadMoreBtn.style.display = state.hasMore ? 'inline-flex' : 'none';
     }
 
@@ -2103,8 +2144,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const hasFilters = state.logFilter !== 'all' || state.logQuery.trim() !== '' || state.service !== 'all';
         listEl.innerHTML = `
           <div class="muted" style="padding:32px 0;text-align:center;font-size:12px;">
-            <div>当前筛选条件下暂无活动日志</div>
-            ${hasFilters ? '<button type="button" class="btn-pill spring-fast reset-log-filter-btn" style="margin-top:10px;">重置筛选条件</button>' : ''}
+            <div>No matching activity logs</div>
+            ${hasFilters ? '<button type="button" class="btn-pill spring-fast reset-log-filter-btn" style="margin-top:10px;">Reset Filters</button>' : ''}
           </div>
         `;
         return;
@@ -2133,7 +2174,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         renderLogs();
       } catch (err) {
         if (err && err.name === 'AbortError') return;
-        showToast('日志加载失败: ' + err.message, 'error');
+        showToast('Failed to load logs: ' + err.message, 'error');
       }
     }
 
@@ -2141,7 +2182,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (!state.nextBeforeId) return;
       const btn = document.getElementById('loadMoreBtn');
       btn.disabled = true;
-      btn.textContent = '加载中...';
+      btn.textContent = 'Loading…';
       try {
         const url = `./api/logs?limit=30&before_id=${state.nextBeforeId}&service=${encodeURIComponent(state.service)}&filter=${encodeURIComponent(state.logFilter)}&q=${encodeURIComponent(state.logQuery)}`;
         const res = await fetch(url, { cache: 'no-store' });
@@ -2165,10 +2206,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           updateLogFooter();
         }
       } catch (err) {
-        showToast('加载历史记录失败: ' + err.message, 'error');
+        showToast('Failed to load older logs: ' + err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '加载更早记录';
+        btn.textContent = 'Load Older';
       }
     }
 
@@ -2238,7 +2279,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const btn = document.getElementById('pendingLogsBtn');
       if (state.pendingLogs.length > 0) {
         btn.style.display = 'inline-flex';
-        btn.textContent = `有 ${state.pendingLogs.length} 条新动态 · 点击加载`;
+        btn.textContent = `${fmtUnit(state.pendingLogs.length, 'new event', 'new events')} · Load`;
       } else {
         btn.style.display = 'none';
       }
@@ -2281,12 +2322,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(summary);
-            showToast('已复制日志详情', 'success');
+            showToast('Log details copied', 'success');
           } else {
-            showToast('当前环境不支持剪贴板写入', 'warning');
+            showToast('Clipboard unavailable', 'warning');
           }
         } catch (_) {
-          showToast('复制失败', 'error');
+          showToast('Copy failed', 'error');
         }
         return;
       }
@@ -2323,7 +2364,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     document.getElementById('liveToggleBtn').addEventListener('click', () => {
       state.live = !state.live;
       document.getElementById('liveDot').style.background = state.live ? 'var(--success)' : 'var(--muted)';
-      document.getElementById('liveLabel').textContent = state.live ? 'Live 3s' : '已暂停';
+      document.getElementById('liveLabel').textContent = state.live ? 'Live · 3s' : 'Paused';
       if (state.live) pollNewLogs();
     });
 
