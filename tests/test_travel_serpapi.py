@@ -63,7 +63,10 @@ async def test_flights_search_return_and_booking_options() -> None:
                 return httpx.Response(
                     200,
                     json={
-                        "search_metadata": {"id": "meta-book"},
+                        "search_metadata": {
+                            "id": "meta-book",
+                            "google_flights_url": "https://www.google.com/travel/flights?hl=en&gl=il&curr=ILS&tfs=EXAMPLE",
+                        },
                         "selected_flights": [
                             {
                                 "flights": [
@@ -263,8 +266,8 @@ async def test_flights_search_return_and_booking_options() -> None:
         assert captured_queries[1]["outbound_date"] == "2027-02-15"
         assert captured_queries[1]["return_date"] == "2027-06-20"
         assert captured_queries[1]["travel_class"] == "3"
-        assert captured_queries[1]["currency"] == "CNY"
-        assert captured_queries[1]["gl"] == "cn"
+        assert captured_queries[1]["currency"] == "HKD"
+        assert captured_queries[1]["gl"] == "hk"
 
         # 3. Booking options via compact bt_ handle (auto-injects departure_id/arrival_id/dates/type)
         res3 = _parse_payload(
@@ -276,11 +279,14 @@ async def test_flights_search_return_and_booking_options() -> None:
         raw_res3 = json.dumps(res3)
         assert "BASE64_HUGE_BLOB" not in raw_res3
         assert "post_data" not in raw_res3
+        assert res3["google_flights_url"] == "https://www.google.com/travel/flights?hl=en&gl=il&curr=ILS&tfs=EXAMPLE"
         assert res3["booking_options"][0]["together"]["book_with"] == "El Al"
-        assert res3["booking_options"][0]["together"]["booking_url"] == "https://www.google.com/travel/clk/f?u=123"
+        assert "booking_url" not in res3["booking_options"][0]["together"]
         assert res3["booking_options"][1]["separate_tickets"] is True
         assert res3["booking_options"][1]["departing"]["book_with"] == "Trip.com"
+        assert "booking_url" not in res3["booking_options"][1]["departing"]
         assert res3["booking_options"][1]["returning"]["book_with"] == "Booking.com"
+        assert "booking_url" not in res3["booking_options"][1]["returning"]
         q2 = captured_queries[2]
         assert q2["booking_token"] == "bk_tok_final_1"
         assert q2["departure_id"] == "HKG,SZX"
@@ -1132,3 +1138,702 @@ async def test_serpapi_usage_burst_receipt_and_no_daily_total() -> None:
         "burst_total_searches": 1,
         "burst_breakdown": "hotels_search: 1",
     }
+
+
+@pytest.mark.asyncio
+async def test_hotels_price_calendar_official_serpapi_fixture() -> None:
+    """Verify official SerpApi google_hotels_price_calendar display/before/after tax fields."""
+
+    class _OfficialCalendarTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "search_metadata": {"status": "Success"},
+                    "prices": [
+                        {
+                            "date": "2027-04-01",
+                            "display_price": "$210",
+                            "extracted_display_price": 210,
+                            "before_taxes_fees": "$180",
+                            "extracted_before_taxes_fees": 180,
+                            "after_taxes_fees": "$210",
+                            "extracted_after_taxes_fees": 210,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-02",
+                            "display_price": "$175",
+                            "extracted_display_price": 175,
+                            "before_taxes_fees": "$150",
+                            "extracted_before_taxes_fees": 150,
+                            "after_taxes_fees": "$175",
+                            "extracted_after_taxes_fees": 175,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-03",
+                            "display_price": None,
+                            "extracted_display_price": None,
+                            "before_taxes_fees": None,
+                            "extracted_before_taxes_fees": None,
+                            "after_taxes_fees": None,
+                            "extracted_after_taxes_fees": None,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-04",
+                            "display_price": "$240",
+                            "extracted_display_price": 240,
+                            "before_taxes_fees": "$205",
+                            "extracted_before_taxes_fees": 205,
+                            "after_taxes_fees": "$240",
+                            "extracted_after_taxes_fees": 240,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-05",
+                            "display_price": "$160",
+                            "extracted_display_price": 160,
+                            "before_taxes_fees": "$135",
+                            "extracted_before_taxes_fees": 135,
+                            "after_taxes_fees": "$160",
+                            "extracted_after_taxes_fees": 160,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-06",
+                            "display_price": "$195",
+                            "extracted_display_price": 195,
+                            "before_taxes_fees": "$168",
+                            "extracted_before_taxes_fees": 168,
+                            "after_taxes_fees": "$195",
+                            "extracted_after_taxes_fees": 195,
+                            "currency": "USD",
+                        },
+                        {
+                            "date": "2027-04-07",
+                            "display_price": "$185",
+                            "extracted_display_price": 185,
+                            "before_taxes_fees": "$158",
+                            "extracted_before_taxes_fees": 158,
+                            "after_taxes_fees": "$185",
+                            "extracted_after_taxes_fees": 185,
+                            "currency": "USD",
+                        },
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_OfficialCalendarTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        cal = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "hotels_price_calendar",
+                    "arguments": {
+                        "property_token": "prop_official_1",
+                        "start_date": "2027-04-01",
+                        "end_date": "2027-04-07",
+                        "currency": "USD",
+                        "gl": "us",
+                    },
+                },
+            )
+        )
+        summary = cal["summary"]
+        assert summary["total_days"] == 7
+        assert summary["priced_days"] == 6
+        assert summary["min_price"] == 160.0
+        assert summary["max_price"] == 240.0
+        assert len(summary["cheapest_5_days"]) == 5
+        assert [d["date"] for d in summary["cheapest_5_days"]] == [
+            "2027-04-05",
+            "2027-04-02",
+            "2027-04-07",
+            "2027-04-06",
+            "2027-04-01",
+        ]
+        by_date = {d["date"]: d for d in cal["days"]}
+        assert by_date["2027-04-05"]["price"] == "$160"
+        assert by_date["2027-04-05"]["extracted_price"] == 160
+        assert by_date["2027-04-05"]["price_before_taxes"] == "$135"
+        assert by_date["2027-04-05"]["extracted_price_before_taxes"] == 135
+        assert by_date["2027-04-05"]["price_after_taxes"] == "$160"
+        assert by_date["2027-04-05"]["extracted_price_after_taxes"] == 160
+        assert by_date["2027-04-05"]["available"] is True
+        assert by_date["2027-04-03"]["extracted_price"] is None
+        assert by_date["2027-04-03"]["available"] is False
+
+
+@pytest.mark.asyncio
+async def test_flights_token_ctx_persists_currency_gl_hl_and_override() -> None:
+    captured: list[dict[str, str]] = []
+
+    class _CtxTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured.append(qs)
+            if qs.get("booking_token"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"google_flights_url": "https://www.google.com/travel/flights?tfs=CTX"},
+                        "selected_flights": [],
+                        "booking_options": [],
+                    },
+                )
+            if qs.get("departure_token"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "best_flights": [
+                            {
+                                "flights": [
+                                    {
+                                        "departure_airport": {"id": "NRT", "time": "2027-05-10 10:00"},
+                                        "arrival_airport": {"id": "HKG", "time": "2027-05-10 14:00"},
+                                        "duration": 300,
+                                        "airline": "ANA",
+                                        "flight_number": "NH 811",
+                                    }
+                                ],
+                                "total_duration": 300,
+                                "price": 55000,
+                                "booking_token": "raw_bt_jpy",
+                            }
+                        ],
+                        "other_flights": [],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "best_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "HKG", "time": "2027-05-01 09:00"},
+                                    "arrival_airport": {"id": "NRT", "time": "2027-05-01 14:30"},
+                                    "duration": 270,
+                                    "airline": "ANA",
+                                    "flight_number": "NH 812",
+                                }
+                            ],
+                            "total_duration": 270,
+                            "price": 55000,
+                            "departure_token": "raw_dt_jpy",
+                        }
+                    ],
+                    "other_flights": [],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_CtxTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        r1 = _parse_payload(
+            await client.call_tool(
+                "flights_search",
+                {
+                    "origin": "HKG",
+                    "destination": "NRT",
+                    "outbound_date": "2027-05-01",
+                    "return_date": "2027-05-10",
+                    "currency": "JPY",
+                    "gl": "jp",
+                    "hl": "en",
+                },
+            )
+        )
+        dt_handle = r1["best_flights"][0]["departure_token"]
+
+        # Return flights omits currency/gl/hl -> inherits JPY / jp / en
+        r2 = _parse_payload(await client.call_tool("flights_get_return_flights", {"departure_token": dt_handle}))
+        assert captured[1]["currency"] == "JPY"
+        assert captured[1]["gl"] == "jp"
+        assert captured[1]["hl"] == "en"
+        bt_handle = r2["best_flights"][0]["booking_token"]
+
+        # Booking options omits currency/gl/hl -> inherits JPY / jp / en from bt_ handle
+        r3 = _parse_payload(await client.call_tool("flights_get_booking_options", {"booking_token": bt_handle}))
+        assert captured[2]["currency"] == "JPY"
+        assert captured[2]["gl"] == "jp"
+        assert captured[2]["hl"] == "en"
+        assert r3["currency"] == "JPY"
+        assert r3["gl"] == "jp"
+        assert r3["hl"] == "en"
+
+        # Explicit caller arguments still override token_ctx
+        r4 = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {"booking_token": bt_handle, "currency": "USD", "gl": "us", "hl": "zh-cn"},
+            )
+        )
+        assert captured[3]["currency"] == "USD"
+        assert captured[3]["gl"] == "us"
+        assert captured[3]["hl"] == "zh-cn"
+        assert r4["currency"] == "USD"
+        assert r4["gl"] == "us"
+        assert r4["hl"] == "zh-cn"
+
+
+@pytest.mark.asyncio
+async def test_hotels_search_booleans_and_trimming() -> None:
+    class _HotelsEdgeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "search_information": {"total_results": 42},
+                    "properties": [
+                        {
+                            "name": "Paid Breakfast Dollar",
+                            "rate_per_night": {"lowest": "$100", "extracted_lowest": 100},
+                            "amenities": ["Breakfast ($)", "Free Wi-Fi"],
+                            "property_token": "p1",
+                        },
+                        {
+                            "name": "Paid Breakfast Keyword",
+                            "rate_per_night": {"lowest": "$110", "extracted_lowest": 110},
+                            "free_cancellation": False,
+                            "amenities": ["Paid breakfast", "Pool"],
+                            "property_token": "p2",
+                        },
+                        {
+                            "name": "Fee Breakfast",
+                            "rate_per_night": {"lowest": "$120", "extracted_lowest": 120},
+                            "free_cancellation": True,
+                            "amenities": ["Breakfast for a fee"],
+                            "property_token": "p3",
+                        },
+                        {
+                            "name": "Extra Charge Breakfast",
+                            "rate_per_night": {"lowest": "$130", "extracted_lowest": 130},
+                            "amenities": ["Breakfast (extra charge)", "Gym"],
+                            "property_token": "p4",
+                        },
+                        {
+                            "name": "Surcharge Breakfast",
+                            "rate_per_night": {"lowest": "$140", "extracted_lowest": 140},
+                            "amenities": ["Breakfast surcharge"],
+                            "property_token": "p5",
+                        },
+                        {
+                            "name": "Free Breakfast Included",
+                            "rate_per_night": {"lowest": "$150", "extracted_lowest": 150},
+                            "amenities": ["Free breakfast", "Breakfast ($)"],
+                            "property_token": "p6",
+                        },
+                        {
+                            "name": "Plain Breakfast And Free Cancel Amenity",
+                            "rate_per_night": {"lowest": "$160", "extracted_lowest": 160},
+                            "amenities": ["Breakfast", "Free cancellation"],
+                            "property_token": "p7",
+                        },
+                        {
+                            "name": "Unpriced None",
+                            "rate_per_night": None,
+                            "amenities": ["Free Wi-Fi"],
+                            "property_token": "p8",
+                        },
+                        {
+                            "name": "Unpriced Empty Dict",
+                            "rate_per_night": {"extracted_lowest": None},
+                            "amenities": ["Free Wi-Fi"],
+                            "property_token": "p9",
+                        },
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_HotelsEdgeTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. Default include_unpriced=False + max_results=3 + free_cancellation=True
+        r1 = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {
+                    "query": "Tokyo",
+                    "check_in_date": "2027-04-01",
+                    "check_out_date": "2027-04-03",
+                    "free_cancellation": True,
+                    "max_results": 3,
+                },
+            )
+        )
+        assert r1["free_cancellation_filter_applied"] is True
+        assert r1["returned_count"] == 3
+        assert r1["total_matched"] == 7
+        assert r1["filtered_unpriced_count"] == 2
+        assert r1["truncated"] is True
+
+        # 2. Fetch all 7 priced items to inspect boolean parsing on each
+        r2 = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {
+                    "query": "Tokyo",
+                    "check_in_date": "2027-04-01",
+                    "check_out_date": "2027-04-03",
+                    "max_results": 20,
+                },
+            )
+        )
+        assert "free_cancellation_filter_applied" not in r2
+        by_name = {p["name"]: p for p in r2["properties"]}
+        assert by_name["Paid Breakfast Dollar"]["breakfast_included"] is False
+        assert by_name["Paid Breakfast Dollar"]["free_cancellation"] is None
+        assert by_name["Paid Breakfast Keyword"]["breakfast_included"] is False
+        assert by_name["Paid Breakfast Keyword"]["free_cancellation"] is False
+        assert by_name["Fee Breakfast"]["breakfast_included"] is False
+        assert by_name["Fee Breakfast"]["free_cancellation"] is True
+        assert by_name["Extra Charge Breakfast"]["breakfast_included"] is False
+        assert by_name["Surcharge Breakfast"]["breakfast_included"] is False
+        assert by_name["Free Breakfast Included"]["breakfast_included"] is True
+        assert by_name["Plain Breakfast And Free Cancel Amenity"]["breakfast_included"] is True
+        assert by_name["Plain Breakfast And Free Cancel Amenity"]["free_cancellation"] is True
+
+        # 3. include_unpriced=True retains unpriced properties
+        r3 = _parse_payload(
+            await client.call_tool(
+                "hotels_search",
+                {
+                    "query": "Tokyo",
+                    "check_in_date": "2027-04-01",
+                    "check_out_date": "2027-04-03",
+                    "max_results": 25,
+                    "include_unpriced": True,
+                },
+            )
+        )
+        assert r3["returned_count"] == 9
+        assert r3["total_matched"] == 9
+        assert "filtered_unpriced_count" not in r3
+        assert not r3.get("truncated", False)
+
+
+@pytest.mark.asyncio
+async def test_flights_booking_options_url_filtering_and_google_flights_url() -> None:
+    class _BookingUrlTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "search_metadata": {"google_flights_url": "https://www.google.com/travel/flights?hl=en&tfs=DIRECT"},
+                    "selected_flights": [],
+                    "booking_options": [
+                        {
+                            "together": {
+                                "book_with": "Google POST Redirect",
+                                "price": 1000,
+                                "booking_request": {
+                                    "url": "https://www.google.com/travel/clk/f",
+                                    "post_data": "u=abc123",
+                                },
+                            }
+                        },
+                        {
+                            "together": {
+                                "book_with": "Google Bare Redirect",
+                                "price": 1010,
+                                "booking_request": {
+                                    "url": "https://www.google.com/travel/clk/f?u=bare",
+                                },
+                            }
+                        },
+                        {
+                            "together": {
+                                "book_with": "OTA With Post",
+                                "price": 1020,
+                                "booking_request": {
+                                    "url": "https://ota.example/checkout",
+                                    "post_data": "token=xyz",
+                                },
+                            }
+                        },
+                        {
+                            "together": {
+                                "book_with": "Airline Direct GET",
+                                "airline": True,
+                                "price": 1050,
+                                "booking_request": {
+                                    "url": "https://airline.example/book?flight=NH812",
+                                },
+                            }
+                        },
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_BookingUrlTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        res = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "selected_flights": [
+                        {"departure_id": "HKG", "arrival_id": "NRT", "date": "2027-05-01", "flight_number": "NH 812"}
+                    ]
+                },
+            )
+        )
+        assert res["google_flights_url"] == "https://www.google.com/travel/flights?hl=en&tfs=DIRECT"
+        opts = [o["together"] for o in res["booking_options"]]
+        assert "booking_url" not in opts[0]
+        assert "booking_url" not in opts[1]
+        assert "booking_url" not in opts[2]
+        assert opts[3]["booking_url"] == "https://airline.example/book?flight=NH812"
+
+
+@pytest.mark.asyncio
+async def test_hotels_property_details_link_cleaning_and_reviews_truncation() -> None:
+    pcurl_redirect = (
+        "https://www.google.com/travel/lodging/clk?sig=abcdef&pcurl="
+        "https%3A%2F%2Fbooking.example%2Fhotel%3Fid%3D99%26utm_source%3Dgoogle%26utm_medium%3Dcpc%26gclid%3Dg123%26checkin%3D2027-04-01"
+    )
+    adurl_redirect = (
+        "https://www.google.com/aclk?sa=L&ai=12345&adurl="
+        "https%3A%2F%2Fagoda.example%2Froom%3Fcid%3D5%26fbclid%3Dfb99%26gad_source%3D1"
+    )
+    long_opaque_redirect = "https://www.google.com/travel/lodging/clk?opaque=" + ("Z" * 260)
+
+    # Direct helper checks
+    assert (
+        travel_serpapi._clean_hotel_ota_link(pcurl_redirect) == "https://booking.example/hotel?id=99&checkin=2027-04-01"
+    )
+    assert travel_serpapi._clean_hotel_ota_link(adurl_redirect) == "https://agoda.example/room?cid=5"
+    assert travel_serpapi._clean_hotel_ota_link(long_opaque_redirect, include_raw_tracking=False) is None
+    assert travel_serpapi._clean_hotel_ota_link(long_opaque_redirect, include_raw_tracking=True) == long_opaque_redirect
+    assert travel_serpapi._clean_hotel_ota_link("https://hotel.example/book") == "https://hotel.example/book"
+
+    class _DetailsBloatTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Grand Harbor Hotel",
+                    "type": "hotel",
+                    "reviews_breakdown": [
+                        {
+                            "name": f"Topic {i}",
+                            "description": f"Topic {i}",
+                            "total_mentioned": i * 10,
+                            "positive": i * 8,
+                            "negative": i,
+                            "neutral": i,
+                        }
+                        for i in range(1, 13)
+                    ],
+                    "featured_prices": [
+                        {
+                            "source": "Booking.com",
+                            "rate_per_night": {"lowest": "$200", "extracted_lowest": 200},
+                            "link": pcurl_redirect,
+                            "rooms": [
+                                {
+                                    "name": "King Room",
+                                    "rate_per_night": {"lowest": "$200", "extracted_lowest": 200},
+                                    "link": adurl_redirect,
+                                }
+                            ],
+                        }
+                    ],
+                    "prices": [
+                        {
+                            "source": "Opaque OTA",
+                            "rate_per_night": {"lowest": "$205", "extracted_lowest": 205},
+                            "link": long_opaque_redirect,
+                        }
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_DetailsBloatTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        d1 = _parse_payload(
+            await client.call_tool(
+                "hotels_get_property_details",
+                {
+                    "property_token": "prop_bloat_1",
+                    "check_in_date": "2027-04-01",
+                    "check_out_date": "2027-04-03",
+                },
+            )
+        )
+        assert d1["featured_prices"][0]["link"] == "https://booking.example/hotel?id=99&checkin=2027-04-01"
+        assert d1["featured_prices"][0]["rooms"][0]["link"] == "https://agoda.example/room?cid=5"
+        assert "link" not in d1["prices"][0]
+        assert len(d1["reviews_breakdown"]) == 8
+        assert d1["reviews_breakdown_total"] == 12
+        assert [rb["total_mentioned"] for rb in d1["reviews_breakdown"]] == [120, 110, 100, 90, 80, 70, 60, 50]
+
+        # include_links=True preserves un-decodable >200 char tracking links
+        d2 = _parse_payload(
+            await client.call_tool(
+                "hotels_get_property_details",
+                {
+                    "property_token": "prop_bloat_1",
+                    "check_in_date": "2027-04-01",
+                    "check_out_date": "2027-04-03",
+                    "include_links": True,
+                },
+            )
+        )
+        assert d2["prices"][0]["link"] == long_opaque_redirect
+
+
+@pytest.mark.asyncio
+async def test_serpapi_raw_search_metadata_stripping_and_compact_markdown() -> None:
+    long_thumb = "https://img.example/" + ("a" * 160)
+    data_thumb = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+    short_thumb = "https://img.example/ok.jpg"
+
+    class _RawRenderTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            eng = qs.get("engine")
+            if eng == "google_scholar":
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "drop"},
+                        "organic_results": [
+                            {
+                                "title": "Expander Graphs and Applications",
+                                "link": "https://scholar.example/expander",
+                                "publication_info": {"summary": "S. Hoory, N. Linial, A. Wigderson - BAMS, 2006"},
+                                "snippet": "A survey on expander graphs and spectral gap.",
+                                "inline_links": {
+                                    "serpapi_cite_link": "https://serpapi.com/cite/1",
+                                    "cited_by": {
+                                        "total": 2500,
+                                        "serpapi_scholar_link": "https://serpapi.com/scholar/cited",
+                                    },
+                                    "related_pages_link": "https://scholar.example/rel",
+                                    "serpapi_related_pages_link": "https://serpapi.com/related",
+                                    "cached_page_link": "https://webcache.example/1",
+                                },
+                                "serpapi_link": "https://serpapi.com/item/1",
+                                "thumbnail": data_thumb,
+                            }
+                        ],
+                    },
+                )
+            if eng == "google_travel_explore":
+                return httpx.Response(
+                    200,
+                    json={
+                        "search_metadata": {"id": "drop"},
+                        "destinations": [
+                            {
+                                "name": "Osaka",
+                                "country": "Japan",
+                                "flight_price": 1250,
+                                "hotel_price": 420,
+                                "airline": "Peach",
+                                "number_of_stops": 0,
+                                "start_date": "2027-05-01",
+                                "end_date": "2027-05-06",
+                                "thumbnail": long_thumb,
+                                "serpapi_link": "https://serpapi.com/explore/osaka",
+                            },
+                            {
+                                "name": "Seoul",
+                                "country": "South Korea",
+                                "flight_price": 980,
+                                "hotel_price": 380,
+                                "airline": "Korean Air",
+                                "number_of_stops": 0,
+                                "start_date": "2027-05-02",
+                                "end_date": "2027-05-07",
+                                "thumbnail": short_thumb,
+                            },
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "events_results": [
+                        {
+                            "title": "Math Colloquium",
+                            "thumbnail": short_thumb,
+                            "serpapi_link": "https://serpapi.com/ev/1",
+                        },
+                        {
+                            "title": "Long Thumb Event",
+                            "thumbnail": long_thumb,
+                        },
+                    ]
+                },
+            )
+
+    travel_serpapi.set_test_transport(_RawRenderTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        # 1. google_scholar JSON mode verifies recursive noisy key & data: thumbnail stripping
+        sch_json = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_scholar", "params": {"q": "expander graphs"}, "output": "json"},
+                },
+            )
+        )
+        dumped_sch = json.dumps(sch_json["data"])
+        for noisy in (
+            "serpapi_link",
+            "serpapi_scholar_link",
+            "serpapi_related_pages_link",
+            "serpapi_cite_link",
+            "cached_page_link",
+            "data:image",
+        ):
+            assert noisy not in dumped_sch
+
+        # 2. google_scholar MD mode renders compact numbered list
+        sch_md = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_scholar", "params": {"q": "expander graphs"}, "output": "md"},
+                },
+            )
+        )
+        assert "1. **[Expander Graphs and Applications](https://scholar.example/expander)**" in sch_md["content"]
+        assert "S. Hoory, N. Linial, A. Wigderson - BAMS, 2006" in sch_md["content"]
+        assert "Cited by: 2500" in sch_md["content"]
+        assert "A survey on expander graphs and spectral gap." in sch_md["content"]
+
+        # 3. google_travel_explore MD mode renders compact table
+        exp_md = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_travel_explore", "params": {"departure_id": "HKG"}, "output": "md"},
+                },
+            )
+        )
+        assert "| Destination | Country | Flight | Hotel | Airline | Stops | Dates |" in exp_md["content"]
+        assert "| Osaka | Japan | 1250 | 420 | Peach | 0 | 2027-05-01..2027-05-06 |" in exp_md["content"]
+        assert "| Seoul | South Korea | 980 | 380 | Korean Air | 0 | 2027-05-02..2027-05-07 |" in exp_md["content"]
+        assert "serpapi_link" not in exp_md["content"]
+
+        # 4. Generic engine MD mode uses compact JSON (not indent=2) and strips long thumbnails while keeping short ones
+        ev_md = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_events", "params": {"q": "math"}, "output": "md"},
+                },
+            )
+        )
+        assert short_thumb in ev_md["content"]
+        assert long_thumb not in ev_md["content"]
+        assert "serpapi_link" not in ev_md["content"]
+        assert '{"title":"Math Colloquium","thumbnail":"https://img.example/ok.jpg"}' in ev_md["content"]
