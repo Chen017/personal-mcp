@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -796,8 +797,6 @@ def reset_telemetry_stores() -> None:
     """Test helper to close and clear cached TelemetryStore instances."""
     with _STORE_LOCK:
         for store in _STORES.values():
-            try:
+            with suppress(Exception):
                 store.close()
-            except Exception:
-                pass
         _STORES.clear()

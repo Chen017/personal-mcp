@@ -86,10 +86,7 @@ def url_looks_like_pdf(url: str) -> bool:
         return False
     if parts.path.lower().endswith(".pdf"):
         return True
-    for _, val in parse_qsl(parts.query, keep_blank_values=True):
-        if val.strip().lower().endswith(".pdf"):
-            return True
-    return False
+    return any(val.strip().lower().endswith(".pdf") for _, val in parse_qsl(parts.query, keep_blank_values=True))
 
 
 def url_may_be_dynamic_pdf(url: str) -> bool:
@@ -115,9 +112,7 @@ def response_looks_like_pdf(headers: httpx.Headers, body_prefix: bytes = b"") ->
     cdisp = (headers.get("content-disposition") or "").lower()
     if ".pdf" in cdisp:
         return True
-    if body_prefix.lstrip().startswith(b"%PDF-"):
-        return True
-    return False
+    return bool(body_prefix.lstrip().startswith(b"%PDF-"))
 
 
 async def probe_remote_pdf(

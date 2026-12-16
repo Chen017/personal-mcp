@@ -84,7 +84,7 @@ def validate_http_url(url: str, *, allow_private: bool = False) -> tuple[str, st
     if not hostname:
         return "", f"Invalid URL '{cleaned}': missing hostname."
     if not allow_private:
-        if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local"):
+        if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
             return "", f"Blocked local/private URL host '{hostname}'."
         try:
             ip = ipaddress.ip_address(hostname)

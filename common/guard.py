@@ -9,6 +9,7 @@ import os
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Any
 
 from common.telemetry import (
@@ -158,7 +159,7 @@ def extract_json_objects_from_response(raw_bytes: bytes) -> list[dict[str, Any]]
         return []
 
     objs: list[dict[str, Any]] = []
-    if text.startswith("{") or text.startswith("["):
+    if text.startswith(("{", "[")):
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
@@ -451,7 +452,5 @@ class MCPTelemetryMiddleware:
                     error_summary=str(resp_meta["error_summary"]),
                 )
 
-            try:
+            with suppress(Exception):
                 await asyncio.to_thread(_finalize_and_record)
-            except Exception:
-                pass

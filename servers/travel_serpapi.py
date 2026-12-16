@@ -7,16 +7,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
-from weakref import WeakKeyDictionary
 
 import httpx
 import uvicorn
@@ -24,11 +20,15 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from pydantic import Field
-from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from common.guard import MCPTelemetryMiddleware
+from common.mcp_runtime import (
+    LoopClientPool,
+    create_mcp_http_app,
+    get_git_short_sha,
+    is_truthy_query_param,
+)
 from common.utils import AnnotatedBM25SearchTransform, format_http_error, truncate_text
 
 load_dotenv()
@@ -248,10 +248,9 @@ mcp = FastMCP(
     ],
 )
 
-_loop_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, httpx.AsyncClient]] = WeakKeyDictionary()
+_loop_clients = LoopClientPool()
 _test_transport: httpx.AsyncBaseTransport | None = None
 _SERVER_START_MONO = time.monotonic()
-_cached_git_sha: str | None = None
 _account_status_cache: tuple[float, dict[str, Any]] | None = None
 
 
@@ -464,53 +463,25 @@ def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     _account_status_cache = None
 
 
-def _get_git_short_sha() -> str:
-    global _cached_git_sha
-    if _cached_git_sha is not None:
-        return _cached_git_sha
-    repo_root = Path(__file__).resolve().parents[1]
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
-            text=True,
-            timeout=1.0,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        _cached_git_sha = out or "unknown"
-    except Exception:
-        _cached_git_sha = "unknown"
-    return _cached_git_sha
+_get_git_short_sha = get_git_short_sha
 
 
 def _get_http_client() -> httpx.AsyncClient:
     base_url = _api_base_url()
-    loop = asyncio.get_running_loop()
-    cached = _loop_clients.get(loop)
-    if cached and cached[0] == base_url and not cached[1].is_closed:
-        return cached[1]
-    if cached and not cached[1].is_closed:
-        try:
-            loop.create_task(cached[1].aclose())
-        except RuntimeError:
-            pass
-    client = httpx.AsyncClient(
-        base_url=base_url,
-        timeout=httpx.Timeout(30.0, connect=10.0),
-        transport=_test_transport,
-        headers={"Accept": "application/json", "User-Agent": "Personal-MCP-Travel/1.0"},
+    return _loop_clients.get_or_create(
+        "serpapi",
+        f"{base_url}|{id(_test_transport)}",
+        lambda: httpx.AsyncClient(
+            base_url=base_url,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            transport=_test_transport,
+            headers={"Accept": "application/json", "User-Agent": "Personal-MCP-Travel/1.0"},
+        ),
     )
-    _loop_clients[loop] = (base_url, client)
-    return client
 
 
 async def _close_loop_clients(loop: asyncio.AbstractEventLoop | None = None) -> None:
-    target_loop = loop or asyncio.get_running_loop()
-    cached = _loop_clients.pop(target_loop, None)
-    if cached and not cached[1].is_closed:
-        try:
-            await cached[1].aclose()
-        except Exception:
-            pass
+    await _loop_clients.aclose(loop)
 
 
 def _parse_iso_date(raw: str, field_name: str) -> tuple[date | None, str | None]:
@@ -2650,7 +2621,7 @@ async def serpapi_check_account() -> dict[str, Any]:
 
 @mcp.custom_route("/internal/status", methods=["GET"])
 async def internal_status(request: Request) -> JSONResponse:
-    refresh = request.query_params.get("refresh", "") in {"1", "true", "yes"}
+    refresh = is_truthy_query_param(request.query_params.get("refresh"))
     serpapi_account = await _get_cached_serpapi_account(refresh=refresh)
     return JSONResponse(
         {
@@ -2665,23 +2636,7 @@ async def internal_status(request: Request) -> JSONResponse:
 
 
 def create_http_app():
-    app = mcp.http_app(
-        path="/mcp",
-        stateless_http=True,
-        middleware=[Middleware(MCPTelemetryMiddleware, service_name="travel")],
-    )
-    inner_lifespan = app.router.lifespan_context
-
-    @asynccontextmanager
-    async def _wrapped_lifespan(starlette_app: Any):
-        async with inner_lifespan(starlette_app):
-            try:
-                yield
-            finally:
-                await _close_loop_clients()
-
-    app.router.lifespan_context = _wrapped_lifespan
-    return app
+    return create_mcp_http_app(mcp, service_name="travel", close_clients=_close_loop_clients)
 
 
 if __name__ == "__main__":
