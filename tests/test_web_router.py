@@ -105,9 +105,9 @@ async def test_web_search_keenable_primary_cooldown_fallback_and_provider_overri
             assert r1["credit_usage"]["credits_used"] == 0
             assert r1["credit_usage"]["precision"] == "routed_zero"
             assert r1["credit_usage"]["provider"] == "keenable"
-            assert r1["credit_usage"]["routing_credits_saved"] == 2
+            assert "routing_credits_saved" not in r1["credit_usage"]
             assert r1["credit_usage"]["burst_summary"]["burst_total_credits"] == 0
-            assert r1["credit_usage"]["burst_summary"]["burst_credits_saved_by_routing"] == 2
+            assert "burst_credits_saved_by_routing" not in r1["credit_usage"]["burst_summary"]
             assert r1["credit_usage"]["burst_summary"]["keenable_calls"] == 1
             assert r1["credit_usage"]["burst_summary"]["keenable_breakdown"] == "web_search: 1"
             assert "[keenable: 0]" not in r1["credit_usage"]["burst_summary"]["burst_breakdown"]
@@ -260,7 +260,7 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
             assert [h["title"] for h in r_web["outline"]] == ["University Exchange", "Deadlines"]
             assert r_web["credit_usage"]["credits_used"] == 0
             assert r_web["credit_usage"]["precision"] == "routed_zero"
-            assert r_web["credit_usage"]["routing_credits_saved"] == 1
+            assert "routing_credits_saved" not in r_web["credit_usage"]
             assert len(fc_calls) == 0
 
             r_kw = _parse_payload(
@@ -424,7 +424,7 @@ async def test_web_batch_scrape_mixed_router_and_diagnostics(monkeypatch: pytest
             assert res["total_pages"] == 5
             assert res["provider_breakdown"] == {"cache": 1, "keenable": 2, "firecrawl": 2, "failed": 0}
             assert res["credit_usage"]["credits_used"] == 6  # 1 (blocked) + 5 (PDF); normal1 & normal2 = 0
-            assert res["credit_usage"]["routing_credits_saved"] == 2
+            assert "routing_credits_saved" not in res["credit_usage"]
             assert res["credit_usage"]["provider"] == "mixed"
             assert res["credit_usage"]["burst_summary"]["burst_breakdown"] == "web_batch_scrape: 6"
             assert res["credit_usage"]["burst_summary"]["keenable_calls"] == 1
@@ -435,13 +435,14 @@ async def test_web_batch_scrape_mixed_router_and_diagnostics(monkeypatch: pytest
             assert r_follow["cached"] is True
             assert r_follow["credit_usage"]["credits_used"] == 0
 
-            # web_check_credit_usage includes Keenable snapshot and routing savings
+            # web_check_credit_usage includes Keenable snapshot and routing counts
             chk = _parse_payload(
                 await client.call_tool("call_tool", {"name": "web_check_credit_usage", "arguments": {}})
             )
             assert chk["keenable"]["search_calls"] == 0
             assert chk["keenable"]["fetch_calls"] == 1
-            assert chk["server_diagnostics"]["estimated_credits_saved_by_routing"] == 2
+            assert "estimated_credits_saved_by_routing" not in chk["server_diagnostics"]
+            assert chk["server_diagnostics"]["routing_stats"]["keenable_fetch_hits"] == 2
             assert chk["server_diagnostics"]["routing_stats"]["pdf_firecrawl_calls"] == 1
     finally:
         notes_web.set_test_transports()

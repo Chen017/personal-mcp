@@ -418,6 +418,8 @@ async def test_dashboard_http_endpoints_pure_probe_mode(monkeypatch: pytest.Monk
         assert 'id="kpiFcRemaining"' in r_home.text
         assert 'id="kpiSerpRemaining"' in r_home.text
         assert 'id="keenableStatusWrap"' in r_home.text
+        assert "search ${kbSearchHits} · scrape ${kbFetchHits}" in r_home.text
+        assert "路由省" not in r_home.text
         assert 'id="fcSlotsWrap"' in r_home.text
         assert "Firecrawl 配额" in r_home.text
         assert "fc-slot-list" in r_home.text
