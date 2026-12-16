@@ -192,17 +192,14 @@ def _default_diff_chars() -> int:
 def _build_server_instructions() -> str:
     owner_label = _default_owner() or "the configured account"
     return f"""
-GitHub & code repository MCP server (default account: {owner_label}; GitHub 公共仓库 / 我的仓库 / 源码阅读、Issue、PR、Actions 与代码修改工具):
-Directly list repositories (public & private), inspect repository directory trees and source code files (use `gh_get_file_contents(find_keyword=...)` on large files; set `include_line_numbers=False` when copying raw snippets), batch-read files (`gh_fetch_directory_bundle`), search code across default or feature branches (`gh_search_code(ref=...)`), inspect and wait on GitHub Actions CI/deploy workflows with failure logs (`gh_check_ci(wait_seconds=...)`), view commits/diffs/issues/PRs/reviews/releases, download repository archives, patch or edit files, delete files, create branches, and submit Pull Requests.
+GitHub MCP server (default account: {owner_label}; GitHub 公共仓库 / 我的仓库 / 源码、Issue、PR、Actions 与代码修改):
+Pinned tools: `gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents` (`find_keyword`, `include_line_numbers=False`), `gh_fetch_directory_bundle`, `gh_search_code` (`ref=...` for non-default branches), `gh_check_ci` (`wait_seconds=...`), and write tools (`gh_create_branch`, `gh_create_or_update_file`, `gh_patch_files`, `gh_push_multiple_files`, `gh_create_issue`, `gh_create_pull_request`, `gh_comment_issue_or_pr`).
 
-Prefer working on a feature branch and opening a Pull Request. Only ask for explicit user confirmation before committing directly to main/default branches or deleting files; feature-branch edits, branches, PRs, issues, and comments can run directly (enforced server-side by GITHUB_ALLOWED_WRITE_OWNERS, serialized per branch to prevent concurrent HEAD conflicts, with automatic lightweight syntax pre-checks for `.py`/`.json`/`.toml`/`.yml`/`.sh`):
-- Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (pass short unique snippets without `N: ` line-number prefixes).
-- Use `gh_push_multiple_files` to create, update, or delete multiple files (`delete_paths`) in a single atomic commit.
-- Whenever any write tool succeeds (excluding `dry_run=True`), append one concise receipt line at the very end of the reply from its `change_receipt` field (`summary_line` and clickable `html_url`, plus `new_pr_url` or `compare_url` if present), and briefly mention `rate_limit_warning` if returned.
-For hidden read-only, download & cleanup tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-- Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), raw workflow run history (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
-- Code download: generate zip/tarball download URL (`gh_get_archive_download_url`).
-- Branch & issue/PR cleanup: delete non-default branches (`gh_delete_branch`), update/close/reopen issues (`gh_update_issue`), or update/close/reopen pull requests (`gh_update_pull_request`).
+Write rules: Prefer feature branches + PRs. Confirm only before pushing to main/default branches, deleting files (`delete_paths`), or deleting branches; feature-branch edits, branches, PRs, issues, and comments run directly (syntax pre-checked, serialized per branch). Prefer `gh_patch_files` for partial edits (no `N: ` prefixes) and `gh_push_multiple_files` for multi-file atomic commits. After any non-dry-run write, append a one-line receipt from `change_receipt` (`summary_line`, `html_url`/`new_pr_url`/`compare_url`) and note any `rate_limit_warning`.
+
+Hidden tools (pass ENGLISH keywords to `search_tools`, then `call_tool`):
+- Inspect: `gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`.
+- Archive & cleanup: `gh_get_archive_download_url`, `gh_delete_branch`, `gh_update_issue`, `gh_update_pull_request`.
 """.strip()
 
 
@@ -3098,7 +3095,7 @@ async def gh_list_releases(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
-_FAILED_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required"}
+_FAILED_CONCLUSIONS = {"failure", "timed_out", "action_required"}
 
 
 def _serialize_workflow_run(run: dict[str, Any]) -> dict[str, Any]:
@@ -3302,7 +3299,16 @@ async def gh_check_ci(
                     else:
                         tracked_runs = runs[:1]
                 else:
-                    tracked_runs = runs[:clamped_limit]
+                    seen_wf_branch: set[tuple[str, str]] = set()
+                    latest_per_wf: list[dict[str, Any]] = []
+                    for r in runs:
+                        key = (r.get("name") or "", r.get("head_branch") or "")
+                        if key not in seen_wf_branch:
+                            seen_wf_branch.add(key)
+                            latest_per_wf.append(r)
+                            if len(latest_per_wf) >= clamped_limit:
+                                break
+                    tracked_runs = latest_per_wf
 
                 all_completed = all((r["status"] or "").lower() == "completed" for r in tracked_runs)
                 if all_completed or clamped_wait <= 0:

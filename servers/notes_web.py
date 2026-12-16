@@ -73,20 +73,18 @@ def _build_server_instructions() -> str:
     notes_domain = _notes_site_domain()
     blog_domain = _blog_site_domain()
     return f"""
-Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}) and multi-backend web/blog/PDF reader (Keenable + Firecrawl v2):
-1. Personal Notes & Coursework ({notes_domain} / SiYuan Notes / 我的笔记、思源笔记、课程笔记):
-   Use this server whenever the user says "check my notes", "my notes", "search my notes", "course notes", "lectures", or shares a {notes_domain} link. This is the user's real notes repository (distinct from Google Keep or Google Drive). Supports listing notebooks (`notes_list_shares`), searching notes (`notes_search_notes`), reading clean Markdown with LaTeX (`notes_read_document`), browsing course trees (`notes_get_share_tree`), and inspecting document outlines (`notes_get_document_outline`).
-2. Webpage, Blog & Remote PDF Reader ({blog_domain}, {notes_domain}, and any external website / 抓取网页、博客文章、解析远程PDF):
-   Unified facade router that automatically picks the best backend:
-   - `web_search`: Defaults to fast, zero-Firecrawl-credit Keenable Search with automatic Firecrawl `/search` fallback on rate limits or errors (repeat queries cached locally). Returns normalized results (`title`, `url`, `snippet`, `date`, `source`) and `provider`.
-   - `web_scrape`: Unified webpage & remote PDF reader. Automatically detects PDFs (including dynamic download links) and routes them to Firecrawl PDF parsing (`pdf_mode`), while regular webpages try Keenable Fetch first (0 Firecrawl credits) and automatically escalate to Firecrawl `/scrape` on JS shells, anti-bot walls, or `wait_for_ms` / `force_firecrawl=True`. Full Markdown is cached locally (~30 min TTL) for zero-credit `offset` pagination, `outline` inspection, and `find_keyword` jumping. If `web_scrape` returns `quality_warning`, retry once with `wait_for_ms=3000` (or `pdf_mode="ocr"` for scanned PDFs) or report the anti-bot/login wall honestly.
-   - `web_map`: Enumerates sub-page and nested PDF URLs on any website via Firecrawl `/map` before selectively calling `web_scrape` or `web_batch_scrape`.
-   - `web_batch_scrape`: Scrapes multiple URLs through the same smart cache -> Keenable -> Firecrawl escalation pipeline (always confirm with the user before passing `confirm_large=True`).
-   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from Keenable call counts (`keenable_calls`, `keenable_breakdown`, no credit count). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable call counts (`Keenable: <keenable_breakdown>`, never showing `0 cr` or any credit count) when `keenable_calls > 0`.
+Personal SiYuan Notes ({notes_domain}) & multi-backend Web/PDF Reader (Keenable + Firecrawl v2):
+1. Notes ({notes_domain} / 我的笔记、思源笔记、课程笔记): Use for "check my notes", "my notes", "course notes", or {notes_domain} URLs (distinct from Google Keep/Drive). Pinned: `notes_list_shares`, `notes_search_notes`, `notes_read_document` (Markdown + LaTeX).
+2. Web & PDF ({blog_domain} & any external URL / 抓取网页、远程PDF):
+   - `web_search`: Keenable Search default (0 Firecrawl cr) with Firecrawl fallback; pass `provider="firecrawl"` for strict `tbs` recency or exact `site:` posts.
+   - `web_scrape`: Auto-routes PDFs to Firecrawl (`pdf_mode`); regular pages try Keenable first and escalate to Firecrawl on JS/anti-bot walls or `force_firecrawl=True`/`wait_for_ms`. Cached ~30m for 0-cr `offset`/`find_keyword`.
+   - `web_map`: Enumerates sub-pages/PDFs via Firecrawl `/map`.
+   - `web_batch_scrape`: Smart-routed batch scrape (confirm before `confirm_large=True`).
+   - Receipt: Read highest `burst_seq` in `credit_usage.burst_summary` (excluding `web_check_credit_usage`): show Firecrawl only if `burst_total_credits > 0`/notices; show Keenable call counts only (no credits).
 
-For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-- Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
-- Web: multi-backend credit/health diagnostics (`web_check_credit_usage`).
+Hidden tools (ENGLISH keywords in `search_tools`, then `call_tool`):
+- Notes: `notes_get_share_tree`, `notes_get_document_outline`.
+- Web: `web_check_credit_usage`.
 """.strip()
 
 
@@ -2071,6 +2069,25 @@ _KEENABLE_CODE_COLLAPSE_HINT = (
     "Detected potentially collapsed newlines in code blocks from Keenable; "
     "retry with force_firecrawl=True if exact code formatting is needed."
 )
+_KEENABLE_TRUNCATION_THRESHOLD = 49_500
+_KEENABLE_TRUNCATED_HINT = (
+    "Keenable Fetch returned ~50,000 characters and may have truncated this long page upstream; "
+    "retry with force_firecrawl=True if full-document coverage is required."
+)
+_KEENABLE_NOT_FOUND_MARKERS = (
+    "does not exist",
+    "404 not found",
+    "http 404",
+    "status 404",
+    "410 gone",
+    "http 410",
+    "page not found",
+)
+
+
+def _is_terminal_not_found_error(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return any(marker in lower for marker in _KEENABLE_NOT_FOUND_MARKERS)
 
 
 def _clean_old_reddit_markdown(url: str, markdown: str) -> str:
@@ -2263,6 +2280,14 @@ async def _fetch_or_scrape_single(
                             return _extract_keenable_ok_result(clean_url, item, markdown_override=cleaned_md), None
                         escalation_reason = qw
                     else:
+                        if _is_terminal_not_found_error(item_err):
+                            return {
+                                "isError": True,
+                                "error": f"Page not found (Keenable): {item_err}",
+                                "provider": "keenable",
+                                "content_type": "webpage",
+                                "not_found": True,
+                            }, None
                         escalation_reason = item_err
                 else:
                     escalation_reason = "Keenable fetch returned no item"
@@ -2468,6 +2493,8 @@ async def web_scrape(
             cached_payload["provider"] = cached_provider
         if cached_provider == "keenable" and _detect_collapsed_code_block_newlines(cached_entry["markdown"]):
             cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
+        if cached_provider == "keenable" and len(cached_entry["markdown"]) >= _KEENABLE_TRUNCATION_THRESHOLD:
+            cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
         if sliced.get("offset", 0) == 0:
             cached_payload["metadata"] = _slim_metadata(cached_entry.get("metadata"))
         return await _attach_credit_usage(
@@ -2551,6 +2578,8 @@ async def web_scrape(
     }
     if provider_used == "keenable" and _detect_collapsed_code_block_newlines(full_md):
         out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
+    if provider_used == "keenable" and len(full_md) >= _KEENABLE_TRUNCATION_THRESHOLD:
+        out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
     if sliced.get("offset", 0) == 0:
         out_payload["metadata"] = metadata
     if res.get("escalated_from"):

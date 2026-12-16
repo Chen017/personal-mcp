@@ -217,19 +217,18 @@ def _resolve_hl(hl: str | None) -> str:
 
 def _build_server_instructions() -> str:
     return """
-Travel & Scholar SerpApi MCP server (机票酒店比价、弹性目的地探索与 Google Scholar 学术检索 / Google Flights, Google Hotels, Travel Explore & Google Scholar):
-Directly search live flights (one-way & round-trip with multi-airport IATA codes, cabin, stops, airline filters, price insights), fetch matching return flights, compare full-platform flight booking options across regions (`gl` such as `cn`/`hk`/`us`/`il` and `currency`), search hotels with live nightly/total rates and filters, and inspect full hotel property details with multi-OTA price comparisons.
+Travel & Scholar SerpApi MCP server (机票酒店比价、弹性目的地探索与 Google Scholar 学术检索):
+Pinned read-only tools (all support per-call `gl` and `currency` overrides): `flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details`.
 
-Key usage notes:
-- All tools are read-only and support per-call `gl` and `currency` overrides for cross-region price checks.
-- `flights_search` and `flights_get_return_flights` return compact short token handles (`bt_...` for `booking_token`, `dt_...` for `departure_token`) that automatically preserve route/date context when passed to `flights_get_booking_options` or `flights_get_return_flights`.
-- Cross-city multi-airport queries (e.g. `CAN,SZX,HKG`) may let cheaper hubs crowd out other cities and return `price_insights: null`; same-city codes (e.g. `PVG,SHA`) preserve `price_insights`. Query cities separately when complete per-city coverage is needed.
-- For hidden specialized tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-  - Hotel flexible dates & daily rates: price calendar across a date range with cheapest days (`hotels_price_calendar`).
-  - Hotel guest reviews: paginated reviews sorted by helpfulness/date/score with source or topic filters (`hotels_get_reviews`).
-  - Generic SerpApi fallback: query specialized SerpApi engines such as `google_scholar` / `google_scholar_author` / `google_scholar_cite` (academic papers, citations, h-index, author profiles), `google_travel_explore` (flexible date/destination cheap flight exploration), `google_maps`, `google_local`, or `google_events` (`serpapi_raw_search`; pass `json_restrictor` in `params` to slim large payloads).
-  - Account & cache diagnostics: check monthly SerpApi quota, remaining searches, hourly rate limit, and local cache stats (`serpapi_check_account`).
-  - Per-turn receipt: query tools include `serpapi_usage.burst_summary` (`burst_seq`, `burst_total_searches`, `burst_breakdown`, and optional `burst_cached_calls`, with no daily total). Read from the highest `burst_seq` in the turn when reporting API usage.
+Key notes:
+- `flights_search` / `flights_get_return_flights` return short handles (`bt_...`, `dt_...`) that auto-inherit route, dates, cabin, `gl`, `currency`, and `hl`.
+- Cross-city multi-airport queries (e.g. `CAN,SZX,HKG`) may crowd out pricier hubs and return `price_insights: null`; same-city codes (`PVG,SHA`) preserve `price_insights`.
+- Per-turn receipt: read highest `burst_seq` from `serpapi_usage.burst_summary` (`burst_total_searches`, `burst_breakdown`, no daily total).
+
+Hidden tools (pass ENGLISH keywords to `search_tools`, then `call_tool`):
+- Hotels: flexible daily price calendar (`hotels_price_calendar`), paginated guest reviews (`hotels_get_reviews`).
+- Specialized SerpApi engines: `google_scholar` / `google_scholar_author` / `google_scholar_cite`, `google_travel_explore`, `google_maps`, `google_events` (`serpapi_raw_search`; pass `json_restrictor` in `params` to slim payloads).
+- Quota & cache diagnostics: `serpapi_check_account`.
 """.strip()
 
 
@@ -1630,7 +1629,8 @@ async def flights_get_booking_options(
     if has_tok:
         params["booking_token"] = real_tok
     else:
-        params["selected_flights_json"] = json.dumps(selected_flights, ensure_ascii=False, separators=(",", ":"))
+        sel_payload = selected_flights if isinstance(selected_flights, dict) else {"outbound": selected_flights}
+        params["selected_flights_json"] = json.dumps(sel_payload, ensure_ascii=False, separators=(",", ":"))
 
     started_at = time.monotonic()
     raw, cached, req_err = await _serpapi_search("google_flights", params)
