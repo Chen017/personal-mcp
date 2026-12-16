@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -107,6 +108,36 @@ _HOTEL_REVIEW_SORT_MAP: dict[str, int] = {
     "highest_score": 3,
     "lowest_score": 4,
 }
+
+_PAID_BREAKFAST_INDICATORS = ("($)", "paid", "fee", "extra charge", "surcharge")
+
+_TRACKING_QUERY_PARAMS = frozenset(
+    {
+        "gclid",
+        "fbclid",
+        "gad_source",
+        "gad_campaignid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "dclid",
+        "yclid",
+        "mc_cid",
+        "mc_eid",
+        "_ga",
+        "_gl",
+    }
+)
+
+_NOISY_SERPAPI_KEYS = frozenset(
+    {
+        "serpapi_link",
+        "serpapi_scholar_link",
+        "serpapi_related_pages_link",
+        "serpapi_cite_link",
+        "cached_page_link",
+    }
+)
 
 
 def _api_base_url() -> str:
@@ -309,7 +340,7 @@ class _TokenContextStore:
         now = time.monotonic()
         self._evict_expired(now)
         digest = hashlib.sha256(
-            f"{prefix}:{raw_token}:{context.get('departure_id', '')}:{context.get('arrival_id', '')}:{context.get('outbound_date', '')}:{context.get('return_date', '')}".encode()
+            f"{prefix}:{raw_token}:{context.get('departure_id', '')}:{context.get('arrival_id', '')}:{context.get('outbound_date', '')}:{context.get('return_date', '')}:{context.get('currency', '')}:{context.get('gl', '')}:{context.get('hl', '')}".encode()
         ).hexdigest()[:8]
         handle = f"{prefix}_{digest}"
         self._entries[handle] = (now + self._ttl_seconds, {"token": raw_token, **context})
@@ -868,8 +899,13 @@ def _slim_booking_seller(seller: dict[str, Any]) -> dict[str, Any]:
         out["baggage_prices"] = seller["baggage_prices"]
     if isinstance(seller.get("extensions"), list) and seller["extensions"]:
         out["extensions"] = seller["extensions"]
-    if booking_req.get("url"):
-        out["booking_url"] = booking_req["url"]
+    raw_url = booking_req.get("url")
+    has_post_data = bool(booking_req.get("post_data"))
+    if isinstance(raw_url, str) and raw_url.strip() and not has_post_data:
+        url_clean = raw_url.strip()
+        parsed_u = urlparse(url_clean)
+        if parsed_u.scheme in {"http", "https"} and "/travel/clk" not in parsed_u.path.lower():
+            out["booking_url"] = url_clean
     if seller.get("booking_phone"):
         out["booking_phone"] = seller["booking_phone"]
     return out
@@ -904,11 +940,78 @@ def _slim_nearby_places(raw: Any, limit: int = 3) -> list[dict[str, Any]]:
     return out
 
 
+def _has_free_breakfast(amenities: list[str]) -> bool:
+    for amenity in amenities:
+        low = amenity.lower()
+        if "free breakfast" in low:
+            return True
+        if "breakfast" in low and not any(ind in low for ind in _PAID_BREAKFAST_INDICATORS):
+            return True
+    return False
+
+
+def _hotel_has_price(prop: dict[str, Any]) -> bool:
+    rpn = prop.get("rate_per_night")
+    if not isinstance(rpn, dict):
+        return False
+    if rpn.get("extracted_lowest") is not None:
+        return True
+    if rpn.get("extracted_before_taxes_fees") is not None:
+        return True
+    lowest = rpn.get("lowest")
+    if isinstance(lowest, (int, float)) and not isinstance(lowest, bool):
+        return True
+    return isinstance(lowest, str) and bool(lowest.strip())
+
+
+def _strip_tracking_params(target_url: str) -> str:
+    parsed = urlparse(target_url)
+    if not parsed.query:
+        return target_url
+    kept_pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    new_query = urlencode(kept_pairs, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
+
+
+def _clean_hotel_ota_link(url: str, include_raw_tracking: bool = False) -> str | None:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    path_low = parsed.path.lower()
+    is_google_redirect = "/travel/lodging/clk" in path_low or "/aclk" in path_low
+    if is_google_redirect:
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        for param_name in ("pcurl", "adurl", "url"):
+            vals = qs.get(param_name)
+            if vals:
+                candidate = vals[0].strip()
+                if not candidate.startswith(("http://", "https://")) and "%3a%2f%2f" in candidate.lower():
+                    candidate = unquote(candidate).strip()
+                if candidate.startswith(("http://", "https://")):
+                    return _strip_tracking_params(candidate)
+        if len(cleaned) > 200 and not include_raw_tracking:
+            return None
+        return cleaned
+    if len(cleaned) > 200 and not include_raw_tracking:
+        return None
+    return cleaned
+
+
 def _slim_hotel_property(prop: dict[str, Any]) -> dict[str, Any]:
     amenities = [a for a in (prop.get("amenities") or []) if isinstance(a, str)]
-    lower_amenities = " ".join(amenities).lower()
-    free_cancel = bool(prop.get("free_cancellation")) or ("free cancellation" in lower_amenities)
-    free_breakfast = ("free breakfast" in lower_amenities) or ("breakfast" in lower_amenities)
+    raw_fc = prop.get("free_cancellation")
+    if isinstance(raw_fc, bool):
+        free_cancel: bool | None = raw_fc
+    elif any("free cancellation" in a.lower() for a in amenities):
+        free_cancel = True
+    else:
+        free_cancel = None
+    free_breakfast = _has_free_breakfast(amenities)
     out: dict[str, Any] = {
         "name": prop.get("name", ""),
         "type": prop.get("type", ""),
@@ -931,7 +1034,7 @@ def _slim_hotel_property(prop: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _slim_hotel_price_offer(offer: dict[str, Any]) -> dict[str, Any]:
+def _slim_hotel_price_offer(offer: dict[str, Any], *, include_links: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "source": offer.get("source", ""),
         "official": bool(offer.get("official", False)),
@@ -943,8 +1046,10 @@ def _slim_hotel_price_offer(offer: dict[str, Any]) -> dict[str, Any]:
         out["free_cancellation_until_date"] = offer["free_cancellation_until_date"]
     if offer.get("free_cancellation_until_time"):
         out["free_cancellation_until_time"] = offer["free_cancellation_until_time"]
-    if offer.get("link"):
-        out["link"] = offer["link"]
+    if isinstance(offer.get("link"), str):
+        clean_link = _clean_hotel_ota_link(offer["link"], include_raw_tracking=include_links)
+        if clean_link:
+            out["link"] = clean_link
     if isinstance(offer.get("remarks"), list) and offer["remarks"]:
         out["remarks"] = offer["remarks"][:5]
     raw_rooms = offer.get("rooms")
@@ -953,13 +1058,18 @@ def _slim_hotel_price_offer(offer: dict[str, Any]) -> dict[str, Any]:
         for rm in raw_rooms[:8]:
             if not isinstance(rm, dict):
                 continue
+            rm_link = (
+                _clean_hotel_ota_link(rm["link"], include_raw_tracking=include_links)
+                if isinstance(rm.get("link"), str)
+                else None
+            )
             rooms.append(
                 {
                     "name": rm.get("name", ""),
                     "num_guests": rm.get("num_guests"),
                     "rate_per_night": _slim_rate(rm.get("rate_per_night")),
                     "total_rate": _slim_rate(rm.get("total_rate")),
-                    **({"link": rm["link"]} if rm.get("link") else {}),
+                    **({"link": rm_link} if rm_link else {}),
                 }
             )
         out["rooms"] = rooms
@@ -1156,6 +1266,9 @@ async def flights_search(
         "travel_class": _CABIN_MAP[cabin],
         "adults": adults,
         "children": children,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
     }
 
     raw_best = [it for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
@@ -1279,9 +1392,9 @@ async def flights_get_return_flights(
     if eff_adults < 1 or eff_children < 0:
         return {"isError": True, "error": "adults must be >= 1 and children must be >= 0."}
 
-    eff_currency = _resolve_currency(currency)
-    eff_gl = _resolve_gl(gl)
-    eff_hl = _resolve_hl(hl)
+    eff_currency = _resolve_currency((currency or "").strip() or (stored.get("currency") if stored else None))
+    eff_gl = _resolve_gl((gl or "").strip() or (stored.get("gl") if stored else None))
+    eff_hl = _resolve_hl((hl or "").strip() or (stored.get("hl") if stored else None))
 
     params: dict[str, Any] = {
         "departure_token": real_tok,
@@ -1340,6 +1453,9 @@ async def flights_get_return_flights(
         "travel_class": eff_travel_class,
         "adults": eff_adults,
         "children": eff_children,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
     }
 
     raw_best = [it for it in (raw.get("best_flights") or []) if isinstance(it, dict)]
@@ -1493,9 +1609,9 @@ async def flights_get_booking_options(
         return {"isError": True, "error": "adults must be >= 1 and children must be >= 0."}
 
     eff_travel_class = _CABIN_MAP[cabin] if cabin is not None else ctx.get("travel_class")
-    eff_currency = _resolve_currency(currency)
-    eff_gl = _resolve_gl(gl)
-    eff_hl = _resolve_hl(hl)
+    eff_currency = _resolve_currency((currency or "").strip() or ctx.get("currency"))
+    eff_gl = _resolve_gl((gl or "").strip() or ctx.get("gl"))
+    eff_hl = _resolve_hl((hl or "").strip() or ctx.get("hl"))
 
     params: dict[str, Any] = {
         "departure_id": dep_id,
@@ -1521,19 +1637,31 @@ async def flights_get_booking_options(
     if req_err or raw is None:
         return {"isError": True, "error": req_err or "SerpApi booking options lookup failed."}
 
+    raw_meta = raw.get("search_metadata")
+    google_flights_url = (
+        raw_meta["google_flights_url"].strip()
+        if isinstance(raw_meta, dict)
+        and isinstance(raw_meta.get("google_flights_url"), str)
+        and raw_meta["google_flights_url"].strip()
+        else None
+    )
+
     if raw.get("_no_results"):
+        no_res_payload: dict[str, Any] = {
+            "cached": cached,
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No booking options returned for this itinerary."),
+            "selected_flights": [],
+            "baggage_prices": {},
+            "booking_options": [],
+        }
+        if google_flights_url:
+            no_res_payload["google_flights_url"] = google_flights_url
         return _attach_serpapi_usage(
-            {
-                "cached": cached,
-                "currency": eff_currency,
-                "gl": eff_gl,
-                "hl": eff_hl,
-                "no_results": True,
-                "message": str(raw.get("_message") or "No booking options returned for this itinerary."),
-                "selected_flights": [],
-                "baggage_prices": {},
-                "booking_options": [],
-            },
+            no_res_payload,
             tool="flights_get_booking_options",
             cached=cached,
             started_at=started_at,
@@ -1561,16 +1689,19 @@ async def flights_get_booking_options(
     raw_selected: list[Any] = val_selected if isinstance(val_selected, list) else []
     slim_selected = [_slim_itinerary(it) for it in raw_selected if isinstance(it, dict)]
 
+    resp_payload: dict[str, Any] = {
+        "cached": cached,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+        "selected_flights": slim_selected,
+        "baggage_prices": raw.get("baggage_prices") or {},
+        "booking_options": booking_options,
+    }
+    if google_flights_url:
+        resp_payload["google_flights_url"] = google_flights_url
     return _attach_serpapi_usage(
-        {
-            "cached": cached,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-            "selected_flights": slim_selected,
-            "baggage_prices": raw.get("baggage_prices") or {},
-            "booking_options": booking_options,
-        },
+        resp_payload,
         tool="flights_get_booking_options",
         cached=cached,
         started_at=started_at,
@@ -1623,6 +1754,10 @@ async def hotels_search(
     next_page_token: Annotated[
         str | None, Field(description="Pagination token returned by a previous hotels_search call.")
     ] = None,
+    max_results: Annotated[int, Field(description="Maximum hotel properties returned per call (1-20, default 8).")] = 8,
+    include_unpriced: Annotated[
+        bool, Field(description="Whether to keep properties without a nightly rate_per_night price (default false).")
+    ] = False,
 ) -> dict[str, Any]:
     """Search hotels and vacation rentals on Google Hotels with nightly/total rates, ratings, free cancellation, star class filters, and cross-region gl/currency pricing.
     Keywords: hotels search google hotels accommodation rooms rates free cancellation lodging stay.
@@ -1689,22 +1824,37 @@ async def hotels_search(
     }
 
     if raw.get("_no_results"):
+        no_res_out: dict[str, Any] = {
+            "cached": cached,
+            "query": query_meta,
+            "no_results": True,
+            "message": str(raw.get("_message") or "No hotels found for this query."),
+            "total_results": 0,
+            "returned_count": 0,
+            "total_matched": 0,
+            "properties": [],
+            "next_page_token": None,
+        }
+        if free_cancellation:
+            no_res_out["free_cancellation_filter_applied"] = True
         return _attach_serpapi_usage(
-            {
-                "cached": cached,
-                "query": query_meta,
-                "no_results": True,
-                "message": str(raw.get("_message") or "No hotels found for this query."),
-                "total_results": 0,
-                "properties": [],
-                "next_page_token": None,
-            },
+            no_res_out,
             tool="hotels_search",
             cached=cached,
             started_at=started_at,
         )
 
-    properties = [_slim_hotel_property(p) for p in (raw.get("properties") or []) if isinstance(p, dict)]
+    clamped_max = max(1, min(int(max_results), 20))
+    raw_props = [p for p in (raw.get("properties") or []) if isinstance(p, dict)]
+    filtered_unpriced = 0
+    kept_props: list[dict[str, Any]] = []
+    for p in raw_props:
+        if not include_unpriced and not _hotel_has_price(p):
+            filtered_unpriced += 1
+            continue
+        kept_props.append(p)
+    total_matched = len(kept_props)
+    properties = [_slim_hotel_property(p) for p in kept_props[:clamped_max]]
 
     raw_non_matching = raw.get("non_matching_properties")
     non_matching_list = raw_non_matching if isinstance(raw_non_matching, list) else []
@@ -1728,9 +1878,17 @@ async def hotels_search(
         "cached": cached,
         "query": query_meta,
         "total_results": (raw.get("search_information") or {}).get("total_results"),
+        "returned_count": len(properties),
+        "total_matched": total_matched,
         "properties": properties,
         "next_page_token": pagination.get("next_page_token"),
     }
+    if free_cancellation:
+        out["free_cancellation_filter_applied"] = True
+    if filtered_unpriced:
+        out["filtered_unpriced_count"] = filtered_unpriced
+    if len(properties) < total_matched:
+        out["truncated"] = True
     if non_matching_list:
         out["non_matching_total"] = len(non_matching_list)
         out["non_matching_properties"] = non_matching_summary
@@ -1758,6 +1916,12 @@ async def hotels_get_property_details(
     hl: Annotated[
         str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
     ] = None,
+    include_links: Annotated[
+        bool,
+        Field(
+            description="Include raw un-decodable OTA tracking URLs longer than 200 chars (default false; clean direct or decoded OTA links are kept)."
+        ),
+    ] = False,
 ) -> dict[str, Any]:
     """Inspect a specific hotel's full details (address, check-in/out times, amenities, top 5 nearby places, review category tokens) and real-time multi-OTA price comparisons (official site, Booking, Agoda, Trip.com).
     Keywords: hotel details property token ota price comparison booking agoda trip rooms cancellation policy.
@@ -1828,35 +1992,65 @@ async def hotels_get_property_details(
         for rb in raw_breakdown
         if isinstance(rb, dict)
     ]
+    if any(
+        isinstance(rb.get("total_mentioned"), (int, float)) and not isinstance(rb.get("total_mentioned"), bool)
+        for rb in reviews_breakdown
+    ):
+        reviews_breakdown.sort(
+            key=lambda rb: (
+                (
+                    0,
+                    -float(rb["total_mentioned"]),
+                )
+                if isinstance(rb.get("total_mentioned"), (int, float))
+                and not isinstance(rb.get("total_mentioned"), bool)
+                else (1, 0.0)
+            )
+        )
+    reviews_breakdown_total = len(reviews_breakdown)
+    if reviews_breakdown_total > 8:
+        reviews_breakdown = reviews_breakdown[:8]
 
-    featured_prices = [_slim_hotel_price_offer(o) for o in (raw.get("featured_prices") or []) if isinstance(o, dict)]
-    prices = [_slim_hotel_price_offer(o) for o in (raw.get("prices") or []) if isinstance(o, dict)]
+    featured_prices = [
+        _slim_hotel_price_offer(o, include_links=include_links)
+        for o in (raw.get("featured_prices") or [])
+        if isinstance(o, dict)
+    ]
+    prices = [
+        _slim_hotel_price_offer(o, include_links=include_links)
+        for o in (raw.get("prices") or [])
+        if isinstance(o, dict)
+    ]
+
+    details_payload: dict[str, Any] = {
+        "cached": cached,
+        "property_token": tok,
+        "name": raw.get("name", ""),
+        "type": raw.get("type", ""),
+        "hotel_class": raw.get("extracted_hotel_class") or raw.get("hotel_class"),
+        "address": raw.get("address", ""),
+        "phone": raw.get("phone", ""),
+        "link": raw.get("link", ""),
+        "check_in_time": raw.get("check_in_time", ""),
+        "check_out_time": raw.get("check_out_time", ""),
+        "overall_rating": raw.get("overall_rating"),
+        "reviews": raw.get("reviews"),
+        "location_rating": raw.get("location_rating"),
+        "amenities": [a for a in (raw.get("amenities") or []) if isinstance(a, str)],
+        "excluded_amenities": [a for a in (raw.get("excluded_amenities") or []) if isinstance(a, str)],
+        "nearby_places": _slim_nearby_places(raw.get("nearby_places"), limit=5),
+        "reviews_breakdown": reviews_breakdown,
+        "featured_prices": featured_prices,
+        "prices": prices,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+    }
+    if reviews_breakdown_total > 8:
+        details_payload["reviews_breakdown_total"] = reviews_breakdown_total
 
     return _attach_serpapi_usage(
-        {
-            "cached": cached,
-            "property_token": tok,
-            "name": raw.get("name", ""),
-            "type": raw.get("type", ""),
-            "hotel_class": raw.get("extracted_hotel_class") or raw.get("hotel_class"),
-            "address": raw.get("address", ""),
-            "phone": raw.get("phone", ""),
-            "link": raw.get("link", ""),
-            "check_in_time": raw.get("check_in_time", ""),
-            "check_out_time": raw.get("check_out_time", ""),
-            "overall_rating": raw.get("overall_rating"),
-            "reviews": raw.get("reviews"),
-            "location_rating": raw.get("location_rating"),
-            "amenities": [a for a in (raw.get("amenities") or []) if isinstance(a, str)],
-            "excluded_amenities": [a for a in (raw.get("excluded_amenities") or []) if isinstance(a, str)],
-            "nearby_places": _slim_nearby_places(raw.get("nearby_places"), limit=5),
-            "reviews_breakdown": reviews_breakdown,
-            "featured_prices": featured_prices,
-            "prices": prices,
-            "currency": eff_currency,
-            "gl": eff_gl,
-            "hl": eff_hl,
-        },
+        details_payload,
         tool="hotels_get_property_details",
         cached=cached,
         started_at=started_at,
@@ -1947,6 +2141,18 @@ async def hotels_price_calendar(
             started_at=started_at,
         )
 
+    def _first_non_none(*vals: Any) -> Any:
+        for v in vals:
+            if v is not None:
+                return v
+        return None
+
+    def _first_numeric(*vals: Any) -> int | float | None:
+        for v in vals:
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+        return None
+
     raw_days = raw.get("prices") or raw.get("calendar") or raw.get("daily_prices") or []
     days: list[dict[str, Any]] = []
     priced_days: list[tuple[float, dict[str, Any]]] = []
@@ -1954,21 +2160,41 @@ async def hotels_price_calendar(
         for item in raw_days:
             if not isinstance(item, dict):
                 continue
-            price_val = item.get("extracted_price")
-            if price_val is None and isinstance(item.get("price"), (int, float)):
-                price_val = item["price"]
-            before_tax_val = item.get("extracted_price_before_taxes")
-            if before_tax_val is None and isinstance(item.get("price_before_taxes"), (int, float)):
-                before_tax_val = item["price_before_taxes"]
+            price_val = _first_numeric(
+                item.get("extracted_display_price"),
+                item.get("extracted_price"),
+                item.get("display_price"),
+                item.get("price"),
+            )
+            price_str = _first_non_none(item.get("display_price"), item.get("price"))
+
+            before_tax_val = _first_numeric(
+                item.get("extracted_before_taxes_fees"),
+                item.get("extracted_price_before_taxes"),
+                item.get("before_taxes_fees"),
+                item.get("price_before_taxes"),
+            )
+            before_tax_str = _first_non_none(item.get("before_taxes_fees"), item.get("price_before_taxes"))
+
+            after_tax_val = _first_numeric(
+                item.get("extracted_after_taxes_fees"),
+                item.get("extracted_price_after_taxes"),
+                item.get("after_taxes_fees"),
+                item.get("price_after_taxes"),
+            )
+            after_tax_str = _first_non_none(item.get("after_taxes_fees"), item.get("price_after_taxes"))
 
             day_entry: dict[str, Any] = {
                 "date": item.get("date") or item.get("check_in_date") or "",
-                "price": item.get("price"),
+                "price": price_str,
                 "extracted_price": price_val,
-                "price_before_taxes": item.get("price_before_taxes"),
+                "price_before_taxes": before_tax_str,
                 "extracted_price_before_taxes": before_tax_val,
                 "available": item.get("available", price_val is not None),
             }
+            if after_tax_str is not None or after_tax_val is not None:
+                day_entry["price_after_taxes"] = after_tax_str
+                day_entry["extracted_price_after_taxes"] = after_tax_val
             days.append(day_entry)
             if isinstance(price_val, (int, float)) and not isinstance(price_val, bool):
                 priced_days.append((float(price_val), day_entry))
@@ -2115,19 +2341,115 @@ async def hotels_get_reviews(
     )
 
 
+def _strip_noisy_fields(node: Any) -> Any:
+    if isinstance(node, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _NOISY_SERPAPI_KEYS:
+                continue
+            if k == "thumbnail" and isinstance(v, str) and (len(v) > 150 or v.startswith("data:")):
+                continue
+            cleaned[k] = _strip_noisy_fields(v)
+        return cleaned
+    if isinstance(node, list):
+        return [_strip_noisy_fields(item) for item in node]
+    return node
+
+
 def _strip_serpapi_metadata(raw: dict[str, Any]) -> dict[str, Any]:
-    return {
+    top_filtered = {
         k: v for k, v in raw.items() if k not in {"search_metadata", "search_parameters", "serpapi_pagination_links"}
     }
+    stripped = _strip_noisy_fields(top_filtered)
+    return stripped if isinstance(stripped, dict) else {}
+
+
+def _md_table_cell(val: Any) -> str:
+    if val is None or val == "":
+        return "-"
+    return str(val).replace("|", "\\|").replace("\n", " ").strip() or "-"
+
+
+def _render_scholar_organic(results: list[Any]) -> list[str]:
+    lines: list[str] = ["## organic_results"]
+    idx = 0
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        idx += 1
+        title = str(item.get("title") or "").strip()
+        link = str(item.get("link") or "").strip()
+        title_md = f"[{title}]({link})" if title and link else (title or link or "Untitled")
+        pub_info = item.get("publication_info")
+        pub_summary = str(pub_info.get("summary") or "").strip() if isinstance(pub_info, dict) else ""
+        inline_links = item.get("inline_links")
+        cited_total: Any = None
+        if isinstance(inline_links, dict):
+            cited_obj = inline_links.get("cited_by")
+            if isinstance(cited_obj, dict):
+                cited_total = cited_obj.get("total")
+        snippet = str(item.get("snippet") or "").strip()
+        meta_parts: list[str] = []
+        if pub_summary:
+            meta_parts.append(pub_summary)
+        if cited_total is not None:
+            meta_parts.append(f"Cited by: {cited_total}")
+        header = f"{idx}. **{title_md}**"
+        if meta_parts:
+            header += f" — {' | '.join(meta_parts)}"
+        lines.append(header)
+        if snippet:
+            lines.append(f"   {snippet}")
+    lines.append("")
+    return lines
+
+
+def _render_travel_explore_table(section_name: str, rows: list[Any]) -> list[str]:
+    lines: list[str] = [
+        f"## {section_name}",
+        "| Destination | Country | Flight | Hotel | Airline | Stops | Dates |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        dest = row.get("name") or row.get("destination") or row.get("arrival_airport") or ""
+        country = row.get("country") or ""
+        f_price = row.get("flight_price") if row.get("flight_price") is not None else row.get("price")
+        h_price = row.get("hotel_price")
+        airline = row.get("airline") or row.get("airline_code") or ""
+        stops = row.get("number_of_stops") if row.get("number_of_stops") is not None else row.get("stops")
+        start_d = str(row.get("start_date") or row.get("outbound_date") or "").strip()
+        end_d = str(row.get("end_date") or row.get("return_date") or "").strip()
+        dates = f"{start_d}..{end_d}" if start_d and end_d else (start_d or end_d)
+        lines.append(
+            f"| {_md_table_cell(dest)} | {_md_table_cell(country)} | {_md_table_cell(f_price)} | {_md_table_cell(h_price)} | {_md_table_cell(airline)} | {_md_table_cell(stops)} | {_md_table_cell(dates)} |"
+        )
+    lines.append("")
+    return lines
 
 
 def _render_raw_markdown(engine: str, cleaned: dict[str, Any]) -> str:
     lines: list[str] = [f"# SerpApi `{engine}` Result", ""]
+    handled_keys: set[str] = set()
+
+    if engine == "google_scholar" and isinstance(cleaned.get("organic_results"), list):
+        lines.extend(_render_scholar_organic(cleaned["organic_results"]))
+        handled_keys.add("organic_results")
+    elif engine == "google_travel_explore":
+        for sec in ("destinations", "flights"):
+            sec_val = cleaned.get(sec)
+            if isinstance(sec_val, list) and sec_val:
+                lines.extend(_render_travel_explore_table(sec, sec_val))
+                handled_keys.add(sec)
+
     for key, val in cleaned.items():
+        if key in handled_keys:
+            continue
         if isinstance(val, (str, int, float, bool)) or val is None:
             lines.append(f"- **{key}**: {val}")
         else:
-            rendered = json.dumps(val, ensure_ascii=False, indent=2)
+            rendered = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
             lines.append(f"## {key}")
             lines.append("```json")
             lines.append(rendered)
