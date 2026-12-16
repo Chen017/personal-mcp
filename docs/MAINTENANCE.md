@@ -13,7 +13,10 @@ This guide documents repository layout, module ownership, architectural invarian
 │   ├── deploy.yml                  # Manual workflow_dispatch: runs ci.yml then deploys via SSH
 │   └── release.yml                 # SemVer tag/manual release: runs ci.yml, packages tar.gz/zip + SHA256SUMS
 ├── common/
+│   ├── mcp_runtime.py              # Shared Git SHA lookup, event-loop httpx client pool & stateless FastMCP app factory
 │   ├── utils.py                    # Ignored tree patterns, URL normalization/encoding, outline/quality helpers
+│   ├── firecrawl_pool.py           # Firecrawl sticky failover key pool, cooldown tracker & burst credit ledger
+│   ├── github_helpers.py           # Pure GitHub write guardrails, syntax pre-checks, patch matching & receipts
 │   ├── keenable.py                 # Keenable Search/Fetch HTTP client & non-blocking cooldown circuit breaker
 │   ├── web_router.py               # SSRF-safe dynamic remote PDF detector (redirect/HEAD/Range %PDF- probe)
 │   ├── telemetry.py                # Shared SQLite WAL store, CJK/ASCII token estimation, pruning & query APIs
@@ -40,6 +43,9 @@ This guide documents repository layout, module ownership, architectural invarian
 ├── tests/
 │   ├── test_bm25_recall.py              # Tool counts, annotations, BM25 recall, mock integration & HTTP smoke
 │   ├── test_firecrawl_key_pool.py       # Multi-key sticky failover, cooldowns, and job affinity
+│   ├── test_github_hardening.py         # GitHub syntax pre-checks, patch guards, rate limits & write safety
+│   ├── test_mcp_runtime.py              # Shared LoopClientPool, Git SHA lookup & stateless app lifecycle
+│   ├── test_notes_web_formatting.py     # Old-Reddit/table cleanup, collapsed-code hints & burst gap defaults
 │   ├── test_web_router.py               # Keenable primary routing, Firecrawl fallback, dynamic PDF probe & schema migration
 │   ├── test_reliability_and_ux_polish.py# Burst ledger, single-flight, quality guard, URL encoding & receipts
 │   ├── test_travel_serpapi.py           # Travel & SerpApi mock integration, validation, cache & single-flight
@@ -68,6 +74,9 @@ This guide documents repository layout, module ownership, architectural invarian
 | [servers/dashboard.py](../servers/dashboard.py) | Independent Starlette UI & API server (`:8103`); executes fresh-connection public MCP `tools/list` handshake probes and serves SQLite metrics/logs. |
 | [common/guard.py](../common/guard.py) | ASGI `MCPTelemetryMiddleware`: tees request/response streams without buffering breakage, unwraps BM25 `call_tool`, isolates `X-MCP-Probe-Token`. |
 | [common/telemetry.py](../common/telemetry.py) | SQLite WAL store (`events`), CJK/ASCII token heuristics, `1h`/`24h`/`7d`/`30d` series aggregation, `after_id`/`before_id` log pagination, retention pruning. |
+| [common/mcp_runtime.py](../common/mcp_runtime.py) | Shared Git short SHA cache, event-loop `httpx.AsyncClient` pool (`LoopClientPool`), and stateless FastMCP HTTP app factory (`create_mcp_http_app`). |
+| [common/firecrawl_pool.py](../common/firecrawl_pool.py) | Sticky Firecrawl API key failover pool, cooldown tracking, and burst credit usage ledger. |
+| [common/github_helpers.py](../common/github_helpers.py) | Pure GitHub syntax pre-checks, patch-miss diagnostics, overwrite guardrails, delete tree builders, and change receipts. |
 | [common/utils.py](../common/utils.py) | Shared text slicing, Markdown outline extraction, anti-bot quality warnings, URL normalization, and `httpx` error formatting. |
 
 ---

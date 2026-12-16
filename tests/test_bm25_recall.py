@@ -764,7 +764,7 @@ async def test_github_coding_workflow_features(monkeypatch: pytest.MonkeyPatch) 
     def gh_handler(request: httpx.Request) -> httpx.Response:
         nonlocal commit_counter
         if request.url.host == "pipelines.actions.githubusercontent.com":
-            assert "authorization" not in {k.lower() for k in request.headers.keys()}
+            assert "authorization" not in {k.lower() for k in request.headers}
             return httpx.Response(200, content=long_log.encode("utf-8"))
 
         body = json.loads(request.content.decode("utf-8")) if request.content else None
@@ -1380,40 +1380,42 @@ async def test_github_coding_workflow_features(monkeypatch: pytest.MonkeyPatch) 
 async def test_stateless_streamable_http_smoke() -> None:
     for server_mod, expected_count in ((notes_web, 9), (github_personal, 15)):
         app = server_mod.create_http_app()
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://testserver",
-            ) as http_client:
-                init_resp = await http_client.post(
-                    "/mcp",
-                    headers={"Accept": "application/json, text/event-stream"},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-03-26",
-                            "capabilities": {},
-                            "clientInfo": {"name": "pytest", "version": "1.0"},
-                        },
+            ) as http_client,
+        ):
+            init_resp = await http_client.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "pytest", "version": "1.0"},
                     },
-                )
-                assert init_resp.status_code == 200, init_resp.text
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
 
-                list_resp = await http_client.post(
-                    "/mcp",
-                    headers={"Accept": "application/json, text/event-stream"},
-                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                )
-                assert list_resp.status_code == 200, list_resp.text
-                body_text = list_resp.text
-                if list_resp.headers.get("content-type", "").startswith("text/event-stream"):
-                    data_lines = [line[6:] for line in body_text.splitlines() if line.startswith("data: ")]
-                    payload = json.loads(data_lines[-1])
-                else:
-                    payload = list_resp.json()
-                assert len(payload["result"]["tools"]) == expected_count
+            list_resp = await http_client.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert list_resp.status_code == 200, list_resp.text
+            body_text = list_resp.text
+            if list_resp.headers.get("content-type", "").startswith("text/event-stream"):
+                data_lines = [line[6:] for line in body_text.splitlines() if line.startswith("data: ")]
+                payload = json.loads(data_lines[-1])
+            else:
+                payload = list_resp.json()
+            assert len(payload["result"]["tools"]) == expected_count
 
 
 @pytest.mark.asyncio

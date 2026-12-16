@@ -741,7 +741,7 @@ async def test_keenable_fetch_url_mapping_out_of_order_and_partial() -> None:
     url_b = _u("example.com", "/beta")
 
     # 1) Out-of-order response binds each page to its exact URL (no cross-URL swap)
-    def ooo_handler(request: httpx.Request) -> httpx.Response:
+    def ooo_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
@@ -762,7 +762,7 @@ async def test_keenable_fetch_url_mapping_out_of_order_and_partial() -> None:
         assert res["items"][url_b]["markdown"] == "Beta body"
 
     # 2) Partial response (url_a omitted) must NOT bind url_b's content to url_a
-    def partial_handler(request: httpx.Request) -> httpx.Response:
+    def partial_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
@@ -795,7 +795,7 @@ async def test_web_batch_scrape_budget_and_unsupported_cache_cap(monkeypatch: py
     assert len(notes_web._firecrawl_unsupported_domains_cache) == notes_web._FIRECRAWL_UNSUPPORTED_MAX_ENTRIES
     notes_web._firecrawl_unsupported_domains_cache.clear()
 
-    async def slow_fc_scrape(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], int | None]:
+    async def slow_fc_scrape(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], int | None]:
         await asyncio.sleep(5.0)
         return {"markdown": "too late"}, 0
 
