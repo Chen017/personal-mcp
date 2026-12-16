@@ -313,6 +313,26 @@ class TelemetryStore:
                 self.prune()
             return event_id
 
+    def get_keenable_routing_stats(self) -> dict[str, int]:
+        """Return persistent Keenable search/scrape hit counts aggregated from SQLite events."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN tool_name = 'web_search' THEN 1 ELSE 0 END) AS search_hits,
+                    SUM(CASE WHEN tool_name IN ('web_scrape', 'web_batch_scrape') THEN 1 ELSE 0 END) AS fetch_hits
+                FROM events
+                WHERE rpc_method = 'tools/call'
+                  AND status IN ('ok', 'alert')
+                  AND cache_hit = 0
+                  AND provider IN ('keenable', 'mixed')
+                """
+            ).fetchone()
+        return {
+            "keenable_search_hits": int(row["search_hits"] or 0) if row else 0,
+            "keenable_fetch_hits": int(row["fetch_hits"] or 0) if row else 0,
+        }
+
     def get_overview(self, range_key: str = "24h", service: str = "all", now: float | None = None) -> dict[str, Any]:
         if range_key not in _RANGE_CONFIG:
             range_key = "24h"

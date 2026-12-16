@@ -428,11 +428,16 @@ async def api_probes(request: Request) -> JSONResponse:
     refresh_quota = request.query_params.get("refresh", "") in {"1", "true", "yes"} or (
         request.query_params.get("refresh_quota", "") in {"1", "true", "yes"}
     )
-    probe_data = await _collect_probes(request, refresh_quota=refresh_quota)
+    store = get_telemetry_store()
+    probe_data, keenable_routing = await asyncio.gather(
+        _collect_probes(request, refresh_quota=refresh_quota),
+        asyncio.to_thread(store.get_keenable_routing_stats),
+    )
     return JSONResponse(
         {
             "ok": True,
             "host": request.headers.get("host", "localhost"),
+            "keenable_routing": keenable_routing,
             **probe_data,
         }
     )
@@ -446,25 +451,31 @@ async def api_overview(request: Request) -> JSONResponse:
 
     store = get_telemetry_store()
     if include_probes:
-        overview, probe_data = await asyncio.gather(
+        overview, probe_data, keenable_routing = await asyncio.gather(
             asyncio.to_thread(store.get_overview, range_key=range_key, service=service),
             _collect_probes(request, refresh_quota=refresh_quota),
+            asyncio.to_thread(store.get_keenable_routing_stats),
         )
         return JSONResponse(
             {
                 "ok": True,
                 "host": request.headers.get("host", "localhost"),
                 "overview": overview,
+                "keenable_routing": keenable_routing,
                 **probe_data,
             }
         )
 
-    overview = await asyncio.to_thread(store.get_overview, range_key=range_key, service=service)
+    overview, keenable_routing = await asyncio.gather(
+        asyncio.to_thread(store.get_overview, range_key=range_key, service=service),
+        asyncio.to_thread(store.get_keenable_routing_stats),
+    )
     return JSONResponse(
         {
             "ok": True,
             "host": request.headers.get("host", "localhost"),
             "overview": overview,
+            "keenable_routing": keenable_routing,
         }
     )
 
@@ -1499,7 +1510,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const data = await res.json();
         if (mySeq !== reqSeq.overview) return;
         if (data.host) state.hostLabel = data.host;
-        if (data.probes) renderProbes(data);
+        if (data.probes) {
+          renderProbes(data);
+        } else if (data.keenable_routing && state.probeData?.probes?.notes_web?.online) {
+          const kbHitsEl = document.getElementById('keenableRoutingHits');
+          if (kbHitsEl) {
+            const kr = data.keenable_routing;
+            kbHitsEl.textContent = `search ${Number(kr.keenable_search_hits || 0)} · scrape ${Number(kr.keenable_fetch_hits || 0)}`;
+          }
+        }
         renderOverview(data);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
@@ -1637,7 +1656,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             kbLbl = esc(kb.status || '降级');
           }
         }
-        const rs = nd.routing_stats || {};
+        const rs = data.keenable_routing || nd.routing_stats || {};
         const kbSearchHits = Number(rs.keenable_search_hits || 0);
         const kbFetchHits = Number(rs.keenable_fetch_hits || 0);
         const kbSub = notes.online
@@ -1649,7 +1668,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span style="font-weight:600;">Keenable 主路由</span>
               <span class="badge ${kbBadge}">${kbLbl}</span>
             </div>
-            <span class="muted num">${esc(kbSub)}</span>
+            <span id="keenableRoutingHits" class="muted num" title="基于 SQLite 持久化统计（跨重启保留）">${esc(kbSub)}</span>
           </div>
         `;
       }

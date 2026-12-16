@@ -984,3 +984,76 @@ def test_telemetry_store_travel_domain_aggregation(isolated_telemetry: Path) -> 
     assert len(logs) == 4
     assert {item["domain"] for item in logs} == {"travel"}
     store.close()
+
+
+def test_keenable_routing_stats_persist_across_store_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "telemetry_keenable_persist.db"
+    now = time.time()
+
+    store = TelemetryStore(db_path)
+    store.record_event(
+        ts=now - 120,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_search",
+        status="ok",
+        provider="keenable",
+        cache_hit=False,
+    )
+    store.record_event(
+        ts=now - 90,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_scrape",
+        status="ok",
+        provider="keenable",
+        cache_hit=False,
+    )
+    store.record_event(
+        ts=now - 60,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_batch_scrape",
+        status="ok",
+        provider="mixed",
+        cache_hit=False,
+    )
+    # Should NOT count: cache hit, firecrawl-only provider, or error status
+    store.record_event(
+        ts=now - 50,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_scrape",
+        status="ok",
+        provider="keenable",
+        cache_hit=True,
+    )
+    store.record_event(
+        ts=now - 40,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_scrape",
+        status="ok",
+        provider="firecrawl",
+        cache_hit=False,
+    )
+    store.record_event(
+        ts=now - 30,
+        service="notes_web",
+        rpc_method="tools/call",
+        tool_name="web_search",
+        status="error",
+        provider="keenable",
+        cache_hit=False,
+    )
+    store.close()
+
+    # Reopen from disk to simulate container restart / redeployment
+    reopened = TelemetryStore(db_path)
+    stats = reopened.get_keenable_routing_stats()
+    reopened.close()
+
+    assert stats == {
+        "keenable_search_hits": 1,
+        "keenable_fetch_hits": 2,
+    }
