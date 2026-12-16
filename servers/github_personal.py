@@ -1624,7 +1624,9 @@ async def gh_patch_files(
             final_text = new_work.replace("\n", "\r\n") if st["restore_crlf"] else new_work
             orig_lines_lf = st["orig_text"].replace("\r\n", "\n").splitlines()
             new_lines_lf = new_work.replace("\r\n", "\n").splitlines()
-            rename_results.append((src_path, dest_path, final_text, st["mode"], applied_cnt, orig_lines_lf, new_lines_lf))
+            rename_results.append(
+                (src_path, dest_path, final_text, st["mode"], applied_cnt, orig_lines_lf, new_lines_lf)
+            )
 
         if patch_errors:
             first_err = patch_errors[0]
