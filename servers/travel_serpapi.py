@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
@@ -620,7 +620,7 @@ def _is_upstream_serpapi_cached(payload: dict[str, Any], req_started_utc: float)
         cleaned = created_raw.strip()
         for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%dT%H:%M:%SZ"):
             try:
-                dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+                dt = datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
                 if (req_started_utc - dt.timestamp()) > 10.0:
                     return True
                 break
