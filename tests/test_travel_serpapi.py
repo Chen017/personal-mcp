@@ -314,7 +314,8 @@ async def test_flights_search_return_and_booking_options() -> None:
         assert res4["gl"] == "us"
         q3 = captured_queries[3]
         assert "selected_flights_json" in q3
-        assert "LY 76" in q3["selected_flights_json"]
+        assert "LY76" in q3["selected_flights_json"]
+        assert "LY 76" not in q3["selected_flights_json"]
         assert q3["departure_id"] == "HKG"
         assert q3["arrival_id"] == "TLV"
         assert q3["outbound_date"] == "2027-02-15"
@@ -1837,3 +1838,99 @@ async def test_serpapi_raw_search_metadata_stripping_and_compact_markdown() -> N
         assert long_thumb not in ev_md["content"]
         assert "serpapi_link" not in ev_md["content"]
         assert '{"title":"Math Colloquium","thumbnail":"https://img.example/ok.jpg"}' in ev_md["content"]
+
+
+@pytest.mark.asyncio
+async def test_selected_flights_normalization_token_strip_and_md_pagination() -> None:
+    captured_queries: list[dict[str, str]] = []
+
+    class _AuditFixTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured_queries.append(qs)
+            engine = qs.get("engine")
+            if engine == "google_flights":
+                return httpx.Response(
+                    200,
+                    json={
+                        "selected_flights": [
+                            {
+                                "flights": [
+                                    {
+                                        "departure_airport": {"id": "CAN", "time": "2027-05-01 09:00"},
+                                        "arrival_airport": {"id": "HND", "time": "2027-05-01 14:00"},
+                                        "airline": "China Southern",
+                                        "flight_number": "CZ 385",
+                                        "duration": 240,
+                                    }
+                                ],
+                                "total_duration": 240,
+                                "booking_token": "RAW_LONG_BOOKING_TOKEN_SHOULD_BE_STRIPPED",
+                                "departure_token": "RAW_LONG_DEPARTURE_TOKEN_SHOULD_BE_STRIPPED",
+                            }
+                        ],
+                        "booking_options": [
+                            {"together": {"book_with": "China Southern", "airline": True, "price": 1800}}
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "organic_results": [
+                        {
+                            "title": "FastMCP Paper",
+                            "link": "https://example.org/fastmcp",
+                            "snippet": "Compact markdown test.",
+                        }
+                    ],
+                    "pagination": {"current": 1, "next": "https://scholar.google.com/scholar?start=10"},
+                    "serpapi_pagination": {
+                        "current": 1,
+                        "next": "https://serpapi.com/search.json?engine=google_scholar&start=10",
+                        "other_pages": {"2": "https://serpapi.com/search.json?engine=google_scholar&start=10"},
+                    },
+                },
+            )
+
+    travel_serpapi.set_test_transport(_AuditFixTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        res_book = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "selected_flights": [
+                        {"departure_id": "CAN", "arrival_id": "HND", "date": "2027-05-01", "flight_number": "cz 385"}
+                    ]
+                },
+            )
+        )
+        assert '"flight_number":"CZ385"' in captured_queries[0]["selected_flights_json"]
+        assert "cz 385" not in captured_queries[0]["selected_flights_json"]
+        assert "booking_token" not in res_book["selected_flights"][0]
+        assert "departure_token" not in res_book["selected_flights"][0]
+
+        res_md = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_scholar", "params": {"q": "fastmcp"}, "output": "md"},
+                },
+            )
+        )
+        assert "FastMCP Paper" in res_md["content"]
+        assert "serpapi_pagination" not in res_md["content"]
+        assert "## pagination" not in res_md["content"]
+        assert "serpapi.com/search.json" not in res_md["content"]
+
+        res_json = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "serpapi_raw_search",
+                    "arguments": {"engine": "google_scholar", "params": {"q": "fastmcp"}, "output": "json"},
+                },
+            )
+        )
+        assert "serpapi_pagination" not in res_json["data"]

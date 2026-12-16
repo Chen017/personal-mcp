@@ -2741,9 +2741,9 @@ async def web_map(
 @mcp.tool(annotations={"title": "Batch Scrape Multiple URLs (Smart Router)", **READ_ONLY_ANNOTATIONS})
 async def web_batch_scrape(
     urls: Annotated[
-        list[str] | None,
+        list[str],
         Field(description="List of HTTP/HTTPS URLs to scrape in parallel via the smart router."),
-    ] = None,
+    ],
     only_main_content: Annotated[
         bool,
         Field(description="Extract only main content per webpage (default True)."),

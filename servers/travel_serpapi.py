@@ -1517,7 +1517,7 @@ async def flights_get_booking_options(
     selected_flights: Annotated[
         list[dict[str, Any]] | None,
         Field(
-            description="Alternative to booking_token: list of flight leg dicts with keys {'departure_id': 'HKG', 'arrival_id': 'TLV', 'date': '2027-02-15', 'flight_number': 'LY 76'}. Mutually exclusive with booking_token."
+            description="Alternative to booking_token: list of flight leg dicts with keys {'departure_id': 'HKG', 'arrival_id': 'TLV', 'date': '2027-02-15', 'flight_number': 'LY76'} (spaces in flight_number are auto-stripped). Mutually exclusive with booking_token."
         ),
     ] = None,
     origin: Annotated[
@@ -1652,7 +1652,10 @@ async def flights_get_booking_options(
     if has_tok:
         params["booking_token"] = real_tok
     else:
-        sel_payload = selected_flights if isinstance(selected_flights, dict) else {"outbound": selected_flights}
+        if isinstance(selected_flights, dict):
+            sel_payload: dict[str, Any] = {k: _normalize_selected_flight_legs(v) for k, v in selected_flights.items()}
+        else:
+            sel_payload = {"outbound": _normalize_selected_flight_legs(selected_flights)}
         params["selected_flights_json"] = json.dumps(sel_payload, ensure_ascii=False, separators=(",", ":"))
 
     started_at = time.monotonic()
@@ -1710,7 +1713,13 @@ async def flights_get_booking_options(
 
     val_selected = raw.get("selected_flights")
     raw_selected: list[Any] = val_selected if isinstance(val_selected, list) else []
-    slim_selected = [_slim_itinerary(it) for it in raw_selected if isinstance(it, dict)]
+    slim_selected: list[dict[str, Any]] = []
+    for it in raw_selected:
+        if isinstance(it, dict):
+            slim_it = _slim_itinerary(it)
+            slim_it.pop("booking_token", None)
+            slim_it.pop("departure_token", None)
+            slim_selected.append(slim_it)
 
     resp_payload: dict[str, Any] = {
         "cached": cached,
@@ -2379,10 +2388,25 @@ def _strip_noisy_fields(node: Any) -> Any:
     return node
 
 
+def _normalize_selected_flight_legs(legs: Any) -> Any:
+    if not isinstance(legs, list):
+        return legs
+    normalized: list[Any] = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            normalized.append(leg)
+            continue
+        leg_copy = dict(leg)
+        fn = leg_copy.get("flight_number")
+        if isinstance(fn, str) and fn.strip():
+            leg_copy["flight_number"] = "".join(fn.split()).upper()
+        normalized.append(leg_copy)
+    return normalized
+
+
 def _strip_serpapi_metadata(raw: dict[str, Any]) -> dict[str, Any]:
-    top_filtered = {
-        k: v for k, v in raw.items() if k not in {"search_metadata", "search_parameters", "serpapi_pagination_links"}
-    }
+    excluded = {"search_metadata", "search_parameters", "serpapi_pagination", "serpapi_pagination_links"}
+    top_filtered = {k: v for k, v in raw.items() if k not in excluded}
     stripped = _strip_noisy_fields(top_filtered)
     return stripped if isinstance(stripped, dict) else {}
 
@@ -2454,7 +2478,7 @@ def _render_travel_explore_table(section_name: str, rows: list[Any]) -> list[str
 
 def _render_raw_markdown(engine: str, cleaned: dict[str, Any]) -> str:
     lines: list[str] = [f"# SerpApi `{engine}` Result", ""]
-    handled_keys: set[str] = set()
+    handled_keys: set[str] = {"pagination", "serpapi_pagination"}
 
     if engine == "google_scholar" and isinstance(cleaned.get("organic_results"), list):
         lines.extend(_render_scholar_organic(cleaned["organic_results"]))
