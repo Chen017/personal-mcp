@@ -44,7 +44,15 @@ from common.utils import (
     truncate_text,
     validate_http_url,
 )
-from common.web_router import probe_remote_pdf, url_looks_like_pdf, url_may_be_dynamic_pdf
+from common.web_router import (
+    DEFAULT_FIRECRAWL_EXCLUDE_TAGS,
+    is_firecrawl_unsupported_error,
+    normalize_domain_key,
+    probe_remote_pdf,
+    rewrite_alternate_scrape_url,
+    url_looks_like_pdf,
+    url_may_be_dynamic_pdf,
+)
 
 load_dotenv()
 
@@ -74,11 +82,11 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
    - `web_scrape`: Unified webpage & remote PDF reader. Automatically detects PDFs (including dynamic download links) and routes them to Firecrawl PDF parsing (`pdf_mode`), while regular webpages try Keenable Fetch first (0 Firecrawl credits) and automatically escalate to Firecrawl `/scrape` on JS shells, anti-bot walls, or `wait_for_ms` / `force_firecrawl=True`. Full Markdown is cached locally (~30 min TTL) for zero-credit `offset` pagination, `outline` inspection, and `find_keyword` jumping. If `web_scrape` returns `quality_warning`, retry once with `wait_for_ms=3000` (or `pdf_mode="ocr"` for scanned PDFs) or report the anti-bot/login wall honestly.
    - `web_map`: Enumerates sub-page and nested PDF URLs on any website via Firecrawl `/map` before selectively calling `web_scrape` or `web_batch_scrape`.
    - `web_batch_scrape`: Scrapes multiple URLs through the same smart cache -> Keenable -> Firecrawl escalation pipeline (always confirm with the user before passing `confirm_large=True`).
-   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from zero-credit Keenable routing (`keenable_calls`, `keenable_breakdown`). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable when `keenable_calls > 0`.
+   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from Keenable call counts (`keenable_calls`, `keenable_breakdown`, no credit count). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable call counts (`Keenable: <keenable_breakdown>`) when `keenable_calls > 0`.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
-- Web: batch URL scraping (`web_batch_scrape`) and multi-backend credit/health diagnostics (`web_check_credit_usage`).
+- Web: multi-backend credit/health diagnostics (`web_check_credit_usage`).
 """.strip()
 
 
@@ -88,6 +96,7 @@ PINNED_TOOLS = [
     "notes_list_shares",
     "web_search",
     "web_scrape",
+    "web_batch_scrape",
     "web_map",
 ]
 
@@ -129,11 +138,14 @@ _routing_stats: dict[str, int] = {
     "keenable_fetch_hits": 0,
     "firecrawl_escalations": 0,
     "pdf_firecrawl_calls": 0,
-    "estimated_credits_saved_by_routing": 0,
 }
 _in_flight_requests: dict[tuple[str, str, str], asyncio.Task[tuple[dict[str, Any], int | None]]] = {}
 _cached_git_sha: str | None = None
 _fc_quota_cache: tuple[float, dict[str, Any]] | None = None
+_FIRECRAWL_UNSUPPORTED_TTL_SECONDS = 3600.0
+_FIRECRAWL_UNSUPPORTED_MAX_ENTRIES = 512
+_BATCH_TOTAL_BUDGET_SECONDS = 48.0
+_firecrawl_unsupported_domains_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
 def _get_git_short_sha() -> str:
@@ -190,6 +202,62 @@ def _firecrawl_allow_private_urls() -> bool:
         "yes",
         "on",
     }
+
+
+def _firecrawl_unsupported_domains_env() -> tuple[str, ...]:
+    raw = os.getenv("FIRECRAWL_UNSUPPORTED_DOMAINS", "")
+    if not raw.strip():
+        return ()
+    domains: list[str] = []
+    for token in re.split(r"[\s,;]+", raw):
+        cleaned = token.strip().lstrip(".").lower()
+        if cleaned and cleaned not in domains:
+            domains.append(cleaned)
+    return tuple(domains)
+
+
+def _check_firecrawl_unsupported(url: str, now: float | None = None) -> str:
+    domain = normalize_domain_key(url)
+    if not domain:
+        return ""
+    for configured in _firecrawl_unsupported_domains_env():
+        if domain == configured or domain.endswith(f".{configured}"):
+            return f"Domain '{domain}' is listed in FIRECRAWL_UNSUPPORTED_DOMAINS."
+    cached = _firecrawl_unsupported_domains_cache.get(domain)
+    if cached is None:
+        return ""
+    expires_at, reason = cached
+    ts = time.monotonic() if now is None else now
+    if ts >= expires_at:
+        _firecrawl_unsupported_domains_cache.pop(domain, None)
+        return ""
+    return reason
+
+
+def _remember_firecrawl_unsupported(url: str, reason: str, now: float | None = None) -> None:
+    domain = normalize_domain_key(url)
+    if not domain:
+        return
+    ts = time.monotonic() if now is None else now
+    _firecrawl_unsupported_domains_cache[domain] = (
+        ts + _FIRECRAWL_UNSUPPORTED_TTL_SECONDS,
+        reason.strip()[:220] or f"Firecrawl does not support domain '{domain}'.",
+    )
+    _firecrawl_unsupported_domains_cache.move_to_end(domain)
+    while len(_firecrawl_unsupported_domains_cache) > _FIRECRAWL_UNSUPPORTED_MAX_ENTRIES:
+        _firecrawl_unsupported_domains_cache.popitem(last=False)
+
+
+def _clean_tag_list(tags: list[str] | None) -> list[str]:
+    if not tags:
+        return []
+    cleaned: list[str] = []
+    for item in tags:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and val not in cleaned:
+                cleaned.append(val)
+    return cleaned
 
 
 def _parse_firecrawl_api_keys() -> list[str]:
@@ -597,49 +665,46 @@ class _FirecrawlBurstLedger:
             self._entries.append(entry)
 
         total: int | float = 0
-        total_saved_by_routing: int | float = 0
         has_estimated = False
         has_pending_or_unknown = False
         buckets: OrderedDict[str, list[Any]] = OrderedDict()
         keenable_buckets: OrderedDict[str, int] = OrderedDict()
         keenable_calls = 0
+        burst_cached_calls = 0
+        burst_error_calls = 0
+        burst_unbilled_calls = 0
 
         for e in self._entries:
             if e.precision == "estimated":
                 has_estimated = True
             if e.precision in {"pending", "unknown"}:
                 has_pending_or_unknown = True
-            if not e.cached and not e.is_error and isinstance(e.routing_credits_saved, (int, float)):
-                total_saved_by_routing += e.routing_credits_saved
 
             if e.precision == "routed_zero":
                 keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
                 keenable_calls += 1
                 continue
-            if e.provider == "mixed" and not e.cached and not e.is_error and e.routing_credits_saved > 0:
+            if e.provider == "mixed" and not e.cached and not e.is_error:
                 keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
                 keenable_calls += 1
 
             if e.cached:
-                label = f"{e.tool} [cached]"
-                known = True
-                amt: int | float = 0
-            elif e.is_error:
-                label = f"{e.tool} [error/unbilled]"
-                known = True
-                amt = 0
-            elif e.precision == "pending":
+                burst_cached_calls += 1
+                continue
+            if e.is_error:
+                burst_error_calls += 1
+                continue
+
+            amt: int | float = 0
+            if e.precision == "pending":
                 label = f"{e.tool} [pending]"
                 known = False
-                amt = 0
             elif e.precision == "unknown":
                 label = f"{e.tool} [unknown]"
                 known = False
-                amt = 0
             elif e.credits_used == 0:
-                label = f"{e.tool} [0/unbilled]"
-                known = True
-                amt = 0
+                burst_unbilled_calls += 1
+                continue
             else:
                 label = e.tool
                 known = e.credits_used is not None
@@ -666,8 +731,6 @@ class _FirecrawlBurstLedger:
 
         if isinstance(total, float) and total.is_integer():
             total = int(total)
-        if isinstance(total_saved_by_routing, float) and total_saved_by_routing.is_integer():
-            total_saved_by_routing = int(total_saved_by_routing)
 
         summary: dict[str, Any] = {
             "burst_seq": self._seq,
@@ -677,12 +740,16 @@ class _FirecrawlBurstLedger:
             "burst_breakdown": " + ".join(parts),
             "today_credits_used": self.get_today_credits(),
         }
+        if burst_cached_calls > 0:
+            summary["burst_cached_calls"] = burst_cached_calls
+        if burst_error_calls > 0:
+            summary["burst_error_calls"] = burst_error_calls
+        if burst_unbilled_calls > 0:
+            summary["burst_unbilled_calls"] = burst_unbilled_calls
         if keenable_calls > 0:
             keenable_parts = [f"{t} ×{cnt}" if cnt > 1 else f"{t}: 1" for t, cnt in keenable_buckets.items()]
             summary["keenable_calls"] = keenable_calls
             summary["keenable_breakdown"] = ", ".join(keenable_parts)
-        if total_saved_by_routing > 0:
-            summary["burst_credits_saved_by_routing"] = total_saved_by_routing
         if self._notices:
             summary["notices"] = list(self._notices)
         return summary
@@ -703,6 +770,7 @@ def clear_web_cache() -> None:
         if not fut.done():
             fut.cancel()
     _in_flight_requests.clear()
+    _firecrawl_unsupported_domains_cache.clear()
 
 
 def reset_firecrawl_key_pool() -> None:
@@ -712,6 +780,7 @@ def reset_firecrawl_key_pool() -> None:
     _firecrawl_pool.reset()
     _firecrawl_burst_ledger.reset()
     keenable_state.reset()
+    _firecrawl_unsupported_domains_cache.clear()
 
 
 def set_test_transports(
@@ -735,10 +804,16 @@ def _is_test_transport_mode() -> bool:
     return any(t is not None for t in _test_transports.values()) or ("PYTEST_CURRENT_TEST" in os.environ)
 
 
-def _can_use_keenable() -> bool:
+def _can_use_keenable(kind: Literal["search", "fetch"] | None = None) -> bool:
     if _is_test_transport_mode() and _test_transports["keenable"] is None:
         return False
-    return keenable_state.is_available()
+    return keenable_state.is_available(kind)
+
+
+def _keenable_skip_reason(kind: Literal["search", "fetch"]) -> str:
+    if _is_test_transport_mode() and _test_transports["keenable"] is None:
+        return ""
+    return keenable_state.skip_reason(kind)
 
 
 def _can_use_probe() -> bool:
@@ -1474,7 +1549,7 @@ async def notes_get_document_outline(
     return await _call_siyuan_notes("get_document_outline", args)
 
 
-# ==================== 2. Multi-Backend Web Router Tools (5 total: 3 pinned + 2 hidden) ====================
+# ==================== 2. Multi-Backend Web Router Tools (5 total: 4 pinned + 1 hidden) ====================
 
 
 def _normalize_search_results(raw_data: Any) -> list[dict[str, str]]:
@@ -1527,16 +1602,14 @@ async def _run_web_search_backend(
 ) -> tuple[dict[str, Any], int | None]:
     fallback_from = ""
     fallback_reason = ""
+    keenable_skip_reason = ""
 
-    if provider == "keenable" and not _can_use_keenable():
-        snap = keenable_state.snapshot()
-        err_msg = (
-            "Keenable Search is disabled or in cooldown "
-            f"(status={snap.get('status')}, last_error={snap.get('last_error') or 'unavailable'})."
-        )
+    if provider == "keenable" and not _can_use_keenable("search"):
+        skip_detail = _keenable_skip_reason("search") or "unavailable"
+        err_msg = f"Keenable Search is disabled or in cooldown ({skip_detail})."
         return {"isError": True, "error": err_msg, "provider": "keenable"}, None
 
-    if provider in {"auto", "keenable"} and _can_use_keenable():
+    if provider in {"auto", "keenable"} and _can_use_keenable("search"):
         k_client = _get_keenable_client()
         k_res = await keenable_search(
             k_client,
@@ -1548,14 +1621,13 @@ async def _run_web_search_backend(
         if k_res.get("ok"):
             k_results = k_res.get("results") or []
             _routing_stats["keenable_search_hits"] += 1
-            _routing_stats["estimated_credits_saved_by_routing"] += 2
             response_body: dict[str, Any] = {
                 "query": clean_query,
                 "limit": clamped_limit,
                 "provider": "keenable",
                 "count": len(k_results),
                 "credits_note": (
-                    "Served via Keenable Search (0 Firecrawl credits; saved ~2 Firecrawl credits). "
+                    "Served via Keenable Search. "
                     "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
                 ),
                 "results": k_results,
@@ -1565,8 +1637,8 @@ async def _run_web_search_backend(
                 "provider": "keenable",
                 "credits_used": 0,
                 "precision": "routed_zero",
-                "routing_credits_saved": 2,
-                "detail": "Keenable Search (0 Firecrawl credits; saved ~2 credits).",
+                "routing_credits_saved": 0,
+                "detail": "Keenable Search.",
                 "fetch_remaining": False,
             }, None
 
@@ -1577,6 +1649,11 @@ async def _run_web_search_backend(
         _routing_stats["firecrawl_escalations"] += 1
         fallback_from = "keenable"
         fallback_reason = k_err
+    elif provider == "auto":
+        skip_reason = _keenable_skip_reason("search")
+        if skip_reason and skip_reason != "disabled":
+            keenable_state.note_cooldown_skip()
+            keenable_skip_reason = skip_reason
 
     payload: dict[str, Any] = {"query": clean_query, "limit": clamped_limit}
     if tbs:
@@ -1586,7 +1663,13 @@ async def _run_web_search_backend(
 
     res, slot_idx = await _fc_request_with_slot("POST", "/search", json=payload)
     if res.get("isError"):
-        return {**res, "provider": "firecrawl"}, slot_idx
+        err_out: dict[str, Any] = {**res, "provider": "firecrawl"}
+        if fallback_from:
+            err_out["fallback_from"] = fallback_from
+            err_out["fallback_reason"] = fallback_reason
+        if keenable_skip_reason:
+            err_out["keenable_skip_reason"] = keenable_skip_reason
+        return err_out, slot_idx
 
     results = _normalize_search_results(res.get("data"))
     fc_body: dict[str, Any] = {
@@ -1603,6 +1686,8 @@ async def _run_web_search_backend(
     if fallback_from:
         fc_body["fallback_from"] = fallback_from
         fc_body["fallback_reason"] = fallback_reason
+    if keenable_skip_reason:
+        fc_body["keenable_skip_reason"] = keenable_skip_reason
 
     exact = _extract_fc_credits(res)
     if exact is not None:
@@ -1788,7 +1873,11 @@ async def _run_firecrawl_pdf_scrape(
     }
     res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=payload)
     if res.get("isError"):
-        return {**res, "provider": "firecrawl", "content_type": "pdf"}, slot_idx
+        err_out: dict[str, Any] = {**res, "provider": "firecrawl", "content_type": "pdf"}
+        if escalated_from:
+            err_out["escalated_from"] = escalated_from
+            err_out["escalation_reason"] = escalation_reason
+        return err_out, slot_idx
 
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
@@ -1829,6 +1918,36 @@ async def _run_firecrawl_pdf_scrape(
     }, slot_idx
 
 
+def _extract_keenable_ok_result(
+    clean_url: str,
+    item: dict[str, Any],
+    *,
+    rewritten_url: str = "",
+) -> dict[str, Any]:
+    _routing_stats["keenable_fetch_hits"] += 1
+    raw_meta: dict[str, Any] = {"sourceURL": clean_url}
+    if item.get("title"):
+        raw_meta["title"] = item["title"]
+    if item.get("author") is not None:
+        raw_meta["author"] = item["author"]
+    result: dict[str, Any] = {
+        "markdown": str(item.get("markdown") or ""),
+        "metadata": _slim_metadata(raw_meta),
+        "provider": "keenable",
+        "content_type": "webpage",
+        "quality_warning": None,
+        "credits_used": 0,
+        "precision": "routed_zero",
+        "detail": "Keenable Fetch.",
+        "routing_credits_saved": 0,
+        "escalated_from": "",
+        "escalation_reason": "",
+    }
+    if rewritten_url:
+        result["rewritten_url"] = rewritten_url
+    return result
+
+
 async def _fetch_or_scrape_single(
     clean_url: str,
     *,
@@ -1836,11 +1955,23 @@ async def _fetch_or_scrape_single(
     wait_for_ms: int = 0,
     pdf_mode: Literal["auto", "fast", "ocr"] = "auto",
     force_firecrawl: bool = False,
+    skip_keenable: bool = False,
+    exclude_tags: list[str] | None = None,
+    include_tags: list[str] | None = None,
+    escalated_from: str = "",
+    escalation_reason: str = "",
+    keenable_skip_reason: str = "",
 ) -> tuple[dict[str, Any], int | None]:
     is_pdf = (pdf_mode != "auto") or url_looks_like_pdf(clean_url)
     pdf_detect_reason = "pdf_mode" if pdf_mode != "auto" else ("url_suffix" if is_pdf else "")
 
-    if not is_pdf and not force_firecrawl and url_may_be_dynamic_pdf(clean_url) and _can_use_probe():
+    if (
+        not is_pdf
+        and not force_firecrawl
+        and not skip_keenable
+        and url_may_be_dynamic_pdf(clean_url)
+        and _can_use_probe()
+    ):
         probe_res = await probe_remote_pdf(
             clean_url,
             client=_get_probe_client(),
@@ -1856,80 +1987,129 @@ async def _fetch_or_scrape_single(
         return await _run_firecrawl_pdf_scrape(
             clean_url,
             pdf_mode=pdf_mode,
+            escalated_from=escalated_from,
+            escalation_reason=escalation_reason,
             pdf_detect_reason=pdf_detect_reason,
         )
 
-    escalated_from = ""
-    escalation_reason = ""
-    if not force_firecrawl and wait_for_ms <= 0 and only_main_content and _can_use_keenable():
-        k_client = _get_keenable_client()
-        k_res = await keenable_fetch(k_client, urls=[clean_url], api_key=keenable_api_key())
-        if k_res.get("ok"):
-            items = k_res.get("items") or {}
-            item = items.get(clean_url)
-            if item is None and len(items) == 1:
-                item = next(iter(items.values()))
-            if isinstance(item, dict):
-                item_err = str(item.get("error") or "").strip()
-                item_md = str(item.get("markdown") or "")
-                if item_md.lstrip().startswith("%PDF-") or (
-                    item_err and ("application/pdf" in item_err.lower() or "pdf" in item_err.lower())
-                ):
-                    keenable_state.note_fallback()
-                    _routing_stats["firecrawl_escalations"] += 1
-                    return await _run_firecrawl_pdf_scrape(
-                        clean_url,
-                        pdf_mode=pdf_mode,
-                        escalated_from="keenable",
-                        escalation_reason=item_err or "PDF content detected during fetch",
-                        pdf_detect_reason="keenable_fetch",
-                    )
-                if not item_err:
-                    qw = detect_low_quality_scrape(item_md)
-                    if qw is None:
-                        _routing_stats["keenable_fetch_hits"] += 1
-                        _routing_stats["estimated_credits_saved_by_routing"] += 1
-                        raw_meta: dict[str, Any] = {"sourceURL": clean_url}
-                        if item.get("title"):
-                            raw_meta["title"] = item["title"]
-                        if item.get("author") is not None:
-                            raw_meta["author"] = item["author"]
-                        return {
-                            "markdown": item_md,
-                            "metadata": _slim_metadata(raw_meta),
-                            "provider": "keenable",
-                            "content_type": "webpage",
-                            "quality_warning": None,
-                            "credits_used": 0,
-                            "precision": "routed_zero",
-                            "detail": "Keenable Fetch (0 Firecrawl credits; saved ~1 credit).",
-                            "routing_credits_saved": 1,
-                            "escalated_from": "",
-                            "escalation_reason": "",
-                        }, None
-                    escalation_reason = qw
-                else:
-                    escalation_reason = item_err
-            else:
-                escalation_reason = "Keenable fetch returned no item"
-        else:
-            escalation_reason = str(k_res.get("error") or "Keenable fetch failed")
+    cleaned_exclude = _clean_tag_list(exclude_tags)
+    cleaned_include = _clean_tag_list(include_tags)
+    eligible_for_keenable = (
+        not force_firecrawl
+        and not skip_keenable
+        and wait_for_ms <= 0
+        and only_main_content
+        and not cleaned_exclude
+        and not cleaned_include
+    )
 
-        keenable_state.note_fallback()
-        _routing_stats["firecrawl_escalations"] += 1
-        escalated_from = "keenable"
+    if eligible_for_keenable:
+        if _can_use_keenable("fetch"):
+            k_client = _get_keenable_client()
+            k_res = await keenable_fetch(k_client, urls=[clean_url], api_key=keenable_api_key())
+            if k_res.get("ok"):
+                items = k_res.get("items") or {}
+                item = items.get(clean_url)
+                if item is None and len(items) == 1:
+                    item = next(iter(items.values()))
+                if isinstance(item, dict):
+                    item_err = str(item.get("error") or "").strip()
+                    item_md = str(item.get("markdown") or "")
+                    if item_md.lstrip().startswith("%PDF-") or (
+                        item_err and ("application/pdf" in item_err.lower() or "pdf" in item_err.lower())
+                    ):
+                        keenable_state.note_fallback()
+                        _routing_stats["firecrawl_escalations"] += 1
+                        return await _run_firecrawl_pdf_scrape(
+                            clean_url,
+                            pdf_mode=pdf_mode,
+                            escalated_from="keenable",
+                            escalation_reason=item_err or "PDF content detected during fetch",
+                            pdf_detect_reason="keenable_fetch",
+                        )
+                    if not item_err:
+                        qw = detect_low_quality_scrape(item_md)
+                        if qw is None:
+                            return _extract_keenable_ok_result(clean_url, item), None
+                        escalation_reason = qw
+                    else:
+                        escalation_reason = item_err
+                else:
+                    escalation_reason = "Keenable fetch returned no item"
+            else:
+                escalation_reason = str(k_res.get("error") or "Keenable fetch failed")
+
+            alt_url = rewrite_alternate_scrape_url(clean_url)
+            if alt_url and _can_use_keenable("fetch"):
+                alt_res = await keenable_fetch(k_client, urls=[alt_url], api_key=keenable_api_key())
+                if alt_res.get("ok"):
+                    alt_items = alt_res.get("items") or {}
+                    alt_item = alt_items.get(alt_url)
+                    if alt_item is None and len(alt_items) == 1:
+                        alt_item = next(iter(alt_items.values()))
+                    if isinstance(alt_item, dict):
+                        alt_err = str(alt_item.get("error") or "").strip()
+                        alt_md = str(alt_item.get("markdown") or "")
+                        if not alt_err and detect_low_quality_scrape(alt_md) is None:
+                            return _extract_keenable_ok_result(clean_url, alt_item, rewritten_url=alt_url), None
+
+            keenable_state.note_fallback()
+            _routing_stats["firecrawl_escalations"] += 1
+            escalated_from = "keenable"
+        else:
+            skip_reason = _keenable_skip_reason("fetch")
+            if skip_reason and skip_reason != "disabled":
+                keenable_state.note_cooldown_skip()
+                keenable_skip_reason = skip_reason
+
+    if not force_firecrawl:
+        unsupported_reason = _check_firecrawl_unsupported(clean_url)
+        if unsupported_reason:
+            err_msg = (
+                f"Skipped Firecrawl fallback ({unsupported_reason})"
+                + (f"; Keenable reason: {escalation_reason}" if escalation_reason else "")
+                + ". Pass force_firecrawl=True to override."
+            )
+            skip_err: dict[str, Any] = {
+                "isError": True,
+                "error": err_msg,
+                "provider": "keenable" if escalated_from == "keenable" else "firecrawl",
+                "content_type": "webpage",
+                "firecrawl_skipped_reason": unsupported_reason,
+            }
+            if escalated_from:
+                skip_err["escalated_from"] = escalated_from
+                skip_err["escalation_reason"] = escalation_reason
+            if keenable_skip_reason:
+                skip_err["keenable_skip_reason"] = keenable_skip_reason
+            return skip_err, None
 
     fc_payload: dict[str, Any] = {
         "url": clean_url,
         "formats": ["markdown"],
         "onlyMainContent": only_main_content,
     }
+    if cleaned_exclude:
+        fc_payload["excludeTags"] = cleaned_exclude
+    elif only_main_content and not cleaned_include:
+        fc_payload["excludeTags"] = list(DEFAULT_FIRECRAWL_EXCLUDE_TAGS)
+    if cleaned_include:
+        fc_payload["includeTags"] = cleaned_include
     if wait_for_ms > 0:
         fc_payload["waitFor"] = wait_for_ms
 
     res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=fc_payload)
     if res.get("isError"):
-        return {**res, "provider": "firecrawl", "content_type": "webpage"}, slot_idx
+        fc_err = str(res.get("error") or "")
+        if is_firecrawl_unsupported_error(fc_err):
+            _remember_firecrawl_unsupported(clean_url, fc_err)
+        err_out = {**res, "provider": "firecrawl", "content_type": "webpage"}
+        if escalated_from:
+            err_out["escalated_from"] = escalated_from
+            err_out["escalation_reason"] = escalation_reason
+        if keenable_skip_reason:
+            err_out["keenable_skip_reason"] = keenable_skip_reason
+        return err_out, slot_idx
 
     data = res.get("data") or {}
     full_md = data.get("markdown") or ""
@@ -1948,6 +2128,7 @@ async def _fetch_or_scrape_single(
         "routing_credits_saved": 0,
         "escalated_from": escalated_from,
         "escalation_reason": escalation_reason,
+        "keenable_skip_reason": keenable_skip_reason,
     }, slot_idx
 
 
@@ -1984,6 +2165,14 @@ async def web_scrape(
     force_firecrawl: Annotated[
         bool, Field(description="Set True to bypass Keenable and scrape directly with Firecrawl.")
     ] = False,
+    exclude_tags: Annotated[
+        list[str] | None,
+        Field(description="Optional CSS selectors/tags to exclude on Firecrawl scrapes (bypasses Keenable when set)."),
+    ] = None,
+    include_tags: Annotated[
+        list[str] | None,
+        Field(description="Optional CSS selectors/tags to include on Firecrawl scrapes (bypasses Keenable when set)."),
+    ] = None,
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and re-scrape live.")] = False,
 ) -> dict:
     """Fetch and read any webpage, blog post, or remote PDF (including dynamic download links, JS-rendered sites, and scanned PDFs) into clean Markdown, cached locally for zero-credit `offset` pagination and `find_keyword` jumping (智能网页与远程 PDF 读取入口：自动识别 PDF 并走 Firecrawl PDF 解析，普通网页优先 Keenable 零额度抓取，遇反爬/JS 壳自动升级 Firecrawl).
@@ -2002,13 +2191,20 @@ async def web_scrape(
             started_at=started_at,
         )
 
+    cleaned_exclude = _clean_tag_list(exclude_tags)
+    cleaned_include = _clean_tag_list(include_tags)
     is_explicit_pdf = (pdf_mode != "auto") or url_looks_like_pdf(clean_url)
     if is_explicit_pdf:
         variant = f"pdf={pdf_mode}"
-    elif wait_for_ms > 0:
-        variant = f"main={only_main_content}|wait={wait_for_ms}"
     else:
-        variant = f"main={only_main_content}"
+        variant_parts = [f"main={only_main_content}"]
+        if wait_for_ms > 0:
+            variant_parts.append(f"wait={wait_for_ms}")
+        if cleaned_exclude:
+            variant_parts.append(f"ex={','.join(cleaned_exclude)}")
+        if cleaned_include:
+            variant_parts.append(f"in={','.join(cleaned_include)}")
+        variant = "|".join(variant_parts)
 
     cached_entry, cache_age_sec = (None, None) if refresh else _get_cached_web_with_age("scrape", clean_url, variant)
     if cached_entry is not None and force_firecrawl and cached_entry.get("provider") != "firecrawl":
@@ -2056,6 +2252,8 @@ async def web_scrape(
             wait_for_ms=wait_for_ms,
             pdf_mode=pdf_mode,
             force_firecrawl=force_firecrawl,
+            exclude_tags=cleaned_exclude,
+            include_tags=cleaned_include,
         )
         joined_in_flight = False
     else:
@@ -2068,6 +2266,8 @@ async def web_scrape(
                 wait_for_ms=wait_for_ms,
                 pdf_mode=pdf_mode,
                 force_firecrawl=force_firecrawl,
+                exclude_tags=cleaned_exclude,
+                include_tags=cleaned_include,
             ),
         )
     if not joined_in_flight:
@@ -2116,6 +2316,10 @@ async def web_scrape(
     if res.get("escalated_from"):
         out_payload["escalated_from"] = res["escalated_from"]
         out_payload["escalation_reason"] = res.get("escalation_reason", "")
+    if res.get("keenable_skip_reason"):
+        out_payload["keenable_skip_reason"] = res["keenable_skip_reason"]
+    if res.get("rewritten_url"):
+        out_payload["rewritten_url"] = res["rewritten_url"]
     if res.get("pdf_detect_reason"):
         out_payload["pdf_detect_reason"] = res["pdf_detect_reason"]
     if quality_warning is not None:
@@ -2457,59 +2661,174 @@ async def web_batch_scrape(
 
     keenable_count = 0
     firecrawl_web_urls: list[str] = []
+    escalation_reasons: dict[str, str] = {}
+    batch_keenable_skip_reason = ""
 
-    if web_urls and not force_firecrawl and only_main_content and pdf_mode == "auto" and _can_use_keenable():
-        k_res = await keenable_fetch(_get_keenable_client(), urls=web_urls, api_key=keenable_api_key())
-        if k_res.get("ok"):
-            items = k_res.get("items") or {}
-            for u in web_urls:
-                item = items.get(u)
-                if isinstance(item, dict):
-                    item_err = str(item.get("error") or "").strip()
-                    item_md = str(item.get("markdown") or "")
-                    if item_md.lstrip().startswith("%PDF-") or (
-                        item_err and ("application/pdf" in item_err.lower() or "pdf" in item_err.lower())
-                    ):
-                        keenable_state.note_fallback()
-                        _routing_stats["firecrawl_escalations"] += 1
-                        pdf_urls.append(u)
-                        continue
-                    if not item_err and detect_low_quality_scrape(item_md) is None:
-                        _routing_stats["keenable_fetch_hits"] += 1
-                        _routing_stats["estimated_credits_saved_by_routing"] += 1
-                        keenable_count += 1
-                        k_meta: dict[str, Any] = _slim_metadata(
-                            {
-                                "sourceURL": u,
-                                "title": item.get("title"),
-                                "author": item.get("author"),
+    batch_deadline = started_at + _BATCH_TOTAL_BUDGET_SECONDS
+
+    if web_urls and not force_firecrawl and only_main_content and pdf_mode == "auto":
+        if _can_use_keenable("fetch"):
+            k_client = _get_keenable_client()
+            k_key = keenable_api_key()
+            base_k_timeout = keenable_timeout_seconds()
+            rem_for_batch = max(5.0, batch_deadline - time.monotonic() - 12.0)
+            batch_timeout = min(
+                25.0,
+                rem_for_batch,
+                max(base_k_timeout, 15.0) + 2.5 * max(0, len(web_urls) - 1),
+            )
+            k_res = await keenable_fetch(
+                k_client,
+                urls=web_urls,
+                api_key=k_key,
+                timeout_override=batch_timeout,
+            )
+            k_items: dict[str, dict[str, Any]] = {}
+            single_errors: dict[str, str] = {}
+            have_item_results = False
+
+            if k_res.get("ok"):
+                k_items = k_res.get("items") or {}
+                have_item_results = True
+            elif len(web_urls) > 1 and k_res.get("timed_out"):
+                rem_after_batch = batch_deadline - time.monotonic()
+                if rem_after_batch > 8.0:
+                    have_item_results = True
+                    per_url_timeout = min(base_k_timeout, max(5.0, rem_after_batch - 6.0))
+                    k_sem = asyncio.Semaphore(4)
+
+                    async def _retry_single_keenable(target: str) -> tuple[str, dict[str, Any]]:
+                        async with k_sem:
+                            res_one = await keenable_fetch(
+                                k_client,
+                                urls=[target],
+                                api_key=k_key,
+                                timeout_override=per_url_timeout,
+                            )
+                            return target, res_one
+
+                    single_results = await asyncio.gather(*(_retry_single_keenable(u) for u in web_urls))
+                else:
+                    single_results = []
+                for target, res_one in single_results:
+                    if res_one.get("ok"):
+                        one_items = res_one.get("items") or {}
+                        one_item = one_items.get(target)
+                        if one_item is None and len(one_items) == 1:
+                            one_item = next(iter(one_items.values()))
+                        if isinstance(one_item, dict):
+                            k_items[target] = one_item
+                    else:
+                        single_errors[target] = str(res_one.get("error") or "Keenable fetch failed")
+
+            if have_item_results:
+                norm_items = {normalize_cache_url(k): v for k, v in k_items.items()}
+                for u in web_urls:
+                    item = k_items.get(u) or norm_items.get(normalize_cache_url(u))
+                    url_esc_reason = ""
+                    if isinstance(item, dict):
+                        item_err = str(item.get("error") or "").strip()
+                        item_md = str(item.get("markdown") or "")
+                        if item_md.lstrip().startswith("%PDF-") or (
+                            item_err and ("application/pdf" in item_err.lower() or "pdf" in item_err.lower())
+                        ):
+                            keenable_state.note_fallback()
+                            _routing_stats["firecrawl_escalations"] += 1
+                            escalation_reasons[u] = item_err or "PDF content detected during fetch"
+                            pdf_urls.append(u)
+                            continue
+                        qw = None if item_err else detect_low_quality_scrape(item_md)
+                        if not item_err and qw is None:
+                            _routing_stats["keenable_fetch_hits"] += 1
+                            keenable_count += 1
+                            k_meta: dict[str, Any] = _slim_metadata(
+                                {
+                                    "sourceURL": u,
+                                    "title": item.get("title"),
+                                    "author": item.get("author"),
+                                }
+                            )
+                            k_meta.setdefault("sourceURL", u)
+                            _set_cached_web(
+                                "scrape",
+                                u,
+                                variant,
+                                item_md,
+                                k_meta,
+                                provider="keenable",
+                                content_type="webpage",
+                            )
+                            page_by_url[u] = {
+                                "url": u,
+                                "markdown": item_md,
+                                "metadata": k_meta,
+                                "cached": False,
+                                "provider": "keenable",
+                                "content_type": "webpage",
                             }
-                        )
-                        k_meta.setdefault("sourceURL", u)
-                        _set_cached_web(
-                            "scrape",
-                            u,
-                            variant,
-                            item_md,
-                            k_meta,
-                            provider="keenable",
-                            content_type="webpage",
-                        )
-                        page_by_url[u] = {
-                            "url": u,
-                            "markdown": item_md,
-                            "metadata": k_meta,
-                            "cached": False,
-                            "provider": "keenable",
-                            "content_type": "webpage",
-                        }
-                        continue
+                            continue
+                        url_esc_reason = item_err or (qw or "Low-quality scrape")
+                    else:
+                        url_esc_reason = single_errors.get(u) or "Keenable fetch returned no item"
+
+                    alt_u = rewrite_alternate_scrape_url(u)
+                    if alt_u and _can_use_keenable("fetch"):
+                        alt_res = await keenable_fetch(k_client, urls=[alt_u], api_key=k_key)
+                        if alt_res.get("ok"):
+                            alt_items = alt_res.get("items") or {}
+                            alt_item = alt_items.get(alt_u)
+                            if alt_item is None and len(alt_items) == 1:
+                                alt_item = next(iter(alt_items.values()))
+                            if isinstance(alt_item, dict):
+                                alt_err = str(alt_item.get("error") or "").strip()
+                                alt_md = str(alt_item.get("markdown") or "")
+                                if not alt_err and detect_low_quality_scrape(alt_md) is None:
+                                    _routing_stats["keenable_fetch_hits"] += 1
+                                    keenable_count += 1
+                                    alt_meta = _slim_metadata(
+                                        {
+                                            "sourceURL": u,
+                                            "title": alt_item.get("title"),
+                                            "author": alt_item.get("author"),
+                                        }
+                                    )
+                                    alt_meta.setdefault("sourceURL", u)
+                                    _set_cached_web(
+                                        "scrape",
+                                        u,
+                                        variant,
+                                        alt_md,
+                                        alt_meta,
+                                        provider="keenable",
+                                        content_type="webpage",
+                                    )
+                                    page_by_url[u] = {
+                                        "url": u,
+                                        "rewritten_url": alt_u,
+                                        "markdown": alt_md,
+                                        "metadata": alt_meta,
+                                        "cached": False,
+                                        "provider": "keenable",
+                                        "content_type": "webpage",
+                                    }
+                                    continue
+
+                    keenable_state.note_fallback()
+                    _routing_stats["firecrawl_escalations"] += 1
+                    escalation_reasons[u] = url_esc_reason
+                    firecrawl_web_urls.append(u)
+            else:
+                batch_err = str(k_res.get("error") or "Keenable fetch failed")
                 keenable_state.note_fallback()
-                _routing_stats["firecrawl_escalations"] += 1
-                firecrawl_web_urls.append(u)
+                _routing_stats["firecrawl_escalations"] += len(web_urls)
+                for u in web_urls:
+                    escalation_reasons[u] = batch_err
+                firecrawl_web_urls.extend(web_urls)
         else:
-            keenable_state.note_fallback()
-            _routing_stats["firecrawl_escalations"] += len(web_urls)
+            skip_reason = _keenable_skip_reason("fetch")
+            if skip_reason and skip_reason != "disabled":
+                keenable_state.note_cooldown_skip()
+                batch_keenable_skip_reason = skip_reason
             firecrawl_web_urls.extend(web_urls)
     else:
         firecrawl_web_urls.extend(web_urls)
@@ -2518,17 +2837,56 @@ async def web_batch_scrape(
     sem = asyncio.Semaphore(4)
 
     async def _scrape_via_fc(target_url: str, is_pdf_target: bool) -> tuple[str, dict[str, Any], int | None]:
+        esc_reason = escalation_reasons.get(target_url, "")
+        esc_from = "keenable" if target_url in escalation_reasons else ""
         async with sem:
-            if is_pdf_target:
-                res_obj, slot = await _run_firecrawl_pdf_scrape(target_url, pdf_mode=pdf_mode)
-                return target_url, res_obj, slot
-            res_obj, slot = await _fetch_or_scrape_single(
-                target_url,
-                only_main_content=only_main_content,
-                pdf_mode="auto",
-                force_firecrawl=True,
+            remaining = batch_deadline - time.monotonic()
+            if remaining <= 1.5:
+                timeout_err: dict[str, Any] = {
+                    "isError": True,
+                    "error": "Batch scrape time budget exceeded before Firecrawl fallback could run.",
+                    "provider": "firecrawl",
+                }
+                if esc_from:
+                    timeout_err["escalated_from"] = esc_from
+                    timeout_err["escalation_reason"] = esc_reason
+                if batch_keenable_skip_reason:
+                    timeout_err["keenable_skip_reason"] = batch_keenable_skip_reason
+                return target_url, timeout_err, None
+            coro = (
+                _run_firecrawl_pdf_scrape(
+                    target_url,
+                    pdf_mode=pdf_mode,
+                    escalated_from=esc_from,
+                    escalation_reason=esc_reason,
+                )
+                if is_pdf_target
+                else _fetch_or_scrape_single(
+                    target_url,
+                    only_main_content=only_main_content,
+                    pdf_mode="auto",
+                    force_firecrawl=force_firecrawl,
+                    skip_keenable=True,
+                    escalated_from=esc_from,
+                    escalation_reason=esc_reason,
+                    keenable_skip_reason=batch_keenable_skip_reason,
+                )
             )
-            return target_url, res_obj, slot
+            try:
+                res_obj, slot = await asyncio.wait_for(coro, timeout=max(3.0, remaining))
+                return target_url, res_obj, slot
+            except TimeoutError:
+                timeout_err = {
+                    "isError": True,
+                    "error": "Batch scrape time budget exceeded while waiting for Firecrawl fallback.",
+                    "provider": "firecrawl",
+                }
+                if esc_from:
+                    timeout_err["escalated_from"] = esc_from
+                    timeout_err["escalation_reason"] = esc_reason
+                if batch_keenable_skip_reason:
+                    timeout_err["keenable_skip_reason"] = batch_keenable_skip_reason
+                return target_url, timeout_err, None
 
     fc_results = await asyncio.gather(*(_scrape_via_fc(u, is_p) for u, is_p in fc_targets)) if fc_targets else []
 
@@ -2543,8 +2901,20 @@ async def web_batch_scrape(
             last_fc_slot = slot
         if res_obj.get("isError"):
             err_text = str(res_obj.get("error") or "Scrape failed")
-            failed_urls.append({"url": target_url, "error": err_text})
-            page_by_url[target_url] = {"url": target_url, "isError": True, "error": err_text, "provider": "firecrawl"}
+            fail_item: dict[str, str] = {"url": target_url, "error": err_text}
+            page_err: dict[str, Any] = {
+                "url": target_url,
+                "isError": True,
+                "error": err_text,
+                "provider": str(res_obj.get("provider") or "firecrawl"),
+            }
+            for diag_key in ("escalated_from", "escalation_reason", "keenable_skip_reason", "firecrawl_skipped_reason"):
+                if res_obj.get(diag_key):
+                    val_str = str(res_obj[diag_key])
+                    fail_item[diag_key] = val_str
+                    page_err[diag_key] = val_str
+            failed_urls.append(fail_item)
+            page_by_url[target_url] = page_err
             continue
 
         firecrawl_count += 1
@@ -2572,6 +2942,9 @@ async def web_batch_scrape(
             "provider": "firecrawl",
             "content_type": ctype,
         }
+        if res_obj.get("escalated_from"):
+            page_entry["escalated_from"] = res_obj["escalated_from"]
+            page_entry["escalation_reason"] = res_obj.get("escalation_reason", "")
         if qw is not None:
             page_entry["quality_warning"] = qw
         page_by_url[target_url] = page_entry
@@ -2605,6 +2978,8 @@ async def web_batch_scrape(
         },
         **paged,
     }
+    if batch_keenable_skip_reason:
+        out["keenable_skip_reason"] = batch_keenable_skip_reason
     if deduped_count > 0:
         out["deduped_urls"] = deduped_count
     if failed_urls:
@@ -2624,8 +2999,7 @@ async def web_batch_scrape(
             scope="this_call",
             precision="routed_zero",
             provider="keenable",
-            routing_credits_saved=keenable_count,
-            detail=f"Keenable batch fetch for {keenable_count} URL(s) (0 Firecrawl credits; saved ~{keenable_count} credits).",
+            detail=f"Keenable batch fetch for {keenable_count} URL(s).",
             started_at=started_at,
         )
     if firecrawl_count == 0 and failed_urls:
@@ -2649,7 +3023,6 @@ async def web_batch_scrape(
             precision="unknown",
             slot_idx=last_fc_slot,
             provider="mixed" if keenable_count > 0 else "firecrawl",
-            routing_credits_saved=keenable_count,
             detail="Firecrawl PDF page count and creditsUsed unavailable.",
             fetch_remaining=(last_fc_slot is not None),
             started_at=started_at,
@@ -2662,9 +3035,8 @@ async def web_batch_scrape(
         precision="estimated" if fc_has_estimated else "exact",
         slot_idx=last_fc_slot,
         provider="mixed" if keenable_count > 0 else "firecrawl",
-        routing_credits_saved=keenable_count,
         detail=(
-            f"Smart batch scrape ({keenable_count} Keenable 0-credit, {firecrawl_count} Firecrawl)."
+            f"Smart batch scrape ({keenable_count} Keenable, {firecrawl_count} Firecrawl)."
             if keenable_count > 0
             else f"Firecrawl batch scrape ({firecrawl_count} URL(s))."
         ),
@@ -2679,7 +3051,6 @@ def _build_server_diagnostics() -> dict[str, Any]:
     total = hits + misses
     hit_rate = round(hits / total, 3) if total > 0 else 0.0
     cache_saved = _cache_stats["estimated_credits_saved"]
-    routing_saved = _routing_stats["estimated_credits_saved_by_routing"]
     return {
         "uptime_seconds": max(0, int(time.monotonic() - _SERVER_START_MONO)),
         "git_commit": _get_git_short_sha(),
@@ -2688,9 +3059,8 @@ def _build_server_diagnostics() -> dict[str, Any]:
         "cache_hits": hits,
         "cache_misses": misses,
         "cache_hit_rate": hit_rate,
-        "estimated_credits_saved": cache_saved + routing_saved,
+        "estimated_credits_saved": cache_saved,
         "estimated_credits_saved_by_cache": cache_saved,
-        "estimated_credits_saved_by_routing": routing_saved,
         "routing_stats": dict(_routing_stats),
         "keenable": keenable_state.snapshot(),
     }

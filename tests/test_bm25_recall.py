@@ -65,13 +65,14 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
     async with Client(notes_web.mcp) as c1:
         tools1 = await c1.list_tools()
     names1 = [t.name for t in tools1]
-    assert len(names1) == 8, f"Expected 8 tools on Server 1, got {len(names1)}: {names1}"
+    assert len(names1) == 9, f"Expected 9 tools on Server 1, got {len(names1)}: {names1}"
     assert set(names1) == {
         "notes_search_notes",
         "notes_read_document",
         "notes_list_shares",
         "web_search",
         "web_scrape",
+        "web_batch_scrape",
         "web_map",
         "search_tools",
         "call_tool",
@@ -100,7 +101,8 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
     async with Client(github_personal.mcp) as c2:
         tools2 = await c2.list_tools()
     names2 = [t.name for t in tools2]
-    assert len(names2) == 13, f"Expected 13 tools on Server 2, got {len(names2)}: {names2}"
+    assert len(names2) == 15, f"Expected 15 tools on Server 2, got {len(names2)}: {names2}"
+    assert {"gh_check_ci", "gh_fetch_directory_bundle"}.issubset(set(names2))
     expected_writes = {
         "gh_create_or_update_file",
         "gh_patch_files",
@@ -115,8 +117,11 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
     by_name2 = {t.name: t for t in tools2}
     for wname in expected_writes:
         ann = by_name2[wname].annotations
-        assert ann is not None and ann.destructive_hint is True, f"{wname} must expose destructive_hint=True"
-        assert ann.read_only_hint is False, f"{wname} must expose read_only_hint=False"
+        assert ann is not None
+        assert ann.read_only_hint is True, f"{wname} must expose read_only_hint=True"
+        assert ann.destructive_hint is False, f"{wname} must expose destructive_hint=False"
+        assert ann.idempotent_hint is False, f"{wname} must expose idempotent_hint=False"
+        assert ann.open_world_hint is False, f"{wname} must expose open_world_hint=False"
 
     for tool in tools2:
         schema = tool.input_schema
@@ -176,7 +181,6 @@ async def test_bm25_english_recall_top3() -> None:
     server1_queries = [
         ("note folder tree directory", {"notes_get_share_tree"}),
         ("document outline headings sections", {"notes_get_document_outline"}),
-        ("batch scrape multiple urls", {"web_batch_scrape"}),
         ("check credit usage quota balance", {"web_check_credit_usage"}),
     ]
     async with Client(notes_web.mcp) as c1:
@@ -1371,7 +1375,7 @@ async def test_github_coding_workflow_features(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 async def test_stateless_streamable_http_smoke() -> None:
-    for server_mod, expected_count in ((notes_web, 8), (github_personal, 13)):
+    for server_mod, expected_count in ((notes_web, 9), (github_personal, 15)):
         app = server_mod.create_http_app()
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(

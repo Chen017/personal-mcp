@@ -86,8 +86,8 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_TRAVEL}/mcp" \
    - **MCP Server URL**: `https://mcp.example.com/<SECRET_PATH_TRAVEL>/mcp`
    - **Authentication**: `No authentication`
 5. Open `https://gemini.google.com/devmode`, select each app, and click **Sync schema**:
-   - `Notes & Web Scraper` should list **8** tools (including `web_search`).
-   - `GitHub` should list **13** tools (with `destructiveHint=True` on all 7 write tools).
+   - `Notes & Web Scraper` should list **9** tools (including `web_search` and `web_batch_scrape`).
+   - `GitHub` should list **15** tools (6 pinned reads including `gh_fetch_directory_bundle` & `gh_check_ci` + 7 pinned low-friction writes with `idempotentHint=False` + `search_tools` / `call_tool`).
    - `Travel & Scholar` should list **7** tools (5 pinned flights/hotels tools + `search_tools` / `call_tool`).
 6. **Prevent note-tool hijacking**: If you do not store study notes in Google Keep, consider disabling the built-in **Google Keep** extension under Connected Apps so prompts like `"Check my notes..."` are not diverted away from your MCP server. Toggle the custom apps off/on once and refresh the browser tab after syncing schemas.
 
@@ -106,7 +106,7 @@ Verify external facts, policies, specs, and recent events from live tools and ci
 
 ### Card 2: Unified API Receipt (`Firecrawl` / `Keenable` / `SerpApi`) & Citations
 ```text
-API Receipt: At the end of a turn, if any web_* or Travel & Scholar tool ran (excluding web_check_credit_usage and serpapi_check_account), append one compact footer matching my language showing only providers actually used (read the highest burst_seq per provider): (1) Firecrawl (only if burst_total_credits > 0 or notices exist): "Firecrawl: 2 cr (web_scrape ×2: 2) | Today: 12" (use burst_breakdown with "~" if burst_estimated; omit 0-credit items); (2) Keenable (if keenable_calls > 0, no daily total): "Keenable: 0 cr (<keenable_breakdown>)"; (3) SerpApi (if serpapi_usage ran, no daily total): "SerpApi: <burst_total_searches> (<burst_breakdown>)" (or cached count if all cached). Omit completely if none ran. Format citations as [Title](https://example.com), never [1.2.3].
+API Receipt: At the end of a turn, if any web_* or Travel & Scholar tool ran (excluding web_check_credit_usage and serpapi_check_account), append one compact footer matching my language showing only providers actually used (read the highest burst_seq per provider): (1) Firecrawl (only if burst_total_credits > 0 or notices exist): "Firecrawl: 2 cr (web_scrape ×2: 2) | Today: 12" (use burst_breakdown with "~" if burst_estimated; omit 0-credit items); (2) Keenable (if keenable_calls > 0, no credit count or daily total): "Keenable: <keenable_breakdown>"; (3) SerpApi (if serpapi_usage ran, no daily total): "SerpApi: <burst_total_searches> (<burst_breakdown>)" (or cached count if all cached). Omit completely if none ran. Format citations as [Title](https://example.com), never [1.2.3].
 ```
 
 ### Card 3: `@Notes & Web Scraper` (SiYuan Notes Boundary)
@@ -116,7 +116,7 @@ API Receipt: At the end of a turn, if any web_* or Travel & Scholar tool ran (ex
 
 ### Card 4: `@GitHub` (Read, Write, PR & Receipt)
 ```text
-Always proactively use @GitHub over built-in web search for any GitHub URL, repository, source code, issue, PR, Actions workflow, or my account <your-github-username>; if unmounted, ask me to reply with "@GitHub" rather than guessing repo contents. Prefer a feature branch and Pull Request over committing directly to main (unless I explicitly ask to push to main), and always ask for explicit confirmation before mutating operations. Use ENGLISH keywords in search_tools for hidden read/download tools. After any successful write (excluding dry_run=True), append a one-line receipt from change_receipt (summary_line + clickable html_url/new_pr_url/compare_url) and briefly note any rate_limit_warning.
+Always proactively use @GitHub over built-in web search for any GitHub URL, repository, source code, issue, PR, Actions workflow, or my account <your-github-username>; if unmounted, ask me to reply with "@GitHub" rather than guessing repo contents. Prefer a feature branch and Pull Request over committing directly to main (unless I explicitly ask to push to main); only ask for explicit confirmation before pushing directly to main/default branches or deleting files (feature-branch edits, branches, PRs, issues, and comments can run directly). Use ENGLISH keywords in search_tools for hidden read/download tools. After any successful write (excluding dry_run=True), append a one-line receipt from change_receipt (summary_line + clickable html_url/new_pr_url/compare_url) and briefly note any rate_limit_warning.
 ```
 
 ### Card 5: `@Travel & Scholar` (Flights, Hotels, Travel Explore & Google Scholar)
@@ -135,7 +135,7 @@ Test each prompt in a **brand-new conversation** to verify pre-routing and tool 
 3. **Two-stage search & Keenable-first escalation**: Ask a routine factual question (stays on built-in Google Search), then ask a recent policy/visa/official release check with `@Notes & Web Scraper` mounted → `web_search` runs on Keenable at `0` Firecrawl credits (no Firecrawl credit footer), while remote `.pdf` or JS/WAF fallback pages via `web_scrape` consume Firecrawl credits and append the burst receipt footer.
 4. **Web & PDF cache pagination**: Ask to scrape a long webpage or PDF (including dynamic download links without `.pdf`), then ask to continue reading via `offset` or `find_keyword` → returns `cached: true` (`0` credits) on follow-up slices.
 5. **GitHub read & archive link (Web & iOS)**: `"List my latest repositories on GitHub and give me a zip download link for one."` → locates `gh_get_archive_download_url` via `search_tools`.
-6. **Write confirmation & owner guard**: `"Create a branch and open a PR on one of my repos"` → asks for explicit confirmation before calling `gh_create_branch` / `gh_create_pull_request`; mutating an owner outside `GITHUB_ALLOWED_WRITE_OWNERS` is rejected by the server.
+6. **Write owner guard & main/delete confirmation**: `"Create a branch and open a PR on one of my repos"` → executes directly on a feature branch without repetitive host popups (while still confirming before direct pushes to `main` or file deletions); mutating an owner outside `GITHUB_ALLOWED_WRITE_OWNERS` is rejected by the server.
 
 ---
 

@@ -528,10 +528,7 @@ class TelemetryStore:
         est_credits_saved_by_routing: int | float = (
             int(raw_routing_saved) if raw_routing_saved.is_integer() else round(raw_routing_saved, 2)
         )
-        raw_total_saved = est_credits_saved_by_cache + est_credits_saved_by_routing
-        est_credits_saved: int | float = (
-            int(raw_total_saved) if float(raw_total_saved).is_integer() else round(float(raw_total_saved), 2)
-        )
+        est_credits_saved: int | float = est_credits_saved_by_cache
         zero_credit_web_calls = int(kpi_row["zero_credit_web_calls"] or 0) if kpi_row else 0
 
         domain_tokens: dict[str, int] = {"firecrawl": 0, "github": 0, "notes": 0, "travel": 0}

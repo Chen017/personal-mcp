@@ -62,8 +62,8 @@ This guide documents repository layout, module ownership, architectural invarian
 
 | Module | Ownership & Responsibility |
 | :--- | :--- |
-| [servers/notes_web.py](../servers/notes_web.py) | Exposes 8 pinned/BM25 MCP tools (10 backend: 5 Notes + 5 Web) over `:8101/mcp` plus `/internal/status` (routing stats, Keenable state, Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
-| [servers/github_personal.py](../servers/github_personal.py) | Exposes 13 pinned/BM25 MCP tools over `:8102/mcp` plus `/internal/status` (uptime, git SHA, GitHub `core`/`search` rate limits). |
+| [servers/notes_web.py](../servers/notes_web.py) | Exposes 9 pinned/BM25 MCP tools (10 backend: 5 Notes + 5 Web) over `:8101/mcp` plus `/internal/status` (routing stats, Keenable state, Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
+| [servers/github_personal.py](../servers/github_personal.py) | Exposes 15 pinned/BM25 MCP tools over `:8102/mcp` plus `/internal/status` (uptime, git SHA, GitHub `core`/`search` rate limits). |
 | [servers/travel_serpapi.py](../servers/travel_serpapi.py) | Exposes 7 pinned/BM25 MCP tools (9 backend) over `:8104/mcp` plus `/internal/status` (uptime, git SHA, LRU cache stats, 300s cached SerpApi `/account.json` snapshot). |
 | [servers/dashboard.py](../servers/dashboard.py) | Independent Starlette UI & API server (`:8103`); executes fresh-connection public MCP `tools/list` handshake probes and serves SQLite metrics/logs. |
 | [common/guard.py](../common/guard.py) | ASGI `MCPTelemetryMiddleware`: tees request/response streams without buffering breakage, unwraps BM25 `call_tool`, isolates `X-MCP-Probe-Token`. |
@@ -81,15 +81,15 @@ The SiYuan Share MCP backend is stateless POST-only JSON-RPC (`GET`/`DELETE` ret
 - Keep upstream connection failures isolated (`isError=True` instead of crashing the server).
 
 ### 2. Why All 7 GitHub Write Tools Are Pinned in `always_visible`
-`BM25SearchTransform` hides non-pinned tools behind a synthetic `call_tool(name, arguments)` proxy. MCP clients inspect `annotations` on the exposed tool (`call_tool`), not on hidden target tools, so hiding mutating tools behind `call_tool` strips `destructiveHint=True` confirmation prompts. Pinning all 7 write tools preserves native host confirmations while `GITHUB_ALLOWED_WRITE_OWNERS` enforces server-side owner allowlisting (fail-closed if empty).
+Keeping all 7 write tools directly exposed in `always_visible` avoids an extra `search_tools` round-trip and lets them carry dedicated non-idempotent annotations (`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=False`, `openWorldHint=False`)—preventing repetitive host confirmation dialogs in Gemini chat/Tasks while ensuring hosts do not blindly retry non-idempotent mutations on timeout. Server-side safety is enforced by `GITHUB_ALLOWED_WRITE_OWNERS` (fail-closed if empty) plus large-file truncation guards.
 
 ### 3. Why `SERVER_INSTRUCTIONS` Stays Positive While Saved Info Enforces Restraint
 Gemini's pre-router evaluates App name, `instructions`, and exposed tool descriptions **before** built-in web search or Saved Info run. Putting negative clauses (`ONLY invoke...`, `Do NOT use...`, `only when built-in browsing fails`) inside `SERVER_INSTRUCTIONS` causes the pre-router to skip mounting the MCP server on turn 1. Keep `SERVER_INSTRUCTIONS` purely descriptive and positive; place restraint rules (such as avoiding unsolicited notes lookups) in client-side Saved Info.
 
 ### 4. Smart Web Routing (Keenable Primary + Firecrawl Fallback), Cache & Quality Guard
 `web_search`, `web_scrape`, and `web_batch_scrape` implement a Facade router:
-- **`web_search`**: Defaults to Keenable Search (0 Firecrawl credits) with single-flight deduplication, query-normalized cache, and automatic Firecrawl `/search` failover when Keenable enters non-blocking cooldown (`HTTP 429`/`5xx`/transport error) or when `provider="firecrawl"` is explicitly requested.
-- **`web_scrape` & `web_batch_scrape`**: Auto-detect `.pdf` URLs plus dynamic PDF download links via `probe_remote_pdf()` (redirect-by-redirect `validate_http_url` SSRF check + `HEAD` + `Range: bytes=0-15` `%PDF-` sniff) and route PDFs directly to remote Firecrawl PDF parsing (keeping `MemoryMax=512M`). Non-PDF pages try Keenable Fetch first (0 Firecrawl credits), inspect results with `detect_low_quality_scrape()` (403/429/WAF/empty SPA shells), and transparently escalate low-quality responses or `force_firecrawl=True` / `wait_for_ms` calls to Firecrawl `/scrape`.
+- **`web_search`**: Defaults to Keenable Search (0 Firecrawl credits) with single-flight deduplication, query-normalized cache, and automatic Firecrawl `/search` failover when Keenable enters endpoint-isolated cooldown (`HTTP 429`/`401`/`403` globally, or `search`-scoped `5xx`/connection errors/consecutive timeouts) or when `provider="firecrawl"` is explicitly requested.
+- **`web_scrape` & `web_batch_scrape`**: Auto-detect `.pdf` URLs plus dynamic PDF download links via `probe_remote_pdf()` (redirect-by-redirect `validate_http_url` SSRF check + `HEAD` + `Range: bytes=0-15` `%PDF-` sniff) and route PDFs directly to remote Firecrawl PDF parsing (keeping `MemoryMax=512M`). Non-PDF pages try Keenable Fetch first (0 Firecrawl credits, with position-aligned batch matching, per-URL timeout retry, and `old/np/m.reddit.com` -> `www.reddit.com` retry), inspect results with `detect_low_quality_scrape()` (403/429/WAF/empty SPA shells), short-circuit domains dynamically cached as Firecrawl HTTP 403 unsupported (or listed in `FIRECRAWL_UNSUPPORTED_DOMAINS`), and transparently escalate eligible failures or `force_firecrawl=True` / `wait_for_ms` / `exclude_tags` / `include_tags` calls to Firecrawl `/scrape` (attaching gentle default `excludeTags` when `only_main_content=True`).
 - **Zero-Credit Local Cache Pagination**: Qualified web/PDF Markdown is stored in an in-memory `OrderedDict` (LRU + TTL, keyed by normalized URL without tracking params/fragments). Concurrent identical requests are deduplicated in flight, low-quality pages emit `quality_warning` without polluting the cache, and `offset`, TOC `outline`, and `find_keyword` allow reading long pages from local memory at zero extra credits (capped at `[1000, MAX_SINGLE_READ_CHARS]` per read).
 
 ### 5. Server-Side Patching, Change Receipts & Actions Log Redirect Safety
@@ -99,7 +99,7 @@ Gemini's pre-router evaluates App name, `instructions`, and exposed tool descrip
 
 ### 6. SQLite WAL Telemetry, Public End-to-End Probing & Zero-CDN UI
 - Telemetry writes and dashboard queries share one SQLite WAL file (`common/telemetry.py`) with automatic `90d` / `50,000`-row retention pruning.
-- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`8` / `13` / `7` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
+- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`9` / `15` / `7` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
 - Probe tokens are derived from `SECRET_PATH_DASHBOARD` (or `INTERNAL_PROBE_TOKEN`) so `NOTES_INTERNAL_TOKEN` never leaves localhost. See [DASHBOARD.md](DASHBOARD.md) and [DESIGN_SYSTEM.md](../DESIGN_SYSTEM.md) for full details.
 
 ### 7. Versioned Releases & SemVer Tag Contract
