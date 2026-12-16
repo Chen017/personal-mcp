@@ -211,6 +211,9 @@ async def test_bm25_english_recall_top3() -> None:
         ("github actions workflow runs", {"gh_list_workflow_runs"}),
         ("failed workflow run job logs error", {"gh_get_workflow_run_jobs"}),
         ("commit history and changes", {"gh_list_commits"}),
+        ("delete remove stale feature branch", {"gh_delete_branch"}),
+        ("update close reopen issue state labels", {"gh_update_issue"}),
+        ("update close reopen pull request base branch", {"gh_update_pull_request"}),
     ]
     async with Client(github_personal.mcp) as c2:
         for query, expected_any in server2_queries:
