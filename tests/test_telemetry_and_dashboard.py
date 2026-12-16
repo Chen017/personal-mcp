@@ -196,42 +196,44 @@ async def test_mcp_middleware_records_bm25_and_skips_internal_probes(monkeypatch
     github_personal.set_test_transport(_MockGHTransport())
     app = github_personal.create_http_app()
 
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8102",
-        ) as client:
-            headers = {
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-                "User-Agent": "Google",
-            }
-            r_call = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "call_tool",
-                        "arguments": {"name": "gh_list_repos", "arguments": {"limit": 1}},
-                    },
+        ) as client,
+    ):
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "User-Agent": "Google",
+        }
+        r_call = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "call_tool",
+                    "arguments": {"name": "gh_list_repos", "arguments": {"limit": 1}},
                 },
-            )
-            assert r_call.status_code == 200
+            },
+        )
+        assert r_call.status_code == 200
 
-            # Internal probe with X-MCP-Probe-Token should bypass telemetry logging
-            r_probe = await client.post(
-                "/mcp",
-                headers={**headers, "X-MCP-Probe-Token": "probe-secret"},
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            )
-            assert r_probe.status_code == 200
+        # Internal probe with X-MCP-Probe-Token should bypass telemetry logging
+        r_probe = await client.post(
+            "/mcp",
+            headers={**headers, "X-MCP-Probe-Token": "probe-secret"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert r_probe.status_code == 200
 
-            r_status = await client.get("/internal/status")
-            assert r_status.status_code == 200
-            assert r_status.json()["service"] == "github"
+        r_status = await client.get("/internal/status")
+        assert r_status.status_code == 200
+        assert r_status.json()["service"] == "github"
 
     store = get_telemetry_store()
     logs = store.get_logs(limit=20)["items"]
@@ -267,19 +269,21 @@ async def test_notes_web_internal_status_probes_siyuan_live(monkeypatch: pytest.
     notes_web.set_test_transports(notes=_MockNotesTransport())
     app = notes_web.create_http_app()
 
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8101",
-        ) as client:
-            r1 = await client.get("/internal/status")
-            assert r1.status_code == 200
-            assert r1.json()["siyuan"]["ok"] is True
-            assert r1.json()["siyuan"]["share_count"] == 2
+        ) as client,
+    ):
+        r1 = await client.get("/internal/status")
+        assert r1.status_code == 200
+        assert r1.json()["siyuan"]["ok"] is True
+        assert r1.json()["siyuan"]["share_count"] == 2
 
-            r2 = await client.get("/internal/status")
-            assert r2.status_code == 200
-            assert calls == 2
+        r2 = await client.get("/internal/status")
+        assert r2.status_code == 200
+        assert calls == 2
 
 
 @pytest.mark.asyncio
@@ -619,28 +623,28 @@ async def test_audit_telemetry_accuracy_probe_scope_and_persistent_job_dedup(
 
     github_personal.set_test_transport(_MockGHTransport())
     app = github_personal.create_http_app()
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8102"
-        ) as client:
-            headers = {
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-                "X-MCP-Probe-Token": "probe-secret",
-            }
-            await client.post(
-                "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-            )
-            await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {"name": "gh_list_repos", "arguments": {}},
-                },
-            )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8102") as client,
+    ):
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "X-MCP-Probe-Token": "probe-secret",
+        }
+        await client.post(
+            "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        )
+        await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "gh_list_repos", "arguments": {}},
+            },
+        )
 
     logged = get_telemetry_store().get_logs(limit=10, service="github")["items"]
     assert len(logged) == 1
@@ -697,73 +701,75 @@ async def test_notes_web_middleware_credits_no_double_count_and_job_total_dedup(
         "Accept": "application/json, text/event-stream",
         "Content-Type": "application/json",
     }
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8101",
-        ) as client:
-            r1 = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": "web_search", "arguments": {"query": "alpha"}},
-                },
-            )
-            assert r1.status_code == 200
+        ) as client,
+    ):
+        r1 = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "web_search", "arguments": {"query": "alpha"}},
+            },
+        )
+        assert r1.status_code == 200
 
-            r2 = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1"}},
-                },
-            )
-            assert r2.status_code == 200
+        r2 = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1"}},
+            },
+        )
+        assert r2.status_code == 200
 
-            r3 = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1", "offset": 0}},
-                },
-            )
-            assert r3.status_code == 200
+        r3 = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/p1", "offset": 0}},
+            },
+        )
+        assert r3.status_code == 200
 
-            r4 = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/guide.pdf"}},
-                },
-            )
-            assert r4.status_code == 200
+        r4 = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "web_scrape", "arguments": {"url": "https://example.com/guide.pdf"}},
+            },
+        )
+        assert r4.status_code == 200
 
-            r5 = await client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "web_scrape",
-                        "arguments": {"url": "https://example.com/guide.pdf", "offset": 0},
-                    },
+        r5 = await client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "web_scrape",
+                    "arguments": {"url": "https://example.com/guide.pdf", "offset": 0},
                 },
-            )
-            assert r5.status_code == 200
+            },
+        )
+        assert r5.status_code == 200
 
     store = get_telemetry_store()
     logs = list(reversed(store.get_logs(limit=20)["items"]))

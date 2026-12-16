@@ -1,7 +1,7 @@
 [project]
 name = "personal-mcp"
 version = "0.2.0"
-description = "Self-hosted dual FastMCP servers (Personal Notes + Firecrawl Web + GitHub) with BM25 tool folding for Gemini Custom Apps"
+description = "Self-hosted Personal MCP Suite (SiYuan Notes + Multi-Backend Web Router, GitHub, Travel SerpApi, and Telemetry Dashboard) with BM25 tool folding for Gemini Custom Apps"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "PERF", "ARG", "PIE", "PLW2901"]
 ignore = ["E501"]
 
 [tool.mypy]

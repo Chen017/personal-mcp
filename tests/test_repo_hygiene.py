@@ -49,14 +49,16 @@ def test_no_personal_identifiers_leaked() -> None:
         ROOT / "AGENTS.md",
         ROOT / "DESIGN_SYSTEM.md",
         ROOT / ".env.example",
-        *sorted((ROOT / "common").glob("*.py")),
-        *sorted((ROOT / "servers").glob("*.py")),
+        *sorted((ROOT / "common").rglob("*")),
+        *sorted((ROOT / "servers").rglob("*")),
         *sorted((ROOT / "tests").glob("*.py")),
         *sorted((ROOT / "docs").glob("*.md")),
         *sorted((ROOT / "deploy").rglob("*")),
     ]
     for path in scan_roots:
         if path.is_dir() or path.resolve() == self_path:
+            continue
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
             continue
         lower = path.read_text(encoding="utf-8").lower()
         for token in DISALLOWED_GLOBAL:

@@ -11,7 +11,6 @@ import zlib
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import httpx
 import uvicorn
@@ -24,6 +23,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from common.guard import extract_json_objects_from_response, get_dashboard_probe_token
+from common.mcp_runtime import LoopClientPool
 from common.telemetry import get_telemetry_store
 
 load_dotenv()
@@ -38,9 +38,7 @@ _test_mcp_probe_transports: dict[str, httpx.AsyncBaseTransport | None] = {
     "github": None,
     "travel": None,
 }
-_probe_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, tuple[int, httpx.AsyncClient]]] = (
-    WeakKeyDictionary()
-)
+_probe_clients = LoopClientPool()
 _PROBE_TTL_SECONDS = 8.0
 _probe_snapshot_cache: tuple[float, str, dict[str, Any]] | None = None
 _probe_in_flight: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -82,34 +80,16 @@ def _travel_status_url() -> str:
 
 
 def _get_probe_client(name: str) -> httpx.AsyncClient:
-    loop = asyncio.get_running_loop()
-    bucket = _probe_clients.setdefault(loop, {})
     transport = _test_probe_transports.get(name)
-    tid = id(transport)
-    cached = bucket.get(name)
-    if cached and cached[0] == tid and not cached[1].is_closed:
-        return cached[1]
-    if cached and not cached[1].is_closed:
-        try:
-            loop.create_task(cached[1].aclose())
-        except RuntimeError:
-            pass
-    client = httpx.AsyncClient(timeout=2.5, transport=transport)
-    bucket[name] = (tid, client)
-    return client
+    return _probe_clients.get_or_create(
+        name,
+        id(transport),
+        lambda: httpx.AsyncClient(timeout=2.5, transport=transport),
+    )
 
 
 async def _close_probe_clients() -> None:
-    loop = asyncio.get_running_loop()
-    bucket = _probe_clients.pop(loop, None)
-    if not bucket:
-        return
-    for _, client in bucket.values():
-        if not client.is_closed:
-            try:
-                await client.aclose()
-            except Exception:
-                pass
+    await _probe_clients.aclose()
 
 
 async def _probe_service(name: str, url: str, *, refresh: bool = False) -> dict[str, Any]:
@@ -2589,10 +2569,7 @@ def _render_icon_png(size: int, *, dark: bool = False, rounded: bool = False) ->
     for py in range(size):
         raw.append(0)  # PNG filter type 0 (None)
         y = (py + 0.5) * scale
-        if rounded:
-            grad_t = (y - 2.0) / 60.0
-        else:
-            grad_t = y / 64.0
+        grad_t = (y - 2.0) / 60.0 if rounded else y / 64.0
         if grad_t < 0.0:
             grad_t = 0.0
         elif grad_t > 1.0:

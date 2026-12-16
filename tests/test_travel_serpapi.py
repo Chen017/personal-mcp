@@ -737,57 +737,59 @@ async def test_lru_cache_single_flight_and_internal_status(monkeypatch: pytest.M
     # Test /internal/status 300s cache + ?refresh=1 + Stateless HTTP /mcp smoke
     monkeypatch.setenv("INTERNAL_PROBE_TOKEN", "probe-secret")
     app = travel_serpapi.create_http_app()
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://127.0.0.1:8104",
-        ) as http_client:
-            s1 = await http_client.get("/internal/status")
-            assert s1.status_code == 200
-            d1 = s1.json()
-            assert d1["ok"] is True
-            assert d1["service"] == "travel"
-            assert d1["serpapi_account"]["total_searches_left"] == 4900
-            assert d1["cache"]["entries"] == 1
-            assert account_calls == 1
+        ) as http_client,
+    ):
+        s1 = await http_client.get("/internal/status")
+        assert s1.status_code == 200
+        d1 = s1.json()
+        assert d1["ok"] is True
+        assert d1["service"] == "travel"
+        assert d1["serpapi_account"]["total_searches_left"] == 4900
+        assert d1["cache"]["entries"] == 1
+        assert account_calls == 1
 
-            # Cached within 300s
-            s2 = await http_client.get("/internal/status")
-            assert s2.status_code == 200
-            assert account_calls == 1
+        # Cached within 300s
+        s2 = await http_client.get("/internal/status")
+        assert s2.status_code == 200
+        assert account_calls == 1
 
-            # Force refresh
-            s3 = await http_client.get("/internal/status?refresh=1")
-            assert s3.status_code == 200
-            assert account_calls == 2
+        # Force refresh
+        s3 = await http_client.get("/internal/status?refresh=1")
+        assert s3.status_code == 200
+        assert account_calls == 2
 
-            # Stateless HTTP MCP tools/list probe (bypassed from telemetry)
-            headers = {
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-            }
-            r_probe = await http_client.post(
-                "/mcp",
-                headers={**headers, "X-MCP-Probe-Token": "probe-secret"},
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-            )
-            assert r_probe.status_code == 200
+        # Stateless HTTP MCP tools/list probe (bypassed from telemetry)
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        r_probe = await http_client.post(
+            "/mcp",
+            headers={**headers, "X-MCP-Probe-Token": "probe-secret"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert r_probe.status_code == 200
 
-            # Real MCP tools/call recorded with service="travel", domain="travel", cache_hit=True
-            r_call = await http_client.post(
-                "/mcp",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "flights_search",
-                        "arguments": {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"},
-                    },
+        # Real MCP tools/call recorded with service="travel", domain="travel", cache_hit=True
+        r_call = await http_client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "flights_search",
+                    "arguments": {"origin": "HKG", "destination": "TLV", "outbound_date": "2027-02-15"},
                 },
-            )
-            assert r_call.status_code == 200
+            },
+        )
+        assert r_call.status_code == 200
 
     store = get_telemetry_store()
     logs = store.get_logs(limit=10, service="travel")["items"]
@@ -1015,7 +1017,7 @@ async def test_serpapi_account_renewal_date_and_reset_day_fallback(monkeypatch: 
     assert travel_serpapi._next_monthly_reset_date(31, today=date(2027, 1, 31)) == "2027-02-28"
 
     class _NullRenewalTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
                 json={
@@ -1146,7 +1148,7 @@ async def test_hotels_price_calendar_official_serpapi_fixture() -> None:
     """Verify official SerpApi google_hotels_price_calendar display/before/after tax fields."""
 
     class _OfficialCalendarTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
                 json={
@@ -1383,7 +1385,7 @@ async def test_flights_token_ctx_persists_currency_gl_hl_and_override() -> None:
 @pytest.mark.asyncio
 async def test_hotels_search_booleans_and_trimming() -> None:
     class _HotelsEdgeTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
                 json={
@@ -1518,7 +1520,7 @@ async def test_hotels_search_booleans_and_trimming() -> None:
 @pytest.mark.asyncio
 async def test_flights_booking_options_url_filtering_and_google_flights_url() -> None:
     class _BookingUrlTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
                 json={
@@ -1610,7 +1612,7 @@ async def test_hotels_property_details_link_cleaning_and_reviews_truncation() ->
     assert travel_serpapi._clean_hotel_ota_link("https://hotel.example/book") == "https://hotel.example/book"
 
     class _DetailsBloatTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
                 json={
