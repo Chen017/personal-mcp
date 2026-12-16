@@ -96,6 +96,7 @@ class KeenableState:
         self.credits_used_session: int | float = 0
         self.search_calls: int = 0
         self.fetch_calls: int = 0
+        self.fetched_urls: int = 0
         self.fallback_count: int = 0
         self.cooldown_skip_count: int = 0
 
@@ -113,6 +114,7 @@ class KeenableState:
         self.credits_used_session = 0
         self.search_calls = 0
         self.fetch_calls = 0
+        self.fetched_urls = 0
         self.fallback_count = 0
         self.cooldown_skip_count = 0
 
@@ -171,6 +173,8 @@ class KeenableState:
         latency_ms: float,
         credits_remaining: int | float | None = None,
         credits_used: int | float | None = None,
+        *,
+        url_count: int = 0,
     ) -> None:
         ep = self._endpoints[kind]
         ep.status = "ready"
@@ -188,6 +192,7 @@ class KeenableState:
             self.search_calls += 1
         else:
             self.fetch_calls += 1
+            self.fetched_urls += max(0, int(url_count))
 
     def mark_cooldown(
         self,
@@ -259,6 +264,8 @@ class KeenableState:
                 "credits_used_session": self.credits_used_session,
                 "search_calls": self.search_calls,
                 "fetch_calls": self.fetch_calls,
+                "fetch_requests": self.fetch_calls,
+                "fetched_urls": self.fetched_urls,
                 "fallback_count": self.fallback_count,
                 "cooldown_skip_count": self.cooldown_skip_count,
                 "last_latency_ms": self.last_latency_ms,
@@ -286,6 +293,8 @@ class KeenableState:
             "credits_used_session": self.credits_used_session,
             "search_calls": self.search_calls,
             "fetch_calls": self.fetch_calls,
+            "fetch_requests": self.fetch_calls,
+            "fetched_urls": self.fetched_urls,
             "fallback_count": self.fallback_count,
             "cooldown_skip_count": self.cooldown_skip_count,
             "last_latency_ms": self.last_latency_ms,
@@ -578,6 +587,7 @@ async def keenable_fetch(
         item_credits_sum: int | float = 0
         saw_item_credits = False
 
+        chunk_fetched_urls = 0
         raw_results = body.get("results") if isinstance(body, dict) else None
         if isinstance(raw_results, list):
             exact_chunk = {u.strip(): u.strip() for u in chunk if u.strip()}
@@ -635,8 +645,16 @@ async def keenable_fetch(
                     "total_chars": entry.get("total_chars"),
                     "error": err_text,
                 }
+                if not err_text:
+                    chunk_fetched_urls += 1
 
         resolved_credits_used = item_credits_sum if saw_item_credits else top_credits_used
-        keenable_state.note_success("fetch", latency_ms, chunk_remaining, resolved_credits_used)
+        keenable_state.note_success(
+            "fetch",
+            latency_ms,
+            chunk_remaining,
+            resolved_credits_used,
+            url_count=chunk_fetched_urls,
+        )
 
     return {"ok": True, "items": items_map, "usage": last_usage}

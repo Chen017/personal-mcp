@@ -184,7 +184,7 @@ def _firecrawl_include_remaining_credits() -> bool:
 
 
 def _firecrawl_burst_gap_seconds() -> float:
-    return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "90")))
+    return max(5.0, float(os.getenv("FIRECRAWL_BURST_GAP_SECONDS", "300")))
 
 
 def _firecrawl_low_credit_threshold() -> int:
@@ -1459,6 +1459,133 @@ async def _attach_credit_usage(
 
 # ==================== 1. SiYuan Notes Tools (5 total: 3 pinned + 2 hidden) ====================
 
+_ASCII_WORD_QUERY_RE = re.compile(r"[A-Za-z]+(?:[-'][A-Za-z]+)*(?:\s+[A-Za-z]+(?:[-'][A-Za-z]+)*)*")
+_SIYUAN_FORMULA_PLACEHOLDER_RE = re.compile(r"\bFormula\b")
+_SIYUAN_TEXT_SPAN_RE = re.compile(r"""<span\b[^>]*\bdata-type=(["'])text\1[^>]*>(.*?)</span>""", re.IGNORECASE)
+_SIYUAN_P_BOUNDARY_RE = re.compile(r"</p>\s*<p\b[^>]*>", re.IGNORECASE)
+_SIYUAN_P_WRAP_RE = re.compile(r"<p\b[^>]*>(.*?)</p>", re.IGNORECASE)
+_SIYUAN_HTML_NEWLINE_RE = re.compile(r"&#(?:10|x0?[aA]);")
+_SIYUAN_SEARCH_LIST_KEYS = ("results", "matches", "items")
+_SIYUAN_SEARCH_TEXT_FIELDS = (
+    "title",
+    "doc_title",
+    "name",
+    "hpath",
+    "path",
+    "snippet",
+    "excerpt",
+    "content",
+    "matched_text",
+    "summary",
+)
+_SIYUAN_SNIPPET_FIELDS = ("snippet", "excerpt", "matched_text", "preview")
+
+
+def _clean_siyuan_snippet_formula(text: str) -> str:
+    """Replace standalone capitalized SiYuan 'Formula' placeholders with '[Math]' without altering lowercase prose."""
+    if not text or "Formula" not in text:
+        return text
+    return _SIYUAN_FORMULA_PLACEHOLDER_RE.sub("[Math]", text)
+
+
+def _postprocess_notes_search_result(result: dict[str, Any], query: str, limit: int) -> dict[str, Any]:
+    """Prioritize whole-word matches for pure ASCII word queries and clean SiYuan Formula placeholders in snippets."""
+    if result.get("isError"):
+        return result
+
+    list_key = next((k for k in _SIYUAN_SEARCH_LIST_KEYS if isinstance(result.get(k), list)), None)
+    if list_key is None:
+        return result
+
+    raw_items = result[list_key]
+    cleaned_items: list[Any] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            item_copy = dict(item)
+            for field in _SIYUAN_SNIPPET_FIELDS:
+                val = item_copy.get(field)
+                if isinstance(val, str):
+                    item_copy[field] = _clean_siyuan_snippet_formula(val)
+            cleaned_items.append(item_copy)
+        else:
+            cleaned_items.append(item)
+
+    clean_q = query.strip()
+    final_items = cleaned_items
+    if clean_q and _ASCII_WORD_QUERY_RE.fullmatch(clean_q):
+        word_re = re.compile(rf"\b{re.escape(clean_q)}\b", re.IGNORECASE)
+        whole_word_matches: list[Any] = []
+        for item in cleaned_items:
+            if not isinstance(item, dict):
+                continue
+            combined = " ".join(
+                str(item[field]) for field in _SIYUAN_SEARCH_TEXT_FIELDS if isinstance(item.get(field), str)
+            )
+            if word_re.search(combined):
+                whole_word_matches.append(item)
+        if whole_word_matches:
+            final_items = whole_word_matches
+
+    final_items = final_items[:limit]
+    out = dict(result)
+    out[list_key] = final_items
+    if isinstance(out.get("total_returned"), int):
+        out["total_returned"] = len(final_items)
+    if isinstance(out.get("count"), int):
+        out["count"] = len(final_items)
+    return out
+
+
+def _clean_siyuan_markdown(text: str) -> str:
+    """Strip residual SiYuan rich-text table HTML wrappers, &#10;, and ZWJ without harming LaTeX or Markdown tables."""
+    if not text:
+        return text
+    cleaned_lines: list[str] = []
+    in_fence_char = ""
+    in_fence_len = 0
+    for line in text.replace("\u200d", "").splitlines():
+        stripped = line.lstrip()
+        if not in_fence_char:
+            fence_match = re.match(r"^([`~]{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                rest = stripped[len(marker) :]
+                if marker not in rest:
+                    in_fence_char = marker[0]
+                    in_fence_len = len(marker)
+                cleaned_lines.append(line)
+                continue
+        else:
+            close_s = line.strip()
+            if len(close_s) >= in_fence_len and set(close_s) == {in_fence_char}:
+                in_fence_char = ""
+                in_fence_len = 0
+            cleaned_lines.append(line)
+            continue
+
+        cur = line
+        while True:
+            updated = _SIYUAN_TEXT_SPAN_RE.sub(r"\2", cur)
+            if updated == cur:
+                break
+            cur = updated
+
+        is_table_row = stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+        if is_table_row:
+            cur = _SIYUAN_P_BOUNDARY_RE.sub(" ", cur)
+            cur = _SIYUAN_P_WRAP_RE.sub(r"\1", cur)
+            cur = _SIYUAN_HTML_NEWLINE_RE.sub(" ", cur)
+        else:
+            cur = _SIYUAN_P_BOUNDARY_RE.sub("\n\n", cur)
+            cur = _SIYUAN_P_WRAP_RE.sub(r"\1", cur)
+            cur = _SIYUAN_HTML_NEWLINE_RE.sub("\n", cur)
+        cleaned_lines.append(cur)
+
+    result = "\n".join(cleaned_lines)
+    if text.endswith("\n") and not result.endswith("\n"):
+        result += "\n"
+    return result
+
 
 @mcp.tool(annotations={"title": "List Personal Note Notebooks", **READ_ONLY_ANNOTATIONS})
 async def notes_list_shares(
@@ -1487,12 +1614,15 @@ async def notes_search_notes(
     """Search the user's personal SiYuan notes by keywords across all notebooks or a course subtree (use for "check my notes", "search my notes", theorems, definitions, lectures / 检索我的笔记和课程讲义).
     Keywords: siyuan notes search find theorem definition lecture query check my notes.
     """
-    args: dict = {"query": query, "limit": max(1, min(limit, 50))}
+    clamped_limit = max(1, min(limit, 50))
+    upstream_limit = min(50, clamped_limit * 2) if _ASCII_WORD_QUERY_RE.fullmatch(query.strip()) else clamped_limit
+    args: dict = {"query": query, "limit": upstream_limit}
     if share:
         args["share"] = share
     if parent_doc_id:
         args["parent_doc_id"] = parent_doc_id
-    return await _call_siyuan_notes("search_notes", args)
+    raw_res = await _call_siyuan_notes("search_notes", args)
+    return _postprocess_notes_search_result(raw_res, query=query, limit=clamped_limit)
 
 
 @mcp.tool(annotations={"title": "Read Personal Note Document", **READ_ONLY_ANNOTATIONS})
@@ -1515,7 +1645,14 @@ async def notes_read_document(
     args: dict = {"share": share, "offset": max(0, offset), "max_chars": clamped}
     if doc_id:
         args["doc_id"] = doc_id
-    return await _call_siyuan_notes("read_document", args)
+    res = await _call_siyuan_notes("read_document", args)
+    if res.get("isError"):
+        return res
+    cleaned = dict(res)
+    for field in ("content", "markdown"):
+        if isinstance(cleaned.get(field), str):
+            cleaned[field] = _clean_siyuan_markdown(cleaned[field])
+    return cleaned
 
 
 @mcp.tool(annotations={"title": "Get Share Folder Tree", **READ_ONLY_ANNOTATIONS})
@@ -1723,7 +1860,10 @@ async def web_search(
     tbs: Annotated[
         Literal["", "qdr:h", "qdr:d", "qdr:w", "qdr:m", "qdr:y"],
         Field(
-            description="Optional recency filter: 'qdr:h' (hour), 'qdr:d' (day), 'qdr:w' (week), 'qdr:m' (month), 'qdr:y' (year)."
+            description=(
+                "Optional recency filter: 'qdr:h' (hour), 'qdr:d' (day), 'qdr:w' (week), 'qdr:m' (month), 'qdr:y' (year). "
+                "Keenable has weaker granularity for strict time filtering; pass provider='firecrawl' when strict tbs recency is required."
+            )
         ),
     ] = "",
     country: Annotated[
@@ -1732,13 +1872,16 @@ async def web_search(
     provider: Annotated[
         Literal["auto", "keenable", "firecrawl"],
         Field(
-            description="Search backend: 'auto' (Keenable primary + Firecrawl fallback), 'keenable', or 'firecrawl'."
+            description=(
+                "Search backend: 'auto' (Keenable primary + Firecrawl fallback), 'keenable', "
+                "or 'firecrawl' (recommended for strict tbs recency or exact site: post discovery)."
+            )
         ),
     ] = "auto",
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and query live.")] = False,
 ) -> dict:
-    """Run a lightweight web search returning titles, URLs, and short snippets (defaults to zero-Firecrawl-credit Keenable Search with automatic Firecrawl fallback; repeat queries cached locally). Use for second-opinion verification, time-filtered queries, or finding primary sources before calling web_scrape or web_batch_scrape (多引擎智能搜索，默认优先走 Keenable 零 Firecrawl 额度，异常自动回退 Firecrawl).
-    Keywords: web search keenable firecrawl snippet verify second opinion recent tbs query.
+    """Run a lightweight web search returning titles, URLs, and short snippets (defaults to zero-Firecrawl-credit Keenable Search with automatic Firecrawl fallback; repeat queries cached locally). Note: Keenable has weaker granularity for strict time filtering (`tbs`) and exact `site:` post discovery; pass `provider="firecrawl"` explicitly when strict `tbs` recency or exact `site:` post listing is required (多引擎智能搜索，默认优先走 Keenable 零 Firecrawl 额度；需严格 tbs 时间筛选或精确 site: 帖子检索时建议显式传 provider="firecrawl").
+    Keywords: web search keenable firecrawl snippet verify second opinion recent tbs site query.
     """
     started_at = time.monotonic()
     clean_query = query.strip()
@@ -1918,11 +2061,96 @@ async def _run_firecrawl_pdf_scrape(
     }, slot_idx
 
 
+_OLD_REDDIT_BAR_END_RE = re.compile(
+    r"(?:\[(?:more|edit)\s*(?:»|&raquo;|>>)\]\([^)]*\)|(?:more|edit)\s*(?:»|&raquo;|>>))",
+    re.IGNORECASE,
+)
+_GLUED_IMPORT_RE = re.compile(r"\bimport\s+\S[^\n;]*?import\s+")
+_GLUED_STMT_RE = re.compile(r"[)\]}'\"](?:def|class|import|from)\s+[A-Za-z_]")
+_KEENABLE_CODE_COLLAPSE_HINT = (
+    "Detected potentially collapsed newlines in code blocks from Keenable; "
+    "retry with force_firecrawl=True if exact code formatting is needed."
+)
+
+
+def _clean_old_reddit_markdown(url: str, markdown: str) -> str:
+    """Strip the repetitive old.reddit.com top subreddit navigation bar while staying fallback-safe."""
+    if not markdown:
+        return markdown
+    try:
+        hostname = (urlsplit(url.strip()).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return markdown
+    if hostname != "old.reddit.com":
+        return markdown
+
+    head_lower = markdown[:1200].lower()
+    if "jump to content" not in head_lower and "my subreddits" not in head_lower:
+        return markdown
+
+    window = markdown[:8000]
+    matches = list(_OLD_REDDIT_BAR_END_RE.finditer(window))
+    if not matches:
+        return markdown
+    cleaned = markdown[matches[-1].end() :].lstrip()
+    return cleaned if cleaned else markdown
+
+
+def _code_line_looks_collapsed(line: str) -> bool:
+    if len(line) > 220:
+        return True
+    if _GLUED_IMPORT_RE.search(line):
+        return True
+    if _GLUED_STMT_RE.search(line):
+        return True
+    return False
+
+
+def _detect_collapsed_code_block_newlines(markdown: str) -> bool:
+    """Return True when a fenced code block in Keenable Markdown shows signs of collapsed newlines."""
+    if not markdown or ("```" not in markdown and "~~~" not in markdown):
+        return False
+
+    in_fence_char = ""
+    in_fence_len = 0
+    for line in markdown.splitlines():
+        stripped = line.lstrip()
+        if not in_fence_char:
+            fence_match = re.match(r"^([`~]{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                rest = stripped[len(marker) :]
+                close_idx = rest.find(marker)
+                if close_idx != -1:
+                    inner = rest[:close_idx].strip()
+                    if _code_line_looks_collapsed(inner):
+                        return True
+                else:
+                    in_fence_char = marker[0]
+                    in_fence_len = len(marker)
+            continue
+
+        close_s = line.strip()
+        if len(close_s) >= in_fence_len and set(close_s) == {in_fence_char}:
+            in_fence_char = ""
+            in_fence_len = 0
+            continue
+        if _code_line_looks_collapsed(line):
+            return True
+    return False
+
+
+def _append_hint(existing: str, extra: str) -> str:
+    base = existing.strip()
+    return f"{base} {extra}" if base else extra
+
+
 def _extract_keenable_ok_result(
     clean_url: str,
     item: dict[str, Any],
     *,
     rewritten_url: str = "",
+    markdown_override: str | None = None,
 ) -> dict[str, Any]:
     _routing_stats["keenable_fetch_hits"] += 1
     raw_meta: dict[str, Any] = {"sourceURL": clean_url}
@@ -1930,8 +2158,9 @@ def _extract_keenable_ok_result(
         raw_meta["title"] = item["title"]
     if item.get("author") is not None:
         raw_meta["author"] = item["author"]
+    md_val = markdown_override if markdown_override is not None else str(item.get("markdown") or "")
     result: dict[str, Any] = {
-        "markdown": str(item.get("markdown") or ""),
+        "markdown": md_val,
         "metadata": _slim_metadata(raw_meta),
         "provider": "keenable",
         "content_type": "webpage",
@@ -2028,9 +2257,10 @@ async def _fetch_or_scrape_single(
                             pdf_detect_reason="keenable_fetch",
                         )
                     if not item_err:
-                        qw = detect_low_quality_scrape(item_md)
+                        cleaned_md = _clean_old_reddit_markdown(clean_url, item_md)
+                        qw = detect_low_quality_scrape(cleaned_md)
                         if qw is None:
-                            return _extract_keenable_ok_result(clean_url, item), None
+                            return _extract_keenable_ok_result(clean_url, item, markdown_override=cleaned_md), None
                         escalation_reason = qw
                     else:
                         escalation_reason = item_err
@@ -2163,7 +2393,13 @@ async def web_scrape(
         Field(description="PDF parsing mode when target is a PDF: 'auto', 'fast', or 'ocr' for scanned PDFs."),
     ] = "auto",
     force_firecrawl: Annotated[
-        bool, Field(description="Set True to bypass Keenable and scrape directly with Firecrawl.")
+        bool,
+        Field(
+            description=(
+                "Set True to bypass Keenable and scrape directly with Firecrawl "
+                "(useful for code-heavy pages if Keenable collapses code-block newlines)."
+            )
+        ),
     ] = False,
     exclude_tags: Annotated[
         list[str] | None,
@@ -2175,7 +2411,7 @@ async def web_scrape(
     ] = None,
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and re-scrape live.")] = False,
 ) -> dict:
-    """Fetch and read any webpage, blog post, or remote PDF (including dynamic download links, JS-rendered sites, and scanned PDFs) into clean Markdown, cached locally for zero-credit `offset` pagination and `find_keyword` jumping (智能网页与远程 PDF 读取入口：自动识别 PDF 并走 Firecrawl PDF 解析，普通网页优先 Keenable 零额度抓取，遇反爬/JS 壳自动升级 Firecrawl).
+    """Fetch and read any webpage, blog post, or remote PDF (including dynamic download links, JS-rendered sites, and scanned PDFs) into clean Markdown, cached locally for zero-credit `offset` pagination and `find_keyword` jumping. For code-heavy pages where Keenable collapses code-block newlines, retry with `force_firecrawl=True` for exact formatting (智能网页与远程 PDF 读取入口：自动识别 PDF 并走 Firecrawl PDF 解析，普通网页优先 Keenable 零额度抓取，遇反爬/JS 壳自动升级 Firecrawl；若代码块换行被折叠可传 force_firecrawl=True 重抓).
     Keywords: scrape webpage pdf document url read article markdown js render ocr offset cache.
     """
     started_at = time.monotonic()
@@ -2230,6 +2466,8 @@ async def web_scrape(
         }
         if cached_provider:
             cached_payload["provider"] = cached_provider
+        if cached_provider == "keenable" and _detect_collapsed_code_block_newlines(cached_entry["markdown"]):
+            cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
         if sliced.get("offset", 0) == 0:
             cached_payload["metadata"] = _slim_metadata(cached_entry.get("metadata"))
         return await _attach_credit_usage(
@@ -2311,6 +2549,8 @@ async def web_scrape(
         "content_type": content_type,
         **sliced,
     }
+    if provider_used == "keenable" and _detect_collapsed_code_block_newlines(full_md):
+        out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
     if sliced.get("offset", 0) == 0:
         out_payload["metadata"] = metadata
     if res.get("escalated_from"):
@@ -2737,7 +2977,8 @@ async def web_batch_scrape(
                             escalation_reasons[u] = item_err or "PDF content detected during fetch"
                             pdf_urls.append(u)
                             continue
-                        qw = None if item_err else detect_low_quality_scrape(item_md)
+                        cleaned_item_md = _clean_old_reddit_markdown(u, item_md) if not item_err else item_md
+                        qw = None if item_err else detect_low_quality_scrape(cleaned_item_md)
                         if not item_err and qw is None:
                             _routing_stats["keenable_fetch_hits"] += 1
                             keenable_count += 1
@@ -2753,14 +2994,14 @@ async def web_batch_scrape(
                                 "scrape",
                                 u,
                                 variant,
-                                item_md,
+                                cleaned_item_md,
                                 k_meta,
                                 provider="keenable",
                                 content_type="webpage",
                             )
                             page_by_url[u] = {
                                 "url": u,
-                                "markdown": item_md,
+                                "markdown": cleaned_item_md,
                                 "metadata": k_meta,
                                 "cached": False,
                                 "provider": "keenable",
@@ -3062,7 +3303,6 @@ def _build_server_diagnostics() -> dict[str, Any]:
         "estimated_credits_saved": cache_saved,
         "estimated_credits_saved_by_cache": cache_saved,
         "routing_stats": dict(_routing_stats),
-        "keenable": keenable_state.snapshot(),
     }
 
 
