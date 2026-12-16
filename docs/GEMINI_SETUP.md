@@ -101,7 +101,7 @@ Paste these **5 cards** into **Settings → Instructions for Gemini / Saved info
 
 ### Card 1: Web Search & Reading Route (`@Notes & Web Scraper`)
 ```text
-Verify external facts, policies, specs, and recent events from live tools and cite real sources. Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups. Stage 2 (@Notes & Web Scraper): Proactively call web_search (Keenable, 0 Firecrawl credits; pass provider="firecrawl" when strict tbs recency or exact site: post discovery is needed) and web_scrape (webpages and remote PDFs with Firecrawl fallback; retry with force_firecrawl=True if Keenable collapses code-block newlines) when accuracy matters, built-in reading is stale or incomplete (JS/PDF), when listing subpages (web_map), or before negative claims ("does not exist / never released"). Read full pages/PDFs via offset or find_keyword; if unmounted, ask me to reply with "@Notes & Web Scraper".
+Verify external facts, policies, specs, and recent events from live tools and cite real sources. Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups. Stage 2 (@Notes & Web Scraper): Proactively call web_search (Keenable, 0 Firecrawl credits; pass provider="firecrawl" when strict tbs recency or exact site: post discovery is needed) and web_scrape (webpages and remote PDFs with Firecrawl fallback; retry with force_firecrawl=True if Keenable collapses code-block newlines or emits keenable_truncated_warning when full text is needed, but keep default Keenable without wait_for_ms on Firecrawl-blocked domains like Reddit) when accuracy matters, built-in reading is stale or incomplete (JS/PDF), when listing subpages (web_map), or before negative claims ("does not exist / never released"). Read full pages/PDFs via offset or find_keyword; if unmounted, ask me to reply with "@Notes & Web Scraper".
 ```
 
 ### Card 2: Unified API Receipt (`Firecrawl` / `Keenable` / `SerpApi`) & Citations
@@ -121,7 +121,7 @@ Always proactively use @GitHub over built-in web search for any GitHub URL, repo
 
 ### Card 5: `@Travel & Scholar` (Flights, Hotels, Travel Explore & Google Scholar)
 ```text
-Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), and hotel price calendars/reviews (hotels_price_calendar, hotels_get_reviews). Via serpapi_raw_search, invoke ONLY specialized engines such as google_travel_explore (flexible low-fare destinations) or google_scholar / google_scholar_author / google_scholar_cite (papers, citations, author profiles)—never routine web queries, to preserve monthly quota. If unmounted when needed, ask me to reply with "@Travel & Scholar". Use ENGLISH keywords in search_tools for hidden tools.
+Proactively use @Travel & Scholar for live flight/hotel searches, cross-region pricing (always pass explicit gl and currency), and hotel price calendars/reviews (hotels_price_calendar, hotels_get_reviews). Via serpapi_raw_search, invoke ONLY specialized engines such as google_travel_explore (flexible low-fare destinations) or google_scholar / google_scholar_author / google_scholar_cite (papers, citations, author profiles; pass json_restrictor on google_scholar/google_scholar_author to keep payloads compact)—never routine web queries, to preserve monthly quota. If unmounted when needed, ask me to reply with "@Travel & Scholar". Use ENGLISH keywords in search_tools for hidden tools.
 ```
 
 ---
