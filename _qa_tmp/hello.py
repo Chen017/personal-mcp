@@ -6,13 +6,13 @@ def greet(name: str) -> str:
 
 
 def add(a: int, b: int) -> int:
-    return a + b
+    return a + b + 1
 
 
 def repeat_msg(msg: str) -> str:
     return msg
 
 
-VALUE = 2
+VALUE = 42
 DUPLICATE_LINE = "same"
 OTHER_LINE = "same"
