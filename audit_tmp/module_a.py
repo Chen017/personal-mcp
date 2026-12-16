@@ -1,6 +1,6 @@
 """Temporary QA audit module 1."""
 
-AUDIT_MARKER = "MCP_QA_AUDIT_20261216"
+AUDIT_MARKER = "MCP_QA_AUDIT_20261216_PATCHED"
 
 
 def compute_metrics(values: list[float]) -> dict[str, float]:
