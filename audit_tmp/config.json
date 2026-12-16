@@ -1,0 +1,5 @@
+{
+  "audit": true,
+  "branch": "test/mcp-audit-20261216",
+  "targets": ["github", "notes_web", "travel_serpapi"]
+}
