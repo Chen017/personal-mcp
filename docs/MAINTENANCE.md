@@ -37,7 +37,7 @@ This guide documents repository layout, module ownership, architectural invarian
 │   └── MAINTENANCE.md              # This file
 ├── servers/
 │   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (5) + Smart Web Router (5)
-│   ├── github_personal.py          # Server 2: GitHub REST API wrapper (30)
+│   ├── github_personal.py          # Server 2: GitHub REST API wrapper (31)
 │   ├── travel_serpapi.py           # Server 3: Travel & SerpApi Google Flights/Hotels wrapper (9)
 │   └── dashboard.py                # Server 4: Independent probe & analytics dashboard (:8103)
 ├── tests/

@@ -214,6 +214,7 @@ async def test_bm25_english_recall_top3() -> None:
         ("delete remove stale feature branch", {"gh_delete_branch"}),
         ("update close reopen issue state labels", {"gh_update_issue"}),
         ("update close reopen pull request base branch", {"gh_update_pull_request"}),
+        ("merge pull request squash ci gate delete branch", {"gh_merge_pull_request"}),
     ]
     async with Client(github_personal.mcp) as c2:
         for query, expected_any in server2_queries:

@@ -37,7 +37,9 @@ from common.github_helpers import (
     _try_strip_line_number_prefixes,
     _validate_files_syntax,
     _validate_repo_path,
+    apply_unified_diff_hunks,
     build_delete_tree_entries,
+    parse_unified_diff,
 )
 from common.github_helpers import (
     _check_file_syntax as _check_file_syntax,
@@ -1238,24 +1240,26 @@ async def gh_patch_files(
     repo: Annotated[str, Field(description="Repository name without owner prefix.")],
     branch: Annotated[str, Field(description="Target branch name to commit to.")],
     file_paths: Annotated[
-        list[str],
+        list[str] | None,
         Field(
-            description="Parallel list of repository-relative file paths (no leading slash). Repeat a path to apply multiple sequential patches to that file; may be empty if delete_paths is provided."
+            description="Parallel list of repository-relative file paths (no leading slash). Repeat a path (or pass a single path to broadcast across all edits) to apply multiple sequential patches; omit when using unified_diff or delete_paths only."
         ),
-    ],
+    ] = None,
     old_strings: Annotated[
-        list[str],
+        list[str] | None,
         Field(
-            description="Parallel list of exact unique text snippets to replace (without 'N: ' line prefixes). Pass empty string '' ONLY to create a brand-new file that does not yet exist on branch."
+            description="Parallel list of exact unique text snippets to replace (without 'N: ' line prefixes). Pass empty string '' ONLY to create a brand-new file that does not yet exist on branch; omit when using unified_diff."
         ),
-    ],
+    ] = None,
     new_strings: Annotated[
-        list[str],
+        list[str] | None,
         Field(
-            description="Parallel list of replacement text snippets (or full file content when old_strings[i] == '' for file creation)."
+            description="Parallel list of replacement text snippets (or full file content when old_strings[i] == '' for file creation); omit when using unified_diff."
         ),
-    ],
-    message: Annotated[str, Field(description="Git commit message for the atomic commit.")],
+    ] = None,
+    message: Annotated[
+        str, Field(description="Git commit message for the atomic commit (required when dry_run=False).")
+    ] = "",
     expected_head_sha: Annotated[
         str, Field(description="Optional expected branch HEAD commit SHA for optimistic concurrency locking.")
     ] = "",
@@ -1281,11 +1285,17 @@ async def gh_patch_files(
             description="Set true to bypass lightweight server-side syntax validation (.py/.json/.toml/.yml/.sh) before committing (default false)."
         ),
     ] = False,
+    unified_diff: Annotated[
+        str,
+        Field(
+            description="Optional standard `git diff` / unified diff patch string covering modifications, creations, deletions, and renames in one atomic commit (mutually exclusive with file_paths/old_strings/new_strings/delete_paths)."
+        ),
+    ] = "",
 ) -> dict:
-    """Apply targeted search-and-replace patches, create new files (old_string=''), and/or delete files (delete_paths) in a single atomic commit.
+    """Apply targeted search-and-replace patches, a standard `git diff` unified_diff, create new files (old_string=''), and/or delete files (delete_paths) in a single atomic commit.
     Prefer this tool over gh_create_or_update_file whenever modifying existing medium/large files:
-    only pass short unique old_strings/new_strings snippets (without `N: ` line-number prefixes).
-    Repeating a path in file_paths applies multiple sequential patches to that file before committing.
+    either pass a standard unified_diff string, or pass short unique old_strings/new_strings snippets (without `N: ` line-number prefixes).
+    For single-file multi-hunk edits, you may pass a 1-element file_paths list and it will automatically broadcast to all old_strings/new_strings entries.
     Passing old_string="" creates a new file (rejected if the path already exists on the branch).
     Ask for confirmation before committing directly to main/default branches or deleting files (delete_paths); feature-branch edits can run directly (or pass dry_run=True to preview the diff).
     """
@@ -1297,65 +1307,141 @@ async def gh_patch_files(
     branch, branch_err = _validate_ref_name(branch, "branch")
     if branch_err:
         return {"isError": True, "error": branch_err}
-    if len(file_paths) != len(old_strings) or len(file_paths) != len(new_strings):
-        return _format_array_length_mismatch(
-            [("file_paths", file_paths), ("old_strings", old_strings), ("new_strings", new_strings)]
-        )
-
-    clean_deletes: list[str] = []
-    for raw_del in delete_paths or []:
-        clean_del, del_err = _validate_repo_path(raw_del)
-        if del_err:
-            return {"isError": True, "error": del_err}
-        if clean_del not in clean_deletes:
-            clean_deletes.append(clean_del)
-
-    if not file_paths and not clean_deletes:
-        return {
-            "isError": True,
-            "error": "Provide at least one entry in file_paths or delete_paths.",
-        }
+    if not dry_run and not message.strip():
+        return {"isError": True, "error": "Commit message must not be empty."}
 
     patches: list[tuple[str, str, str]] = []
     create_paths: dict[str, str] = {}
-    patch_paths_set: set[str] = set()
-    for raw_path, old_str, new_str in zip(file_paths, old_strings, new_strings, strict=True):
-        clean_path, path_err = _validate_repo_path(raw_path)
-        if path_err:
-            return {"isError": True, "error": path_err}
-        if not old_str:
+    clean_deletes: list[str] = []
+    diff_modifies: dict[str, list[dict[str, Any]]] = {}
+    diff_renames: list[tuple[str, str, list[dict[str, Any]]]] = []
+
+    if unified_diff.strip():
+        if file_paths or old_strings or new_strings or delete_paths:
+            return {
+                "isError": True,
+                "error": (
+                    "Cannot combine unified_diff with file_paths, old_strings, new_strings, or delete_paths. "
+                    "Use either unified_diff alone or the parallel-list parameters."
+                ),
+            }
+        diff_ops, diff_err = parse_unified_diff(unified_diff)
+        if diff_err:
+            return {"isError": True, "error": diff_err}
+
+        seen_diff_targets: set[str] = set()
+        for op in diff_ops:
+            action = op["action"]
+            if action == "create":
+                clean_new, path_err = _validate_repo_path(op["new_path"])
+                if path_err:
+                    return {"isError": True, "error": path_err}
+                if clean_new in seen_diff_targets:
+                    return {"isError": True, "error": f"Duplicate unified_diff target path '{clean_new}'."}
+                seen_diff_targets.add(clean_new)
+                new_text, _, apply_err = apply_unified_diff_hunks("", op["hunks"], path=clean_new)
+                if apply_err:
+                    return {"isError": True, "error": apply_err}
+                create_paths[clean_new] = new_text
+            elif action == "delete":
+                clean_old, path_err = _validate_repo_path(op["old_path"])
+                if path_err:
+                    return {"isError": True, "error": path_err}
+                if clean_old in seen_diff_targets:
+                    return {"isError": True, "error": f"Duplicate unified_diff target path '{clean_old}'."}
+                seen_diff_targets.add(clean_old)
+                clean_deletes.append(clean_old)
+            elif action == "modify":
+                clean_path, path_err = _validate_repo_path(op["new_path"])
+                if path_err:
+                    return {"isError": True, "error": path_err}
+                if clean_path in seen_diff_targets:
+                    return {"isError": True, "error": f"Duplicate unified_diff target path '{clean_path}'."}
+                seen_diff_targets.add(clean_path)
+                if not op["hunks"]:
+                    return {"isError": True, "error": f"Unified diff for '{clean_path}' contains no hunks."}
+                diff_modifies[clean_path] = op["hunks"]
+            elif action == "rename":
+                clean_old, old_err = _validate_repo_path(op["old_path"])
+                if old_err:
+                    return {"isError": True, "error": old_err}
+                clean_new, new_err = _validate_repo_path(op["new_path"])
+                if new_err:
+                    return {"isError": True, "error": new_err}
+                if clean_old in seen_diff_targets or clean_new in seen_diff_targets:
+                    return {
+                        "isError": True,
+                        "error": f"Duplicate unified_diff path in rename '{clean_old}' -> '{clean_new}'.",
+                    }
+                seen_diff_targets.add(clean_old)
+                seen_diff_targets.add(clean_new)
+                diff_renames.append((clean_old, clean_new, op["hunks"]))
+                clean_deletes.append(clean_old)
+    else:
+        fp_list = list(file_paths or [])
+        old_list = list(old_strings or [])
+        new_list = list(new_strings or [])
+
+        # Single-file broadcast: allow [single_path] with N old_strings & N new_strings
+        if len(fp_list) == 1 and len(old_list) == len(new_list) and len(old_list) > 1:
+            fp_list = fp_list * len(old_list)
+
+        if len(fp_list) != len(old_list) or len(fp_list) != len(new_list):
+            return _format_array_length_mismatch(
+                [("file_paths", fp_list), ("old_strings", old_list), ("new_strings", new_list)]
+            )
+
+        for raw_del in delete_paths or []:
+            clean_del, del_err = _validate_repo_path(raw_del)
+            if del_err:
+                return {"isError": True, "error": del_err}
+            if clean_del not in clean_deletes:
+                clean_deletes.append(clean_del)
+
+        if not fp_list and not clean_deletes:
+            return {
+                "isError": True,
+                "error": "Provide at least one entry in file_paths, delete_paths, or unified_diff.",
+            }
+
+        patch_paths_set: set[str] = set()
+        for raw_path, old_str, new_str in zip(fp_list, old_list, new_list, strict=True):
+            clean_path, path_err = _validate_repo_path(raw_path)
+            if path_err:
+                return {"isError": True, "error": path_err}
+            if not old_str:
+                if clean_path in create_paths:
+                    return {
+                        "isError": True,
+                        "error": f"Duplicate creation entry (empty old_string) for '{clean_path}'.",
+                    }
+                if clean_path in patch_paths_set:
+                    return {
+                        "isError": True,
+                        "error": f"Cannot mix empty old_string creation with patches for the same file '{clean_path}'.",
+                    }
+                create_paths[clean_path] = new_str
+                continue
             if clean_path in create_paths:
-                return {
-                    "isError": True,
-                    "error": f"Duplicate creation entry (empty old_string) for '{clean_path}'.",
-                }
-            if clean_path in patch_paths_set:
                 return {
                     "isError": True,
                     "error": f"Cannot mix empty old_string creation with patches for the same file '{clean_path}'.",
                 }
-            create_paths[clean_path] = new_str
-            continue
-        if clean_path in create_paths:
-            return {
-                "isError": True,
-                "error": f"Cannot mix empty old_string creation with patches for the same file '{clean_path}'.",
-            }
-        if old_str == new_str:
-            return {
-                "isError": True,
-                "error": f"No-op patch for '{clean_path}': old_string and new_string are identical.",
-            }
-        patch_paths_set.add(clean_path)
-        patches.append((clean_path, old_str, new_str))
+            if old_str == new_str:
+                return {
+                    "isError": True,
+                    "error": f"No-op patch for '{clean_path}': old_string and new_string are identical.",
+                }
+            patch_paths_set.add(clean_path)
+            patches.append((clean_path, old_str, new_str))
 
-    all_touched = set(create_paths) | patch_paths_set
-    overlap = all_touched & set(clean_deletes)
-    if overlap:
-        return {
-            "isError": True,
-            "error": f"Paths cannot appear in both file_paths and delete_paths: {sorted(overlap)}.",
-        }
+        all_touched = set(create_paths) | patch_paths_set
+        overlap = all_touched & set(clean_deletes)
+        if overlap:
+            return {
+                "isError": True,
+                "error": f"Paths cannot appear in both file_paths and delete_paths: {sorted(overlap)}.",
+            }
 
     repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
@@ -1419,7 +1505,29 @@ async def gh_patch_files(
                     False,
                 )
 
-        unique_paths = list(dict.fromkeys(p for p, _, _ in patches))
+        rename_dests = [dest for _, dest, _ in diff_renames]
+        for dest_path in rename_dests:
+            exists_already = False
+            if dest_path in tree_index:
+                exists_already = True
+            elif tree_truncated:
+                raw_check, check_err = await _fetch_file_raw_at_ref(owner, repo, dest_path, parent_commit_sha)
+                if raw_check is not None or (check_err and "not found" not in check_err.lower()):
+                    exists_already = True
+            if exists_already:
+                return (
+                    {
+                        "isError": True,
+                        "error": f"Cannot rename to '{dest_path}': destination already exists on branch '{branch}'.",
+                    },
+                    False,
+                )
+
+        unique_paths = list(
+            dict.fromkeys(
+                [p for p, _, _ in patches] + list(diff_modifies.keys()) + [src_p for src_p, _, _ in diff_renames]
+            )
+        )
         file_states: dict[str, dict] = {}
         for clean_path in unique_paths:
             raw_bytes, fetch_err = await _fetch_file_raw_at_ref(owner, repo, clean_path, parent_commit_sha)
@@ -1493,6 +1601,31 @@ async def gh_patch_files(
             st["work_text"] = buf.replace(target_old, target_new, 1)
             st["edits"] += 1
 
+        for clean_path, hunks in diff_modifies.items():
+            st = file_states[clean_path]
+            new_work, applied_cnt, hunk_err = apply_unified_diff_hunks(st["work_text"], hunks, path=clean_path)
+            if hunk_err:
+                patch_errors.append({"path": clean_path, "error": hunk_err})
+                continue
+            st["work_text"] = new_work
+            st["edits"] += applied_cnt
+
+        rename_results: list[tuple[str, str, str, str, int, list[str], list[str]]] = []
+        rename_src_set = {src_p for src_p, _, _ in diff_renames}
+        for src_path, dest_path, hunks in diff_renames:
+            st = file_states[src_path]
+            new_work = st["work_text"]
+            applied_cnt = 0
+            if hunks:
+                new_work, applied_cnt, hunk_err = apply_unified_diff_hunks(new_work, hunks, path=src_path)
+                if hunk_err:
+                    patch_errors.append({"path": src_path, "error": hunk_err})
+                    continue
+            final_text = new_work.replace("\n", "\r\n") if st["restore_crlf"] else new_work
+            orig_lines_lf = st["orig_text"].replace("\r\n", "\n").splitlines()
+            new_lines_lf = new_work.replace("\r\n", "\n").splitlines()
+            rename_results.append((src_path, dest_path, final_text, st["mode"], applied_cnt, orig_lines_lf, new_lines_lf))
+
         if patch_errors:
             first_err = patch_errors[0]
             if len(patch_errors) == 1:
@@ -1524,6 +1657,8 @@ async def gh_patch_files(
         any_net_change = bool(create_paths or clean_deletes)
 
         for clean_path in unique_paths:
+            if clean_path in rename_src_set:
+                continue
             st = file_states[clean_path]
             final_text = st["work_text"].replace("\n", "\r\n") if st["restore_crlf"] else st["work_text"]
             if final_text != st["orig_text"]:
@@ -1552,6 +1687,40 @@ async def gh_patch_files(
                     "action": "modified",
                     "mode": st["mode"],
                     "edits_applied": st["edits"],
+                    "old_lines": len(orig_lines_lf),
+                    "new_lines": len(new_lines_lf),
+                    "additions": additions,
+                    "deletions": deletions,
+                }
+            )
+
+        for src_path, dest_path, final_text, mode, applied_cnt, orig_lines_lf, new_lines_lf in rename_results:
+            any_net_change = True
+            diff_lines = list(
+                difflib.unified_diff(
+                    orig_lines_lf,
+                    new_lines_lf,
+                    fromfile=f"a/{src_path}",
+                    tofile=f"b/{dest_path}",
+                    lineterm="",
+                )
+            )
+            additions = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+            deletions = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+            total_additions += additions
+            total_deletions += deletions
+            if diff_lines:
+                diff_chunks.append("\n".join(diff_lines))
+            else:
+                diff_chunks.append(f"rename from {src_path}\nrename to {dest_path}")
+            final_files.append((dest_path, final_text, mode))
+            files_summary.append(
+                {
+                    "path": dest_path,
+                    "renamed_from": src_path,
+                    "action": "renamed",
+                    "mode": mode,
+                    "edits_applied": applied_cnt,
                     "old_lines": len(orig_lines_lf),
                     "new_lines": len(new_lines_lf),
                     "additions": additions,
@@ -1589,7 +1758,8 @@ async def gh_patch_files(
             )
 
         for clean_del in clean_deletes:
-            diff_chunks.append(f"--- a/{clean_del}\n+++ /dev/null")
+            if clean_del not in rename_src_set:
+                diff_chunks.append(f"--- a/{clean_del}\n+++ /dev/null")
             files_summary.append(
                 {
                     "path": clean_del,
@@ -3508,6 +3678,202 @@ async def gh_update_pull_request(
                 ),
             }
         )
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
+@mcp.tool(annotations={"title": "Merge Pull Request (Write)", **WRITE_ANNOTATIONS})
+async def gh_merge_pull_request(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    pull_number: Annotated[int, Field(description="Pull request number to merge (must be >= 1).")],
+    merge_method: Annotated[
+        Literal["squash", "merge", "rebase"],
+        Field(description="Merge strategy: 'squash' (default), 'merge', or 'rebase'."),
+    ] = "squash",
+    expected_head_sha: Annotated[
+        str,
+        Field(
+            description="Optional expected PR head commit SHA for optimistic concurrency locking (strongly recommended)."
+        ),
+    ] = "",
+    commit_title: Annotated[
+        str, Field(description="Optional custom merge commit title. Leave empty to use GitHub default.")
+    ] = "",
+    commit_message: Annotated[
+        str, Field(description="Optional custom merge commit message body. Leave empty to use GitHub default.")
+    ] = "",
+    require_ci_success: Annotated[
+        bool,
+        Field(
+            description="When true (default), verify all latest GitHub Actions workflow runs for the PR head SHA have completed with success/skipped/neutral before merging."
+        ),
+    ] = True,
+    delete_branch: Annotated[
+        bool,
+        Field(
+            description="When true, delete the PR head branch after a successful merge (same-repo non-default branches only; default false)."
+        ),
+    ] = False,
+) -> dict:
+    """Merge an open GitHub Pull Request with optional CI gate, optimistic head SHA lock, and post-merge branch cleanup.
+    Ask for explicit confirmation before merging into main/default branches unless the user has already requested merging.
+    Keywords: github merge pull request pr squash rebase ship ci gate delete branch.
+    """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    if err := _check_write_allowed(owner):
+        return {"isError": True, "error": err}
+    if pull_number < 1:
+        return {"isError": True, "error": "pull_number must be >= 1."}
+
+    repo_base = _repo_api(owner, repo)
+    expected_sha = expected_head_sha.strip()
+    try:
+        pr = await _gh_request("GET", f"{repo_base}/pulls/{pull_number}")
+        if pr.get("merged"):
+            return {"isError": True, "error": f"PR #{pull_number} is already merged."}
+        pr_state = str(pr.get("state") or "").lower()
+        if pr_state != "open":
+            return {"isError": True, "error": f"PR #{pull_number} is not open (state='{pr_state}')."}
+        if pr.get("draft"):
+            return {"isError": True, "error": f"PR #{pull_number} is a draft pull request and cannot be merged."}
+
+        head_obj = pr.get("head") or {}
+        base_obj = pr.get("base") or {}
+        pr_head_sha = str(head_obj.get("sha") or "")
+        pr_head_ref = str(head_obj.get("ref") or "")
+        pr_base_ref = str(base_obj.get("ref") or "")
+        head_repo_full = str((head_obj.get("repo") or {}).get("full_name") or "")
+        default_branch = str((base_obj.get("repo") or {}).get("default_branch") or "")
+        html_url = str(pr.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pull_number}")
+
+        if expected_sha and pr_head_sha != expected_sha:
+            return {
+                "isError": True,
+                "error": (
+                    f"PR #{pull_number} head SHA mismatch: expected '{expected_sha}', got '{pr_head_sha}'. "
+                    "Inspect the latest commits on the PR before merging."
+                ),
+            }
+
+        mergeable_state = str(pr.get("mergeable_state") or "").lower()
+        if pr.get("mergeable") is False or mergeable_state == "dirty":
+            return {
+                "isError": True,
+                "error": f"PR #{pull_number} has merge conflicts (mergeable_state='{mergeable_state or 'dirty'}').",
+            }
+
+        ci_status = "skipped"
+        checked_workflows = 0
+        if require_ci_success and pr_head_sha:
+            runs_data = await _gh_request(
+                "GET",
+                f"{repo_base}/actions/runs",
+                params={"head_sha": pr_head_sha, "per_page": 30},
+            )
+            runs = runs_data.get("workflow_runs") or []
+            if not runs:
+                ci_status = "no_runs"
+            else:
+                latest_by_wf: dict[str, dict[str, Any]] = {}
+                for run in runs:
+                    wf_key = str(run.get("workflow_id") or run.get("name") or run.get("id"))
+                    prev = latest_by_wf.get(wf_key)
+                    if prev is None or int(run.get("id") or 0) > int(prev.get("id") or 0):
+                        latest_by_wf[wf_key] = run
+                checked_workflows = len(latest_by_wf)
+                blocking_runs: list[dict[str, Any]] = []
+                for run in latest_by_wf.values():
+                    r_status = str(run.get("status") or "").lower()
+                    r_conc = str(run.get("conclusion") or "").lower()
+                    if r_status != "completed" or r_conc not in {"success", "skipped", "neutral"}:
+                        blocking_runs.append(
+                            {
+                                "id": run.get("id"),
+                                "name": run.get("name") or "",
+                                "status": r_status,
+                                "conclusion": r_conc or None,
+                                "html_url": run.get("html_url") or "",
+                            }
+                        )
+                if blocking_runs:
+                    summary = ", ".join(
+                        f"{b['name']} ({b['status']}/{b['conclusion'] or 'pending'})" for b in blocking_runs
+                    )
+                    return {
+                        "isError": True,
+                        "error": (
+                            f"PR #{pull_number} blocked by require_ci_success=True for head {pr_head_sha[:7]}: {summary}."
+                        ),
+                        "blocking_runs": blocking_runs,
+                    }
+                ci_status = "passed"
+
+        merge_payload: dict[str, Any] = {"merge_method": merge_method}
+        if pr_head_sha:
+            merge_payload["sha"] = pr_head_sha
+        if commit_title.strip():
+            merge_payload["commit_title"] = commit_title.strip()
+        if commit_message.strip():
+            merge_payload["commit_message"] = commit_message.strip()
+
+        merge_res = await _gh_request("PUT", f"{repo_base}/pulls/{pull_number}/merge", json=merge_payload)
+        if not merge_res.get("merged"):
+            return {
+                "isError": True,
+                "error": merge_res.get("message") or f"GitHub refused to merge PR #{pull_number}.",
+            }
+
+        merge_commit_sha = str(merge_res.get("sha") or "")
+        branch_deleted = False
+        branch_delete_warning = ""
+        if delete_branch and pr_head_ref:
+            same_repo = not head_repo_full or head_repo_full.lower() == f"{owner}/{repo}".lower()
+            protected_ref = pr_head_ref in {pr_base_ref, default_branch}
+            if not same_repo:
+                branch_delete_warning = f"Skipped deleting fork branch '{pr_head_ref}' ({head_repo_full})."
+            elif protected_ref:
+                branch_delete_warning = f"Skipped deleting base/default branch '{pr_head_ref}'."
+            else:
+                try:
+                    await _gh_request("DELETE", f"{repo_base}/git/refs/heads/{_encode_ref_path(pr_head_ref)}")
+                    branch_deleted = True
+                except Exception as del_exc:
+                    branch_delete_warning = (
+                        f"PR merged, but deleting branch '{pr_head_ref}' failed: {format_http_error('GitHub', del_exc)}"
+                    )
+
+        out: dict[str, Any] = {
+            "number": pull_number,
+            "merged": True,
+            "merge_method": merge_method,
+            "merge_commit_sha": merge_commit_sha,
+            "head_ref": pr_head_ref,
+            "head_sha": pr_head_sha,
+            "base_ref": pr_base_ref,
+            "ci_status": ci_status,
+            "checked_workflows": checked_workflows,
+            "branch_deleted": branch_deleted,
+            "html_url": html_url,
+            "change_receipt": _build_change_receipt(
+                action="merge_pull_request",
+                owner=owner,
+                repo=repo,
+                branch=pr_base_ref,
+                commit_sha=merge_commit_sha,
+                number=pull_number,
+                html_url=html_url,
+                summary_line=(
+                    f"{owner}/{repo} PR #{pull_number} merged into {pr_base_ref} "
+                    f"({merge_method}, {merge_commit_sha[:7]})"
+                ),
+            ),
+        }
+        if branch_delete_warning:
+            out["branch_delete_warning"] = branch_delete_warning
+        return _with_rate_limit_warning(out)
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 

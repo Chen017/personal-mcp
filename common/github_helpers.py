@@ -466,7 +466,7 @@ def _build_change_receipt(
         receipt["short_sha"] = commit_sha[:7]
     if base_commit_sha and commit_sha:
         receipt["compare_url"] = f"https://github.com/{owner}/{repo}/compare/{base_commit_sha[:7]}...{commit_sha[:7]}"
-    if branch and branch not in {"main", "master"} and action != "delete_branch":
+    if branch and branch not in {"main", "master"} and action not in {"delete_branch", "merge_pull_request"}:
         receipt["new_pr_url"] = f"https://github.com/{owner}/{repo}/compare/{quote(branch, safe='/')}?expand=1"
     if files_changed is not None:
         receipt["files_changed"] = files_changed
@@ -479,3 +479,318 @@ def _build_change_receipt(
     if comment_id is not None:
         receipt["comment_id"] = comment_id
     return receipt
+
+
+_UNIFIED_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIFF_GIT_RE = re.compile(r'^diff --git (?:"?a/(.+?)"?|a/(\S+)) (?:"?b/(.+?)"?|b/(\S+))$')
+
+
+def _strip_diff_path(raw: str, prefix: str) -> str:
+    """Normalize a path from a unified diff `---` / `+++` header line."""
+    # Strip optional trailing timestamp after a tab (standard `diff -u` output)
+    path = raw.split("\t", 1)[0].strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        path = path[1:-1]
+    if path == "/dev/null":
+        return "/dev/null"
+    if path.startswith(prefix):
+        path = path[len(prefix) :]
+    return path
+
+
+def parse_unified_diff(diff_text: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse a standard `git diff` / `diff -u` unified diff into per-file operations.
+
+    Returns `(file_ops, error_message)`. Each item in `file_ops` has:
+      - `action`: `"modify"` | `"create"` | `"delete"` | `"rename"`
+      - `old_path`: str (empty for create)
+      - `new_path`: str (empty for delete)
+      - `hunks`: list[dict] with `old_start`, `old_count`, `new_start`, `new_count`, `old_lines`, `new_lines`
+    """
+    if not diff_text or not diff_text.strip():
+        return [], "unified_diff must not be empty."
+
+    raw_lines = diff_text.replace("\r\n", "\n").split("\n")
+    # Drop trailing empty split element when diff_text ends with "\n"
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    file_ops: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    cur_hunk: dict[str, Any] | None = None
+    last_line_kind = ""  # " ", "-", "+"
+
+    def _finish_hunk() -> str | None:
+        nonlocal in_hunk, cur_hunk, old_rem, new_rem, last_line_kind
+        if cur_hunk is not None:
+            if old_rem != 0 or new_rem != 0:
+                return (
+                    f"Malformed unified diff hunk in '{(cur or {}).get('new_path') or (cur or {}).get('old_path') or '?'}': "
+                    f"line count mismatch (remaining old={old_rem}, new={new_rem})."
+                )
+            assert cur is not None
+            cur["hunks"].append(cur_hunk)
+        in_hunk = False
+        cur_hunk = None
+        old_rem = 0
+        new_rem = 0
+        last_line_kind = ""
+        return None
+
+    def _finish_file() -> str | None:
+        nonlocal cur
+        if cur is None:
+            return None
+        if err := _finish_hunk():
+            return err
+        old_p = cur.get("old_path") or ""
+        new_p = cur.get("new_path") or ""
+        if cur.get("is_new") or old_p == "/dev/null":
+            action = "create"
+            old_p = ""
+            if not new_p or new_p == "/dev/null":
+                return "Malformed unified diff: created file is missing destination path."
+        elif cur.get("is_deleted") or new_p == "/dev/null":
+            action = "delete"
+            new_p = ""
+            if not old_p or old_p == "/dev/null":
+                return "Malformed unified diff: deleted file is missing source path."
+        elif old_p and new_p and old_p != new_p:
+            action = "rename"
+        elif new_p or old_p:
+            action = "modify"
+            path = new_p or old_p
+            old_p = path
+            new_p = path
+        else:
+            return "Malformed unified diff: file header missing paths."
+
+        file_ops.append(
+            {
+                "action": action,
+                "old_path": old_p,
+                "new_path": new_p,
+                "hunks": cur["hunks"],
+            }
+        )
+        cur = None
+        return None
+
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        line = raw_lines[idx]
+        idx += 1
+
+        # Inside an active hunk: consume lines strictly according to old_rem / new_rem
+        # so lines like `---` (Markdown rule / YAML frontmatter) are never mistaken for file headers.
+        if in_hunk and cur_hunk is not None:
+            if line.startswith("\\ No newline at end of file"):
+                if last_line_kind in {" ", "-"} and cur_hunk["old_lines"]:
+                    cur_hunk["old_lines"][-1] = cur_hunk["old_lines"][-1].rstrip("\n")
+                if last_line_kind in {" ", "+"} and cur_hunk["new_lines"]:
+                    cur_hunk["new_lines"][-1] = cur_hunk["new_lines"][-1].rstrip("\n")
+                if old_rem == 0 and new_rem == 0 and (err := _finish_hunk()):
+                    return [], err
+                continue
+
+            if old_rem == 0 and new_rem == 0:
+                if err := _finish_hunk():
+                    return [], err
+                # Fall through to parse this line as next hunk or file header
+            else:
+                if line.startswith(" "):
+                    if old_rem <= 0 or new_rem <= 0:
+                        return [], f"Malformed unified diff: unexpected context line '{line[:60]}'."
+                    text = line[1:] + "\n"
+                    cur_hunk["old_lines"].append(text)
+                    cur_hunk["new_lines"].append(text)
+                    old_rem -= 1
+                    new_rem -= 1
+                    last_line_kind = " "
+                elif line.startswith("-"):
+                    if old_rem <= 0:
+                        return [], f"Malformed unified diff: unexpected deletion line '{line[:60]}'."
+                    cur_hunk["old_lines"].append(line[1:] + "\n")
+                    old_rem -= 1
+                    last_line_kind = "-"
+                elif line.startswith("+"):
+                    if new_rem <= 0:
+                        return [], f"Malformed unified diff: unexpected addition line '{line[:60]}'."
+                    cur_hunk["new_lines"].append(line[1:] + "\n")
+                    new_rem -= 1
+                    last_line_kind = "+"
+                elif line == "" and old_rem > 0 and new_rem > 0:
+                    # Tolerate editors/clipboards that strip trailing space on empty context lines
+                    cur_hunk["old_lines"].append("\n")
+                    cur_hunk["new_lines"].append("\n")
+                    old_rem -= 1
+                    new_rem -= 1
+                    last_line_kind = " "
+                else:
+                    return [], f"Malformed unified diff: unexpected line inside hunk: '{line[:60]}'."
+
+                # Wait to finish hunk if the very next line is `\ No newline at end of file`
+                if (
+                    old_rem == 0
+                    and new_rem == 0
+                    and (idx >= total or not raw_lines[idx].startswith("\\ No newline"))
+                    and (err := _finish_hunk())
+                ):
+                    return [], err
+                continue
+
+        if line.startswith("diff --git "):
+            if err := _finish_file():
+                return [], err
+            m_git = _DIFF_GIT_RE.match(line)
+            old_git = (m_git.group(1) or m_git.group(2)) if m_git else ""
+            new_git = (m_git.group(3) or m_git.group(4)) if m_git else ""
+            cur = {
+                "old_path": old_git,
+                "new_path": new_git,
+                "is_new": False,
+                "is_deleted": False,
+                "hunks": [],
+            }
+            continue
+
+        if line.startswith(("Binary files ", "GIT binary patch")):
+            return [], "Binary patches are not supported in unified_diff."
+
+        if line.startswith("--- "):
+            # Start a new file record if this diff lacks `diff --git` headers or already saw `+++`
+            if cur is None or cur.get("saw_plus"):
+                if err := _finish_file():
+                    return [], err
+                cur = {"old_path": "", "new_path": "", "is_new": False, "is_deleted": False, "hunks": []}
+            cur["old_path"] = _strip_diff_path(line[4:], "a/")
+            continue
+
+        if line.startswith("+++ "):
+            if cur is None:
+                return [], "Malformed unified diff: found '+++' without preceding '---'."
+            cur["new_path"] = _strip_diff_path(line[4:], "b/")
+            cur["saw_plus"] = True
+            continue
+
+        if cur is not None:
+            if line.startswith("new file mode "):
+                cur["is_new"] = True
+                continue
+            if line.startswith("deleted file mode "):
+                cur["is_deleted"] = True
+                continue
+            if line.startswith("rename from "):
+                cur["old_path"] = line[len("rename from ") :].strip()
+                continue
+            if line.startswith("rename to "):
+                cur["new_path"] = line[len("rename to ") :].strip()
+                continue
+            if line.startswith(("index ", "old mode ", "new mode ", "similarity index ", "dissimilarity index ")):
+                continue
+
+        m_hunk = _UNIFIED_HUNK_RE.match(line)
+        if m_hunk:
+            if cur is None:
+                return [], "Malformed unified diff: found '@@' hunk header without file header."
+            old_start = int(m_hunk.group(1))
+            old_count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            new_start = int(m_hunk.group(3))
+            new_count = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            cur_hunk = {
+                "old_start": old_start,
+                "old_count": old_count,
+                "new_start": new_start,
+                "new_count": new_count,
+                "old_lines": [],
+                "new_lines": [],
+            }
+            old_rem = old_count
+            new_rem = new_count
+            in_hunk = True
+            last_line_kind = ""
+            if old_rem == 0 and new_rem == 0 and (err := _finish_hunk()):
+                return [], err
+            continue
+
+    if err := _finish_file():
+        return [], err
+
+    if not file_ops:
+        return (
+            [],
+            "No valid file patches found in unified_diff (expected standard `git diff` or `---`/`+++`/`@@` headers).",
+        )
+
+    return file_ops, None
+
+
+def apply_unified_diff_hunks(
+    orig_text: str,
+    hunks: list[dict[str, Any]],
+    *,
+    path: str = "",
+) -> tuple[str, int, str | None]:
+    """Apply parsed unified diff hunks to LF-normalized `orig_text`.
+
+    Returns `(new_text, hunks_applied, error_message)`.
+    Uses exact (`fuzz=0`) line matching at the hunk's expected offset, falling back to
+    a unique exact match anywhere in the file if line numbers shifted slightly.
+    """
+    lines = orig_text.splitlines(keepends=True)
+    running_offset = 0
+    applied = 0
+
+    for hunk_idx, hunk in enumerate(hunks):
+        old_seq: list[str] = hunk["old_lines"]
+        new_seq: list[str] = hunk["new_lines"]
+        old_start: int = hunk["old_start"]
+
+        if not old_seq:
+            # Pure insertion (e.g. @@ -0,0 +1,N @@ or @@ -K,0 +K+1,N @@)
+            insert_at = max(0, min(len(lines), old_start + running_offset))
+            lines[insert_at:insert_at] = new_seq
+            running_offset += len(new_seq)
+            applied += 1
+            continue
+
+        expected_idx = max(0, old_start - 1 + running_offset)
+        seq_len = len(old_seq)
+
+        if lines[expected_idx : expected_idx + seq_len] == old_seq:
+            match_idx = expected_idx
+        else:
+            # Search for a unique exact match if line numbers drifted
+            matches = [i for i in range(len(lines) - seq_len + 1) if lines[i : i + seq_len] == old_seq]
+            if len(matches) == 1:
+                match_idx = matches[0]
+            elif len(matches) > 1:
+                locs = ", ".join(f"L{m + 1}" for m in matches[:6])
+                return (
+                    orig_text,
+                    applied,
+                    (
+                        f"Unified diff hunk #{hunk_idx + 1} in '{path}' did not match at expected line "
+                        f"L{expected_idx + 1} and matched {len(matches)} locations ({locs}). "
+                        "Re-generate the diff against the latest branch HEAD."
+                    ),
+                )
+            else:
+                return (
+                    orig_text,
+                    applied,
+                    (
+                        f"Unified diff hunk #{hunk_idx + 1} in '{path}' (expected around L{old_start}) "
+                        "could not be matched cleanly against the target file."
+                    ),
+                )
+
+        lines[match_idx : match_idx + seq_len] = new_seq
+        running_offset = match_idx - (old_start - 1) + (len(new_seq) - seq_len)
+        applied += 1
+
+    return "".join(lines), applied, None

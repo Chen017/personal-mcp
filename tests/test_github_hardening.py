@@ -1478,3 +1478,393 @@ async def test_check_ci_success_returns_compact_jobs_and_failure_trims_artifact_
             assert log_requests == 1
     finally:
         github_personal.set_test_transport(None)
+
+
+def test_parse_and_apply_unified_diff_helpers() -> None:
+    """Verify unified diff parser handles multi-file ops, `---` lines inside hunks, EOF newlines, and binary guards."""
+    from common.github_helpers import apply_unified_diff_hunks, parse_unified_diff
+
+    # 1) Removing a Markdown `---` rule inside a hunk must NOT split file headers
+    md_diff = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1,4 +1,3 @@\n"
+        " # Title\n"
+        "----\n"
+        " \n"
+        " Body\n"
+    )
+    ops, err = parse_unified_diff(md_diff)
+    assert err is None
+    assert len(ops) == 1
+    assert ops[0]["action"] == "modify"
+    new_md, applied, apply_err = apply_unified_diff_hunks("# Title\n---\n\nBody\n", ops[0]["hunks"], path="README.md")
+    assert apply_err is None
+    assert applied == 1
+    assert new_md == "# Title\n\nBody\n"
+
+    # 2) `\ No newline at end of file` preservation
+    no_eol_diff = (
+        "--- a/tiny.txt\n"
+        "+++ b/tiny.txt\n"
+        "@@ -1,2 +1,2 @@\n"
+        " line1\n"
+        "-old_last\n"
+        "\\ No newline at end of file\n"
+        "+new_last\n"
+        "\\ No newline at end of file\n"
+    )
+    ops2, err2 = parse_unified_diff(no_eol_diff)
+    assert err2 is None
+    out2, applied2, apply_err2 = apply_unified_diff_hunks("line1\nold_last", ops2[0]["hunks"], path="tiny.txt")
+    assert apply_err2 is None
+    assert applied2 == 1
+    assert out2 == "line1\nnew_last"
+
+    # 3) Drifted line number falls back to unique exact match; ambiguous multi-match rejected
+    drift_diff = "--- a/mod.py\n+++ b/mod.py\n@@ -1,2 +1,2 @@\n def target():\n-    return 1\n+    return 2\n"
+    ops3, err3 = parse_unified_diff(drift_diff)
+    assert err3 is None
+    drifted_src = "# header\n# extra\ndef target():\n    return 1\n"
+    out3, _, apply_err3 = apply_unified_diff_hunks(drifted_src, ops3[0]["hunks"], path="mod.py")
+    assert apply_err3 is None
+    assert "return 2" in out3
+
+    ambiguous_src = "# header\ndef target():\n    return 1\ndef target():\n    return 1\n"
+    _, _, ambig_err = apply_unified_diff_hunks(ambiguous_src, ops3[0]["hunks"], path="mod.py")
+    assert ambig_err is not None
+    assert "matched 2 locations" in ambig_err
+
+    # 4) Binary patch is rejected cleanly
+    bin_diff = "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n"
+    _, bin_err = parse_unified_diff(bin_diff)
+    assert bin_err is not None
+    assert "Binary" in bin_err
+
+
+@pytest.mark.asyncio
+async def test_gh_patch_files_broadcast_and_unified_diff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify gh_patch_files single-file broadcast and atomic unified_diff (modify + create + delete + rename)."""
+    monkeypatch.setenv("GITHUB_PAT", "ghp_test_token")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+
+    files_on_branch = {
+        "app.py": b"def alpha():\r\n    return 1\r\n\r\ndef beta():\r\n    return 2\r\n",
+        "legacy.py": b"OLD = True\n",
+        "old_name.py": b"NAME = 'old'\n",
+    }
+    created_blobs: list[str] = []
+    submitted_trees: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+
+        if request.method == "GET" and path == "/repos/alice/demo/git/ref/heads/feat/diff":
+            return httpx.Response(200, json={"object": {"sha": "base1111111111"}})
+        if request.method == "GET" and path == "/repos/alice/demo/git/commits/base1111111111":
+            return httpx.Response(200, json={"tree": {"sha": "tree1111111111"}})
+        if request.method == "GET" and path == "/repos/alice/demo/git/trees/tree1111111111":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"path": fp, "type": "blob", "mode": "100644", "sha": f"sha_{fp}"} for fp in files_on_branch
+                    ],
+                },
+            )
+        if request.method == "GET" and path.startswith("/repos/alice/demo/contents/"):
+            rel = path.split("/contents/", 1)[1]
+            if rel in files_on_branch:
+                return httpx.Response(
+                    200,
+                    json={"encoding": "base64", "content": base64.b64encode(files_on_branch[rel]).decode("ascii")},
+                )
+            return httpx.Response(404, json={"message": "Not Found"})
+        if request.method == "POST" and path == "/repos/alice/demo/git/blobs":
+            created_blobs.append(body["content"])
+            return httpx.Response(201, json={"sha": f"blob_{len(created_blobs)}"})
+        if request.method == "POST" and path == "/repos/alice/demo/git/trees":
+            submitted_trees.append(body["tree"])
+            return httpx.Response(201, json={"sha": "newtree2222222"})
+        if request.method == "POST" and path == "/repos/alice/demo/git/commits":
+            return httpx.Response(201, json={"sha": "newcommit33333"})
+        if request.method == "PATCH" and path == "/repos/alice/demo/git/refs/heads/feat/diff":
+            return httpx.Response(200, json={"object": {"sha": "newcommit33333"}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 1) Single-file broadcast: 1 file_paths entry + 2 old_strings + 2 new_strings
+            r_bcast = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "feat/diff",
+                        "file_paths": ["app.py"],
+                        "old_strings": ["return 1", "return 2"],
+                        "new_strings": ["return 10", "return 20"],
+                        "message": "test: single-file broadcast",
+                        "dry_run": True,
+                    },
+                )
+            )
+            assert r_bcast["dry_run"] is True
+            assert r_bcast["files_summary"][0]["edits_applied"] == 2
+            assert "+    return 10" in r_bcast["diff_preview"]
+            assert "+    return 20" in r_bcast["diff_preview"]
+
+            # 2) Mutual exclusion guard: unified_diff + file_paths rejected
+            r_mix = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "feat/diff",
+                        "file_paths": ["app.py"],
+                        "old_strings": ["return 1"],
+                        "new_strings": ["return 10"],
+                        "unified_diff": "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def alpha():\n-    return 1\n+    return 10\n",
+                        "message": "bad mix",
+                    },
+                )
+            )
+            assert r_mix["isError"] is True
+            assert "Cannot combine unified_diff" in r_mix["error"]
+
+            # 3) Full atomic unified_diff: modify (preserving CRLF) + create + delete + rename
+            full_diff = (
+                "diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -1,5 +1,5 @@\n"
+                " def alpha():\n"
+                "-    return 1\n"
+                "+    return 42\n"
+                " \n"
+                " def beta():\n"
+                "     return 2\n"
+                "diff --git a/new_mod.py b/new_mod.py\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/new_mod.py\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+VALUE = 123\n"
+                "+OK = True\n"
+                "diff --git a/legacy.py b/legacy.py\n"
+                "deleted file mode 100644\n"
+                "--- a/legacy.py\n"
+                "+++ /dev/null\n"
+                "@@ -1 +0,0 @@\n"
+                "-OLD = True\n"
+                "diff --git a/old_name.py b/new_name.py\n"
+                "similarity index 80%\n"
+                "rename from old_name.py\n"
+                "rename to new_name.py\n"
+                "--- a/old_name.py\n"
+                "+++ b/new_name.py\n"
+                "@@ -1 +1 @@\n"
+                "-NAME = 'old'\n"
+                "+NAME = 'new'\n"
+            )
+            r_diff = _parse_payload(
+                await client.call_tool(
+                    "gh_patch_files",
+                    {
+                        "owner": "alice",
+                        "repo": "demo",
+                        "branch": "feat/diff",
+                        "unified_diff": full_diff,
+                        "message": "feat: apply atomic unified diff",
+                    },
+                )
+            )
+            assert r_diff.get("isError") is not True
+            assert r_diff["commit_sha"] == "newcommit33333"
+            actions = {item["path"]: item["action"] for item in r_diff["files_summary"]}
+            assert actions["app.py"] == "modified"
+            assert actions["new_mod.py"] == "created"
+            assert actions["new_name.py"] == "renamed"
+            assert actions["legacy.py"] == "deleted"
+            assert actions["old_name.py"] == "deleted"
+            # Verify CRLF was preserved on app.py blob
+            assert any("return 42\r\n" in b for b in created_blobs)
+            # Verify both legacy.py and old_name.py have sha=None delete entries in tree
+            deleted_in_tree = {e["path"] for e in submitted_trees[-1] if e.get("sha") is None}
+            assert deleted_in_tree == {"legacy.py", "old_name.py"}
+    finally:
+        github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_gh_merge_pull_request_gates_and_branch_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify gh_merge_pull_request stays BM25-hidden, enforces CI/SHA/state gates, and optionally cleans up branch."""
+    monkeypatch.setenv("GITHUB_PAT", "ghp_test_token")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+
+    pr_state_map: dict[int, dict] = {
+        10: {
+            "number": 10,
+            "state": "open",
+            "merged": False,
+            "draft": True,
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "aaa1111", "ref": "feat/draft", "repo": {"full_name": "alice/app"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+            "html_url": _gh_url("/alice/app/pull/10"),
+        },
+        11: {
+            "number": 11,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "bbb2222", "ref": "feat/ci-fail", "repo": {"full_name": "alice/app"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+            "html_url": _gh_url("/alice/app/pull/11"),
+        },
+        12: {
+            "number": 12,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "ccc3333", "ref": "feat/ship-it", "repo": {"full_name": "alice/app"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+            "html_url": _gh_url("/alice/app/pull/12"),
+        },
+    }
+    runs_by_sha: dict[str, list[dict]] = {
+        "bbb2222": [
+            {"id": 101, "workflow_id": 1, "name": "CI", "status": "completed", "conclusion": "failure"},
+        ],
+        # Same workflow_id=1 had an older failure (id=201) and a newer retry success (id=202) -> must pass!
+        "ccc3333": [
+            {"id": 201, "workflow_id": 1, "name": "CI", "status": "completed", "conclusion": "failure"},
+            {"id": 202, "workflow_id": 1, "name": "CI", "status": "completed", "conclusion": "success"},
+        ],
+    }
+    merge_calls: list[dict] = []
+    deleted_refs: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+
+        if request.method == "GET" and path.startswith("/repos/alice/app/pulls/"):
+            num = int(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json=pr_state_map[num])
+        if request.method == "GET" and path == "/repos/alice/app/actions/runs":
+            sha = request.url.params.get("head_sha", "")
+            return httpx.Response(200, json={"workflow_runs": runs_by_sha.get(sha, [])})
+        if request.method == "PUT" and path == "/repos/alice/app/pulls/12/merge":
+            merge_calls.append(body)
+            return httpx.Response(200, json={"merged": True, "sha": "merge9999999", "message": "Merged"})
+        if request.method == "DELETE" and path == "/repos/alice/app/git/refs/heads/feat/ship-it":
+            deleted_refs.append(path)
+            return httpx.Response(204)
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 1) Must stay hidden from pinned list_tools (exposed count remains 15)
+            visible = {t.name for t in await client.list_tools()}
+            assert "gh_merge_pull_request" not in visible
+
+            # 2) Owner write guard fail-closed
+            r_owner = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_merge_pull_request",
+                        "arguments": {"owner": "other", "repo": "app", "pull_number": 12},
+                    },
+                )
+            )
+            assert r_owner["isError"] is True
+            assert "GITHUB_ALLOWED_WRITE_OWNERS" in r_owner["error"]
+
+            # 3) Draft PR refused
+            r_draft = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_merge_pull_request",
+                        "arguments": {"owner": "alice", "repo": "app", "pull_number": 10},
+                    },
+                )
+            )
+            assert r_draft["isError"] is True
+            assert "draft" in r_draft["error"].lower()
+
+            # 4) Head SHA mismatch refused
+            r_sha = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_merge_pull_request",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "pull_number": 12,
+                            "expected_head_sha": "wrongsha",
+                        },
+                    },
+                )
+            )
+            assert r_sha["isError"] is True
+            assert "head SHA mismatch" in r_sha["error"]
+
+            # 5) CI failure blocks merge when require_ci_success=True (default)
+            r_ci_fail = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_merge_pull_request",
+                        "arguments": {"owner": "alice", "repo": "app", "pull_number": 11},
+                    },
+                )
+            )
+            assert r_ci_fail["isError"] is True
+            assert "require_ci_success" in r_ci_fail["error"]
+            assert len(r_ci_fail["blocking_runs"]) == 1
+            assert merge_calls == []
+
+            # 6) Latest retry passed -> squash merge succeeds & deletes feature branch
+            r_ok = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_merge_pull_request",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "pull_number": 12,
+                            "expected_head_sha": "ccc3333",
+                            "merge_method": "squash",
+                            "delete_branch": True,
+                        },
+                    },
+                )
+            )
+            assert r_ok.get("isError") is not True
+            assert r_ok["merged"] is True
+            assert r_ok["merge_commit_sha"] == "merge9999999"
+            assert r_ok["ci_status"] == "passed"
+            assert r_ok["checked_workflows"] == 1
+            assert r_ok["branch_deleted"] is True
+            assert r_ok["change_receipt"]["action"] == "merge_pull_request"
+            assert merge_calls == [{"merge_method": "squash", "sha": "ccc3333"}]
+            assert deleted_refs == ["/repos/alice/app/git/refs/heads/feat/ship-it"]
+    finally:
+        github_personal.set_test_transport(None)
