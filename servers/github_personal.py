@@ -80,6 +80,10 @@ _GH_SCOPE_QUALIFIER_RE = re.compile(
     r"(?:^|\s)-?(?:author|assignee|involves|mentions|commenter|reviewed-by|review-requested|user|org|repo):",
     re.IGNORECASE,
 )
+_GH_KIND_QUALIFIER_RE = re.compile(
+    r"(?:^|\s)-?(?:is:(?:pr|pull-request|issue)|type:(?:pr|issue))(?=\s|$)",
+    re.IGNORECASE,
+)
 _JSONC_FILENAMES = {
     "tsconfig.json",
     "jsconfig.json",
@@ -195,9 +199,10 @@ Prefer working on a feature branch and opening a Pull Request. Only ask for expl
 - Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (pass short unique snippets without `N: ` line-number prefixes).
 - Use `gh_push_multiple_files` to create, update, or delete multiple files (`delete_paths`) in a single atomic commit.
 - Whenever any write tool succeeds (excluding `dry_run=True`), append one concise receipt line at the very end of the reply from its `change_receipt` field (`summary_line` and clickable `html_url`, plus `new_pr_url` or `compare_url` if present), and briefly mention `rate_limit_warning` if returned.
-For hidden read-only & download tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
+For hidden read-only, download & cleanup tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), raw workflow run history (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
 - Code download: generate zip/tarball download URL (`gh_get_archive_download_url`).
+- Branch & issue/PR cleanup: delete non-default branches (`gh_delete_branch`), update/close/reopen issues (`gh_update_issue`), or update/close/reopen pull requests (`gh_update_pull_request`).
 """.strip()
 
 
@@ -208,7 +213,7 @@ mcp = FastMCP(
     instructions=SERVER_INSTRUCTIONS,
     transforms=[
         AnnotatedBM25SearchTransform(
-            max_results=6,
+            max_results=10,
             always_visible=PINNED_TOOLS,
             search_tool_name="search_tools",
             call_tool_name="call_tool",
@@ -877,7 +882,7 @@ def _build_change_receipt(
         receipt["short_sha"] = commit_sha[:7]
     if base_commit_sha and commit_sha:
         receipt["compare_url"] = f"https://github.com/{owner}/{repo}/compare/{base_commit_sha[:7]}...{commit_sha[:7]}"
-    if branch and branch not in {"main", "master"}:
+    if branch and branch not in {"main", "master"} and action != "delete_branch":
         receipt["new_pr_url"] = f"https://github.com/{owner}/{repo}/compare/{quote(branch, safe='/')}?expand=1"
     if files_changed is not None:
         receipt["files_changed"] = files_changed
@@ -1094,6 +1099,16 @@ async def gh_get_file_contents(
     find_keyword: Annotated[
         str, Field(description="Optional case-insensitive keyword to jump directly to matching lines.")
     ] = "",
+    occurrence: Annotated[
+        int,
+        Field(description="1-based match index to jump to when find_keyword is provided (default 1)."),
+    ] = 1,
+    context_lines: Annotated[
+        int | None,
+        Field(
+            description="Optional number of context lines before and after the matched line when find_keyword is provided (>= 0)."
+        ),
+    ] = None,
     max_chars: Annotated[int | None, Field(description="Optional character budget cap for the returned slice.")] = None,
     include_line_numbers: Annotated[
         bool,
@@ -1109,6 +1124,10 @@ async def gh_get_file_contents(
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
     if slug_err:
         return {"isError": True, "error": slug_err}
+    if occurrence < 1:
+        return {"isError": True, "error": "occurrence must be >= 1."}
+    if context_lines is not None and context_lines < 0:
+        return {"isError": True, "error": "context_lines must be >= 0."}
     repo_base = _repo_api(owner, repo)
     try:
         clean_path = path.strip().lstrip("/")
@@ -1153,9 +1172,34 @@ async def gh_get_file_contents(
         kw_info: dict | None = None
         if kw:
             kw_info = search_lines(raw_text, kw, start_line=start_line)
-            if kw_info["first_match_line"] is not None:
-                slice_start = max(1, kw_info["first_match_line"] - 20)
-                slice_end = end_line if (end_line is not None and end_line >= slice_start) else None
+            min_line = max(1, start_line)
+            kw_lower = kw.lower()
+            eligible_matches = [
+                idx
+                for idx, line in enumerate(raw_text.splitlines(), start=1)
+                if idx >= min_line and kw_lower in line.lower()
+            ]
+            total_matches = len(eligible_matches)
+            kw_info["total_matches"] = total_matches
+            if total_matches > 0:
+                effective_occurrence = min(occurrence, total_matches)
+                matched_line = eligible_matches[effective_occurrence - 1]
+                kw_info["matched_occurrence"] = effective_occurrence
+                kw_info["matched_line"] = matched_line
+                if occurrence > total_matches:
+                    kw_info["note"] = (
+                        f"Requested occurrence {occurrence} exceeds {total_matches} match(es) at or after line {min_line}; "
+                        f"showing occurrence {effective_occurrence} (line {matched_line})."
+                    )
+                if context_lines is not None:
+                    slice_start = max(1, matched_line - context_lines)
+                    ctx_end = matched_line + context_lines
+                    slice_end: int | None = (
+                        min(ctx_end, end_line) if (end_line is not None and end_line >= slice_start) else ctx_end
+                    )
+                else:
+                    slice_start = max(1, matched_line - 20)
+                    slice_end = end_line if (end_line is not None and end_line >= slice_start) else None
                 sliced = slice_lines(
                     raw_text,
                     start_line=slice_start,
@@ -1165,11 +1209,13 @@ async def gh_get_file_contents(
                     include_line_numbers=include_line_numbers,
                 )
             else:
-                kw_info["note"] = f"Keyword '{kw}' not found at or after line {max(1, start_line)}."
+                kw_info["matched_occurrence"] = 0
+                kw_info["matched_line"] = None
+                kw_info["note"] = f"Keyword '{kw}' not found at or after line {min_line}."
                 sliced = {
                     "total_lines": len(raw_text.splitlines()),
-                    "start_line": max(1, start_line),
-                    "end_line": max(0, max(1, start_line) - 1),
+                    "start_line": min_line,
+                    "end_line": max(0, min_line - 1),
                     "truncated": False,
                     "truncated_by_chars": False,
                     "content": "",
@@ -1607,6 +1653,7 @@ async def gh_create_or_update_file(
                 commit_sha = res["commit"]["sha"]
                 html_url = res["content"]["html_url"]
                 action = "update_file" if current_sha else "create_file"
+                verb = "created" if action == "create_file" else "updated"
                 return _with_rate_limit_warning(
                     {
                         "path": res["content"]["path"],
@@ -1620,7 +1667,7 @@ async def gh_create_or_update_file(
                             commit_sha=commit_sha,
                             files_changed=1,
                             html_url=html_url,
-                            summary_line=f"{owner}/{repo}@{branch} ({commit_sha[:7]}): updated {res['content']['path']}",
+                            summary_line=f"{owner}/{repo}@{branch} ({commit_sha[:7]}): {verb} {res['content']['path']}",
                         ),
                     }
                 )
@@ -2460,6 +2507,12 @@ async def gh_push_multiple_files(
 
         commit_sha = new_commit["sha"]
         html_url = new_commit.get("html_url", "")
+        summary_parts: list[str] = []
+        if clean_updates:
+            summary_parts.append(f"updated {len(clean_updates)} file(s)")
+        if clean_deletes:
+            summary_parts.append(f"deleted {len(clean_deletes)} file(s)")
+        summary_detail = ", ".join(summary_parts) or "no file changes"
         result: dict = {
             "branch": branch,
             "commit_sha": commit_sha,
@@ -2474,11 +2527,7 @@ async def gh_push_multiple_files(
                 base_commit_sha=parent_commit_sha,
                 files_changed=len(clean_updates) + len(clean_deletes),
                 html_url=html_url,
-                summary_line=(
-                    f"{owner}/{repo}@{branch} ({commit_sha[:7]}): "
-                    f"updated {len(clean_updates)} file(s)"
-                    + (f", deleted {len(clean_deletes)} file(s)" if clean_deletes else "")
-                ),
+                summary_line=f"{owner}/{repo}@{branch} ({commit_sha[:7]}): {summary_detail}",
             ),
         }
         if clean_deletes:
@@ -3480,6 +3529,24 @@ async def gh_get_archive_download_url(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
+def _serialize_search_issue_item(item: dict[str, Any]) -> dict[str, Any]:
+    repo_url = item.get("repository_url") or ""
+    repo_full_name = repo_url.split("/repos/", 1)[1] if "/repos/" in repo_url else ""
+    return {
+        "repo": repo_full_name,
+        "number": item["number"],
+        "kind": "pr" if "pull_request" in item else "issue",
+        "title": item["title"],
+        "state": item["state"],
+        "draft": bool(item.get("draft", False)),
+        "author": (item.get("user") or {}).get("login", ""),
+        "labels": [lb["name"] for lb in item.get("labels", [])],
+        "comments": item.get("comments", 0),
+        "updated_at": item.get("updated_at", ""),
+        "html_url": item["html_url"],
+    }
+
+
 @mcp.tool(annotations={"title": "Search Cross-Repo Issues & Pull Requests", **READ_ANNOTATIONS})
 async def gh_search_my_issues_and_prs(
     query: Annotated[str, Field(description="Optional free-text search terms or GitHub search qualifiers.")] = "",
@@ -3500,49 +3567,77 @@ async def gh_search_my_issues_and_prs(
     Keywords: github search cross-repo across all repos my open issues pull requests author me global.
     """
     try:
-        qualifiers: list[str] = []
+        scope_quals: list[str] = []
         clean_query = query.strip()
         if author.strip():
-            qualifiers.append(f"author:{author.strip()}")
+            scope_quals.append(f"author:{author.strip()}")
         elif not _GH_SCOPE_QUALIFIER_RE.search(clean_query):
             target_author = _default_owner() or "@me"
             if target_author:
-                qualifiers.append(f"author:{target_author}")
+                scope_quals.append(f"author:{target_author}")
+        tail_quals: list[str] = []
+        if state in {"open", "closed"}:
+            tail_quals.append(f"is:{state}")
+        if clean_query:
+            tail_quals.append(clean_query)
+
+        clamped_limit = max(1, min(limit, 50))
+        if kind == "all" and not _GH_KIND_QUALIFIER_RE.search(clean_query):
+            q_pr = " ".join([*scope_quals, "is:pr", *tail_quals])
+            q_issue = " ".join([*scope_quals, "is:issue", *tail_quals])
+            pr_data, issue_data = await asyncio.gather(
+                _gh_request(
+                    "GET",
+                    "/search/issues",
+                    params={"q": q_pr, "sort": "updated", "order": "desc", "per_page": clamped_limit},
+                ),
+                _gh_request(
+                    "GET",
+                    "/search/issues",
+                    params={"q": q_issue, "sort": "updated", "order": "desc", "per_page": clamped_limit},
+                ),
+            )
+            seen: set[str | tuple[str, int]] = set()
+            merged: list[dict[str, Any]] = []
+            for raw_item in [*(pr_data.get("items") or []), *(issue_data.get("items") or [])]:
+                serialized = _serialize_search_issue_item(raw_item)
+                dedup_key: str | tuple[str, int] = (
+                    serialized["html_url"]
+                    if serialized.get("html_url")
+                    else (str(serialized["repo"]), int(serialized["number"]))
+                )
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                merged.append(serialized)
+            merged.sort(key=lambda it: str(it.get("updated_at") or ""), reverse=True)
+            items = merged[:clamped_limit]
+            total_count = int(pr_data.get("total_count", 0)) + int(issue_data.get("total_count", 0))
+            base_q = " ".join([*scope_quals, *tail_quals])
+            return _with_rate_limit_warning(
+                {
+                    "query": base_q,
+                    "queries": [q_pr, q_issue],
+                    "total_count": total_count,
+                    "count": len(items),
+                    "items": items,
+                },
+                resource="search",
+            )
+
+        qualifiers = list(scope_quals)
         if kind == "pr":
             qualifiers.append("is:pr")
         elif kind == "issue":
             qualifiers.append("is:issue")
-        if state in {"open", "closed"}:
-            qualifiers.append(f"is:{state}")
-        if clean_query:
-            qualifiers.append(clean_query)
-
+        qualifiers.extend(tail_quals)
         q = " ".join(qualifiers)
-        clamped_limit = max(1, min(limit, 50))
         data = await _gh_request(
             "GET",
             "/search/issues",
             params={"q": q, "sort": "updated", "order": "desc", "per_page": clamped_limit},
         )
-        items = []
-        for item in (data.get("items") or [])[:clamped_limit]:
-            repo_url = item.get("repository_url") or ""
-            repo_full_name = repo_url.split("/repos/", 1)[1] if "/repos/" in repo_url else ""
-            items.append(
-                {
-                    "repo": repo_full_name,
-                    "number": item["number"],
-                    "kind": "pr" if "pull_request" in item else "issue",
-                    "title": item["title"],
-                    "state": item["state"],
-                    "draft": bool(item.get("draft", False)),
-                    "author": (item.get("user") or {}).get("login", ""),
-                    "labels": [lb["name"] for lb in item.get("labels", [])],
-                    "comments": item.get("comments", 0),
-                    "updated_at": item.get("updated_at", ""),
-                    "html_url": item["html_url"],
-                }
-            )
+        items = [_serialize_search_issue_item(item) for item in (data.get("items") or [])[:clamped_limit]]
         return _with_rate_limit_warning(
             {
                 "query": q,
@@ -3551,6 +3646,243 @@ async def gh_search_my_issues_and_prs(
                 "items": items,
             },
             resource="search",
+        )
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
+# ==================== BM25 隐藏清理/维护写工具（3 个） ====================
+
+
+@mcp.tool(annotations={"title": "Delete Non-Default Branch (Write)", **WRITE_ANNOTATIONS})
+async def gh_delete_branch(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    branch: Annotated[
+        str,
+        Field(description="Non-default branch name to delete (e.g. 'feat/old-experiment'). Default branch is refused."),
+    ],
+) -> dict:
+    """Delete a non-default Git branch in a GitHub repository (refuses to delete the repository's default branch).
+    Keywords: github delete remove cleanup prune stale feature branch git ref heads.
+    """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    if err := _check_write_allowed(owner):
+        return {"isError": True, "error": err}
+    branch, branch_err = _validate_ref_name(branch, "branch")
+    if branch_err:
+        return {"isError": True, "error": branch_err}
+
+    repo_base = _repo_api(owner, repo)
+    try:
+        repo_meta = await _gh_request("GET", repo_base)
+        default_branch = str(repo_meta.get("default_branch") or "").strip()
+        if not default_branch:
+            return {
+                "isError": True,
+                "error": f"Unable to verify default branch for {owner}/{repo}; refusing to delete '{branch}'.",
+            }
+        if branch == default_branch:
+            return {
+                "isError": True,
+                "error": f"Refusing to delete default branch '{default_branch}' of {owner}/{repo}.",
+            }
+        async with _get_branch_write_lock(owner, repo, branch):
+            try:
+                await _gh_request("DELETE", f"{repo_base}/git/refs/heads/{_encode_ref_path(branch)}")
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {404, 422}:
+                    return {
+                        "isError": True,
+                        "error": (
+                            f"Branch '{branch}' does not exist or cannot be deleted in {owner}/{repo} "
+                            f"(HTTP {exc.response.status_code})."
+                        ),
+                    }
+                raise
+        html_url = f"https://github.com/{owner}/{repo}/branches"
+        return _with_rate_limit_warning(
+            {
+                "owner": owner,
+                "repo": repo,
+                "branch": branch,
+                "deleted": True,
+                "html_url": html_url,
+                "change_receipt": _build_change_receipt(
+                    action="delete_branch",
+                    owner=owner,
+                    repo=repo,
+                    branch=branch,
+                    html_url=html_url,
+                    summary_line=f"{owner}/{repo}: deleted branch {branch}",
+                ),
+            }
+        )
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
+@mcp.tool(annotations={"title": "Update or Close Issue (Write)", **WRITE_ANNOTATIONS})
+async def gh_update_issue(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    issue_number: Annotated[int, Field(description="Issue number to update (must be >= 1).")],
+    state: Annotated[
+        str, Field(description="Optional new issue state: 'open' or 'closed'. Leave empty to keep current state.")
+    ] = "",
+    state_reason: Annotated[
+        str,
+        Field(description="Optional state reason: 'completed', 'not_planned', or 'reopened'. Leave empty to omit."),
+    ] = "",
+    title: Annotated[str, Field(description="Optional updated issue title. Leave empty to keep current title.")] = "",
+    body: Annotated[str, Field(description="Optional updated Markdown body. Leave empty to keep current body.")] = "",
+    labels: Annotated[
+        list[str] | None,
+        Field(description="Optional full list of label names to set on the issue (pass [] to clear labels)."),
+    ] = None,
+) -> dict:
+    """Update, close, or reopen an existing GitHub Issue (state, state_reason, title, body, labels).
+    Keywords: github update edit close reopen issue state reason title body labels cleanup triage.
+    """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    if err := _check_write_allowed(owner):
+        return {"isError": True, "error": err}
+    if issue_number < 1:
+        return {"isError": True, "error": "issue_number must be >= 1."}
+
+    clean_state = state.strip().lower()
+    if clean_state and clean_state not in {"open", "closed"}:
+        return {"isError": True, "error": f"Invalid state '{state}': must be 'open' or 'closed'."}
+    clean_reason = state_reason.strip().lower()
+    if clean_reason and clean_reason not in {"completed", "not_planned", "reopened"}:
+        return {
+            "isError": True,
+            "error": f"Invalid state_reason '{state_reason}': must be 'completed', 'not_planned', or 'reopened'.",
+        }
+
+    payload: dict[str, Any] = {}
+    if clean_state:
+        payload["state"] = clean_state
+    if clean_reason:
+        payload["state_reason"] = clean_reason
+    if title != "":
+        payload["title"] = title
+    if body != "":
+        payload["body"] = body
+    if labels is not None:
+        payload["labels"] = labels
+
+    if not payload:
+        return {
+            "isError": True,
+            "error": "At least one field (state, state_reason, title, body, or labels) must be provided.",
+        }
+
+    try:
+        res = await _gh_request("PATCH", f"{_repo_api(owner, repo)}/issues/{issue_number}", json=payload)
+        updated_fields = ", ".join(payload.keys())
+        html_url = res.get("html_url", f"https://github.com/{owner}/{repo}/issues/{issue_number}")
+        res_state = res.get("state", clean_state or "")
+        return _with_rate_limit_warning(
+            {
+                "number": res.get("number", issue_number),
+                "state": res_state,
+                "state_reason": res.get("state_reason"),
+                "title": res.get("title", title),
+                "labels": [lb["name"] for lb in res.get("labels", []) if isinstance(lb, dict) and "name" in lb],
+                "html_url": html_url,
+                "change_receipt": _build_change_receipt(
+                    action="update_issue",
+                    owner=owner,
+                    repo=repo,
+                    number=issue_number,
+                    html_url=html_url,
+                    summary_line=f"{owner}/{repo} Issue #{issue_number}: updated {updated_fields} (state={res_state})",
+                ),
+            }
+        )
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
+@mcp.tool(annotations={"title": "Update or Close Pull Request (Write)", **WRITE_ANNOTATIONS})
+async def gh_update_pull_request(
+    owner: Annotated[str, Field(description="Repository owner (must be in GITHUB_ALLOWED_WRITE_OWNERS).")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    pull_number: Annotated[int, Field(description="Pull request number to update (must be >= 1).")],
+    state: Annotated[
+        str, Field(description="Optional new PR state: 'open' or 'closed' (no merge capability). Leave empty to omit.")
+    ] = "",
+    title: Annotated[str, Field(description="Optional updated PR title. Leave empty to keep current title.")] = "",
+    body: Annotated[
+        str, Field(description="Optional updated Markdown PR body. Leave empty to keep current body.")
+    ] = "",
+    base: Annotated[
+        str, Field(description="Optional new base branch name to retarget the PR. Leave empty to keep current base.")
+    ] = "",
+) -> dict:
+    """Update, close, or reopen an existing GitHub Pull Request (state, title, body, base branch; no merge capability).
+    Keywords: github update edit close reopen pull request pr state title body base branch cleanup.
+    """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    if err := _check_write_allowed(owner):
+        return {"isError": True, "error": err}
+    if pull_number < 1:
+        return {"isError": True, "error": "pull_number must be >= 1."}
+
+    clean_state = state.strip().lower()
+    if clean_state and clean_state not in {"open", "closed"}:
+        return {"isError": True, "error": f"Invalid state '{state}': must be 'open' or 'closed'."}
+
+    clean_base = ""
+    if base.strip():
+        clean_base, base_err = _validate_ref_name(base, "base")
+        if base_err:
+            return {"isError": True, "error": base_err}
+
+    payload: dict[str, Any] = {}
+    if clean_state:
+        payload["state"] = clean_state
+    if title != "":
+        payload["title"] = title
+    if body != "":
+        payload["body"] = body
+    if clean_base:
+        payload["base"] = clean_base
+
+    if not payload:
+        return {
+            "isError": True,
+            "error": "At least one field (state, title, body, or base) must be provided.",
+        }
+
+    try:
+        res = await _gh_request("PATCH", f"{_repo_api(owner, repo)}/pulls/{pull_number}", json=payload)
+        updated_fields = ", ".join(payload.keys())
+        html_url = res.get("html_url", f"https://github.com/{owner}/{repo}/pull/{pull_number}")
+        res_state = res.get("state", clean_state or "")
+        return _with_rate_limit_warning(
+            {
+                "number": res.get("number", pull_number),
+                "state": res_state,
+                "title": res.get("title", title),
+                "base": (res.get("base") or {}).get("ref", clean_base),
+                "html_url": html_url,
+                "change_receipt": _build_change_receipt(
+                    action="update_pull_request",
+                    owner=owner,
+                    repo=repo,
+                    number=pull_number,
+                    html_url=html_url,
+                    summary_line=f"{owner}/{repo} PR #{pull_number}: updated {updated_fields} (state={res_state})",
+                ),
+            }
         )
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
