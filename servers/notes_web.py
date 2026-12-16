@@ -82,7 +82,7 @@ Primary MCP server for the user's personal notes (SiYuan Notes on {notes_domain}
    - `web_scrape`: Unified webpage & remote PDF reader. Automatically detects PDFs (including dynamic download links) and routes them to Firecrawl PDF parsing (`pdf_mode`), while regular webpages try Keenable Fetch first (0 Firecrawl credits) and automatically escalate to Firecrawl `/scrape` on JS shells, anti-bot walls, or `wait_for_ms` / `force_firecrawl=True`. Full Markdown is cached locally (~30 min TTL) for zero-credit `offset` pagination, `outline` inspection, and `find_keyword` jumping. If `web_scrape` returns `quality_warning`, retry once with `wait_for_ms=3000` (or `pdf_mode="ocr"` for scanned PDFs) or report the anti-bot/login wall honestly.
    - `web_map`: Enumerates sub-page and nested PDF URLs on any website via Firecrawl `/map` before selectively calling `web_scrape` or `web_batch_scrape`.
    - `web_batch_scrape`: Scrapes multiple URLs through the same smart cache -> Keenable -> Firecrawl escalation pipeline (always confirm with the user before passing `confirm_large=True`).
-   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from zero-credit Keenable routing (`keenable_calls`, `keenable_breakdown`). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable when `keenable_calls > 0`.
+   - `credit_usage.burst_summary` separates billed Firecrawl usage (`burst_total_credits`, `burst_breakdown`, `today_credits_used`, `notices`) from Keenable call counts (`keenable_calls`, `keenable_breakdown`, no credit count). When appending the end-of-turn receipt, read the highest `burst_seq` (excluding `web_check_credit_usage`): include Firecrawl only when `burst_total_credits > 0` (or `burst_pending_or_unknown` / `notices`), and include Keenable call counts (`Keenable: <keenable_breakdown>`) when `keenable_calls > 0`.
 
 For hidden tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
 - Notes: browse notebook folder hierarchy tree (`notes_get_share_tree`), inspect document headings/TOC and offsets (`notes_get_document_outline`).
@@ -138,7 +138,6 @@ _routing_stats: dict[str, int] = {
     "keenable_fetch_hits": 0,
     "firecrawl_escalations": 0,
     "pdf_firecrawl_calls": 0,
-    "estimated_credits_saved_by_routing": 0,
 }
 _in_flight_requests: dict[tuple[str, str, str], asyncio.Task[tuple[dict[str, Any], int | None]]] = {}
 _cached_git_sha: str | None = None
@@ -661,7 +660,6 @@ class _FirecrawlBurstLedger:
             self._entries.append(entry)
 
         total: int | float = 0
-        total_saved_by_routing: int | float = 0
         has_estimated = False
         has_pending_or_unknown = False
         buckets: OrderedDict[str, list[Any]] = OrderedDict()
@@ -676,14 +674,12 @@ class _FirecrawlBurstLedger:
                 has_estimated = True
             if e.precision in {"pending", "unknown"}:
                 has_pending_or_unknown = True
-            if not e.cached and not e.is_error and isinstance(e.routing_credits_saved, (int, float)):
-                total_saved_by_routing += e.routing_credits_saved
 
             if e.precision == "routed_zero":
                 keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
                 keenable_calls += 1
                 continue
-            if e.provider == "mixed" and not e.cached and not e.is_error and e.routing_credits_saved > 0:
+            if e.provider == "mixed" and not e.cached and not e.is_error:
                 keenable_buckets[e.tool] = keenable_buckets.get(e.tool, 0) + 1
                 keenable_calls += 1
 
@@ -730,8 +726,6 @@ class _FirecrawlBurstLedger:
 
         if isinstance(total, float) and total.is_integer():
             total = int(total)
-        if isinstance(total_saved_by_routing, float) and total_saved_by_routing.is_integer():
-            total_saved_by_routing = int(total_saved_by_routing)
 
         summary: dict[str, Any] = {
             "burst_seq": self._seq,
@@ -751,8 +745,6 @@ class _FirecrawlBurstLedger:
             keenable_parts = [f"{t} ×{cnt}" if cnt > 1 else f"{t}: 1" for t, cnt in keenable_buckets.items()]
             summary["keenable_calls"] = keenable_calls
             summary["keenable_breakdown"] = ", ".join(keenable_parts)
-        if total_saved_by_routing > 0:
-            summary["burst_credits_saved_by_routing"] = total_saved_by_routing
         if self._notices:
             summary["notices"] = list(self._notices)
         return summary
@@ -1624,14 +1616,13 @@ async def _run_web_search_backend(
         if k_res.get("ok"):
             k_results = k_res.get("results") or []
             _routing_stats["keenable_search_hits"] += 1
-            _routing_stats["estimated_credits_saved_by_routing"] += 2
             response_body: dict[str, Any] = {
                 "query": clean_query,
                 "limit": clamped_limit,
                 "provider": "keenable",
                 "count": len(k_results),
                 "credits_note": (
-                    "Served via Keenable Search (0 Firecrawl credits; saved ~2 Firecrawl credits). "
+                    "Served via Keenable Search. "
                     "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
                 ),
                 "results": k_results,
@@ -1641,8 +1632,8 @@ async def _run_web_search_backend(
                 "provider": "keenable",
                 "credits_used": 0,
                 "precision": "routed_zero",
-                "routing_credits_saved": 2,
-                "detail": "Keenable Search (0 Firecrawl credits; saved ~2 credits).",
+                "routing_credits_saved": 0,
+                "detail": "Keenable Search.",
                 "fetch_remaining": False,
             }, None
 
@@ -1929,7 +1920,6 @@ def _extract_keenable_ok_result(
     rewritten_url: str = "",
 ) -> dict[str, Any]:
     _routing_stats["keenable_fetch_hits"] += 1
-    _routing_stats["estimated_credits_saved_by_routing"] += 1
     raw_meta: dict[str, Any] = {"sourceURL": clean_url}
     if item.get("title"):
         raw_meta["title"] = item["title"]
@@ -1943,8 +1933,8 @@ def _extract_keenable_ok_result(
         "quality_warning": None,
         "credits_used": 0,
         "precision": "routed_zero",
-        "detail": "Keenable Fetch (0 Firecrawl credits; saved ~1 credit).",
-        "routing_credits_saved": 1,
+        "detail": "Keenable Fetch.",
+        "routing_credits_saved": 0,
         "escalated_from": "",
         "escalation_reason": "",
     }
@@ -2727,7 +2717,6 @@ async def web_batch_scrape(
                         qw = None if item_err else detect_low_quality_scrape(item_md)
                         if not item_err and qw is None:
                             _routing_stats["keenable_fetch_hits"] += 1
-                            _routing_stats["estimated_credits_saved_by_routing"] += 1
                             keenable_count += 1
                             k_meta: dict[str, Any] = _slim_metadata(
                                 {
@@ -2772,7 +2761,6 @@ async def web_batch_scrape(
                                 alt_md = str(alt_item.get("markdown") or "")
                                 if not alt_err and detect_low_quality_scrape(alt_md) is None:
                                     _routing_stats["keenable_fetch_hits"] += 1
-                                    _routing_stats["estimated_credits_saved_by_routing"] += 1
                                     keenable_count += 1
                                     alt_meta = _slim_metadata(
                                         {
@@ -2960,8 +2948,7 @@ async def web_batch_scrape(
             scope="this_call",
             precision="routed_zero",
             provider="keenable",
-            routing_credits_saved=keenable_count,
-            detail=f"Keenable batch fetch for {keenable_count} URL(s) (0 Firecrawl credits; saved ~{keenable_count} credits).",
+            detail=f"Keenable batch fetch for {keenable_count} URL(s).",
             started_at=started_at,
         )
     if firecrawl_count == 0 and failed_urls:
@@ -2985,7 +2972,6 @@ async def web_batch_scrape(
             precision="unknown",
             slot_idx=last_fc_slot,
             provider="mixed" if keenable_count > 0 else "firecrawl",
-            routing_credits_saved=keenable_count,
             detail="Firecrawl PDF page count and creditsUsed unavailable.",
             fetch_remaining=(last_fc_slot is not None),
             started_at=started_at,
@@ -2998,9 +2984,8 @@ async def web_batch_scrape(
         precision="estimated" if fc_has_estimated else "exact",
         slot_idx=last_fc_slot,
         provider="mixed" if keenable_count > 0 else "firecrawl",
-        routing_credits_saved=keenable_count,
         detail=(
-            f"Smart batch scrape ({keenable_count} Keenable 0-credit, {firecrawl_count} Firecrawl)."
+            f"Smart batch scrape ({keenable_count} Keenable, {firecrawl_count} Firecrawl)."
             if keenable_count > 0
             else f"Firecrawl batch scrape ({firecrawl_count} URL(s))."
         ),
@@ -3015,7 +3000,6 @@ def _build_server_diagnostics() -> dict[str, Any]:
     total = hits + misses
     hit_rate = round(hits / total, 3) if total > 0 else 0.0
     cache_saved = _cache_stats["estimated_credits_saved"]
-    routing_saved = _routing_stats["estimated_credits_saved_by_routing"]
     return {
         "uptime_seconds": max(0, int(time.monotonic() - _SERVER_START_MONO)),
         "git_commit": _get_git_short_sha(),
@@ -3024,9 +3008,8 @@ def _build_server_diagnostics() -> dict[str, Any]:
         "cache_hits": hits,
         "cache_misses": misses,
         "cache_hit_rate": hit_rate,
-        "estimated_credits_saved": cache_saved + routing_saved,
+        "estimated_credits_saved": cache_saved,
         "estimated_credits_saved_by_cache": cache_saved,
-        "estimated_credits_saved_by_routing": routing_saved,
         "routing_stats": dict(_routing_stats),
         "keenable": keenable_state.snapshot(),
     }

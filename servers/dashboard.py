@@ -1035,7 +1035,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="apple-card">
         <div class="card-head">
           <span class="muted" style="font-size:12px;font-weight:500;">API Credits</span>
-          <span id="kpiSavedBadge" class="badge badge-warn num">省 0</span>
+          <span id="kpiSavedBadge" class="badge badge-warn num">缓存省 0</span>
         </div>
         <div class="kpi-val num" id="kpiCredits">0</div>
         <div class="kpi-foot" id="kpiQuotaFoot">
@@ -1640,14 +1640,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const rs = nd.routing_stats || {};
         const kbSearchHits = Number(rs.keenable_search_hits || 0);
         const kbFetchHits = Number(rs.keenable_fetch_hits || 0);
-        const kbSaved = Number(nd.estimated_credits_saved_by_routing ?? rs.estimated_credits_saved_by_routing ?? 0);
-        const kbRem = typeof kb.credits_remaining === 'number'
-          ? kb.credits_remaining
-          : (typeof kb.remaining === 'number' ? kb.remaining : null);
         const kbSub = notes.online
-          ? (kbRem !== null
-            ? `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 省 ${kbSaved} cr · 余 ${kbRem.toLocaleString()}`
-            : `搜索 ${kbSearchHits} · 读页 ${kbFetchHits} · 路由省 ${kbSaved} cr`)
+          ? `search ${kbSearchHits} · scrape ${kbFetchHits}`
           : 'Notes 服务离线';
         kbEl.innerHTML = `
           <div style="padding:10px 12px;border-radius:16px;border:1px solid var(--card-border);background:color-mix(in srgb, var(--fg) 3%, transparent);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
@@ -1764,8 +1758,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       healthEl.style.color = errCount > 0 ? 'var(--error)' : 'var(--muted)';
 
       const savedBadge = document.getElementById('kpiSavedBadge');
-      savedBadge.textContent = `省 ${kpis.est_credits_saved ?? 0}`;
-      savedBadge.title = `缓存省 ${kpis.est_credits_saved_by_cache ?? 0} · 路由省 ${kpis.est_credits_saved_by_routing ?? 0}`;
+      const cacheSaved = kpis.est_credits_saved_by_cache ?? kpis.est_credits_saved ?? 0;
+      savedBadge.textContent = `缓存省 ${cacheSaved}`;
+      savedBadge.title = `本地缓存节省估算：${cacheSaved} credits`;
       document.getElementById('kpiTokenAvg').textContent = `~${fmtCompact(kpis.avg_tokens_per_call || 0)} /次`;
       document.getElementById('kpiTokenSplit').textContent = `输入 ${fmtCompact(kpis.est_input_tokens || 0)} · 输出 ${fmtCompact(kpis.est_output_tokens || 0)}`;
       document.getElementById('kpiP50Badge').textContent = `P50 ${Math.round(kpis.p50_ms || 0)}ms`;
@@ -1773,7 +1768,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cacheRateEl = document.getElementById('kpiCacheRate');
       if (state.service !== 'github' && state.service !== 'travel' && typeof kpis.web_cache_rate === 'number') {
         cacheRateEl.textContent = `Web ${kpis.web_cache_rate}%`;
-        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}% · Web 零额度率: ${kpis.zero_credit_web_rate ?? 0}%`;
+        cacheRateEl.title = `全工具缓存命中率: ${kpis.cache_rate ?? 0}%`;
       } else {
         cacheRateEl.textContent = `${kpis.cache_rate ?? 0}%`;
         cacheRateEl.title = '';
