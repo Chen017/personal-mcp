@@ -101,7 +101,8 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
     async with Client(github_personal.mcp) as c2:
         tools2 = await c2.list_tools()
     names2 = [t.name for t in tools2]
-    assert len(names2) == 13, f"Expected 13 tools on Server 2, got {len(names2)}: {names2}"
+    assert len(names2) == 15, f"Expected 15 tools on Server 2, got {len(names2)}: {names2}"
+    assert {"gh_check_ci", "gh_fetch_directory_bundle"}.issubset(set(names2))
     expected_writes = {
         "gh_create_or_update_file",
         "gh_patch_files",
@@ -1374,7 +1375,7 @@ async def test_github_coding_workflow_features(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 async def test_stateless_streamable_http_smoke() -> None:
-    for server_mod, expected_count in ((notes_web, 9), (github_personal, 13)):
+    for server_mod, expected_count in ((notes_web, 9), (github_personal, 15)):
         app = server_mod.create_http_app()
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(

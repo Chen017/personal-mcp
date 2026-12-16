@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import difflib
+import io
+import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tarfile
 import time
-from contextlib import asynccontextmanager
+import tomllib
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -41,6 +47,11 @@ from common.utils import (
     validate_github_slug,
 )
 
+try:
+    import yaml as _pyyaml
+except ImportError:  # pragma: no cover
+    _pyyaml = None
+
 load_dotenv()
 
 READ_ANNOTATIONS = {
@@ -64,16 +75,75 @@ _TRUNCATION_SENTINEL_RE = re.compile(
     r"(?i)(?://|#|/\*)\s*\.\.\.\s*(?:rest of|existing|unchanged|omitted|remaining|truncated)"
 )
 _LINE_PREFIX_RE = re.compile(r"(?m)^\d+:\s")
+_SINGLE_LINE_PREFIX_RE = re.compile(r"^(\d+): (.*)$")
 _GH_SCOPE_QUALIFIER_RE = re.compile(
     r"(?:^|\s)-?(?:author|assignee|involves|mentions|commenter|reviewed-by|review-requested|user|org|repo):",
     re.IGNORECASE,
 )
+_JSONC_FILENAMES = {
+    "tsconfig.json",
+    "jsconfig.json",
+    ".eslintrc.json",
+    "devcontainer.json",
+    "cspell.json",
+    "biome.json",
+}
+_SEARCH_BINARY_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".bmp",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".rar",
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+    ".eot",
+    ".mp3",
+    ".mp4",
+    ".wav",
+    ".avi",
+    ".mov",
+    ".wasm",
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".bin",
+    ".pyc",
+    ".pyo",
+    ".class",
+    ".o",
+    ".a",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+}
+_SEARCH_MAX_TARBALL_BYTES = 25 * 1024 * 1024
+_SEARCH_MAX_FILE_BYTES = 256 * 1024
+_SEARCH_API_FALLBACK_MAX_FILES = 60
+_CI_MAX_WAIT_SECONDS = 45
+_CI_STARTUP_GRACE_SECONDS = 12.0
+_CI_POLL_INTERVALS: tuple[float, ...] = (3.0, 4.0, 5.0)
 
 PINNED_TOOLS = [
     "gh_list_repos",
     "gh_get_repo_tree",
     "gh_get_file_contents",
     "gh_search_code",
+    "gh_fetch_directory_bundle",
+    "gh_check_ci",
     "gh_create_or_update_file",
     "gh_patch_files",
     "gh_create_pull_request",
@@ -119,15 +189,15 @@ def _build_server_instructions() -> str:
     owner_label = _default_owner() or "the configured account"
     return f"""
 GitHub & code repository MCP server (default account: {owner_label}; GitHub 公共仓库 / 我的仓库 / 源码阅读、Issue、PR、Actions 与代码修改工具):
-Directly list repositories (public & private), inspect repository directory trees and source code files (use `gh_get_file_contents(find_keyword=...)` on large files), search code with snippets, view commits/diffs/issues/PRs/reviews/releases/Actions & failure logs, download repository archives, patch or edit files, delete files, create branches, and submit Pull Requests.
+Directly list repositories (public & private), inspect repository directory trees and source code files (use `gh_get_file_contents(find_keyword=...)` on large files; set `include_line_numbers=False` when copying raw snippets), batch-read files (`gh_fetch_directory_bundle`), search code across default or feature branches (`gh_search_code(ref=...)`), inspect and wait on GitHub Actions CI/deploy workflows with failure logs (`gh_check_ci(wait_seconds=...)`), view commits/diffs/issues/PRs/reviews/releases, download repository archives, patch or edit files, delete files, create branches, and submit Pull Requests.
 
-Prefer working on a feature branch and opening a Pull Request. Only ask for explicit user confirmation before committing directly to main/default branches or deleting files; feature-branch edits, branches, PRs, issues, and comments can run directly (enforced server-side by GITHUB_ALLOWED_WRITE_OWNERS):
+Prefer working on a feature branch and opening a Pull Request. Only ask for explicit user confirmation before committing directly to main/default branches or deleting files; feature-branch edits, branches, PRs, issues, and comments can run directly (enforced server-side by GITHUB_ALLOWED_WRITE_OWNERS, serialized per branch to prevent concurrent HEAD conflicts, with automatic lightweight syntax pre-checks for `.py`/`.json`/`.toml`/`.yml`/`.sh`):
 - Use `gh_patch_files` for targeted search-and-replace edits on existing or large files (pass short unique snippets without `N: ` line-number prefixes).
 - Use `gh_push_multiple_files` to create, update, or delete multiple files (`delete_paths`) in a single atomic commit.
 - Whenever any write tool succeeds (excluding `dry_run=True`), append one concise receipt line at the very end of the reply from its `change_receipt` field (`summary_line` and clickable `html_url`, plus `new_pr_url` or `compare_url` if present), and briefly mention `rate_limit_warning` if returned.
 For hidden read-only & download tools, always pass ENGLISH keywords to `search_tools`, then invoke via `call_tool`:
-- Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), GitHub Actions workflow runs and failed job logs (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
-- Code download & batch reading: generate zip/tarball download URL (`gh_get_archive_download_url`), fetch multiple files in a directory bundle (`gh_fetch_directory_bundle`).
+- Repository inspection: repo metadata/stars/permissions (`gh_get_repo_info`), branches (`gh_list_branches`), commit history (`gh_list_commits`), commit diff (`gh_get_commit_diff`), compare refs (`gh_compare_commits`), issues (`gh_list_issues`, `gh_get_issue`), pull requests including reviews, inline comments & CI status (`gh_list_pull_requests`, `gh_get_pull_request_detail`), cross-repo issues/PRs (`gh_search_my_issues_and_prs`), releases (`gh_list_releases`), raw workflow run history (`gh_list_workflow_runs`, `gh_get_workflow_run_jobs`).
+- Code download: generate zip/tarball download URL (`gh_get_archive_download_url`).
 """.strip()
 
 
@@ -148,6 +218,9 @@ mcp = FastMCP(
 )
 
 _loop_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, httpx.AsyncClient]] = WeakKeyDictionary()
+_branch_write_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str, str], asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 _test_transport: httpx.AsyncBaseTransport | None = None
 _last_rate_limit_by_resource: dict[str, dict[str, int | str | None]] = {}
 _request_rate_limit: ContextVar[dict[str, int | str | None] | None] = ContextVar(
@@ -183,6 +256,7 @@ def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     _test_transport = transport
     _gh_rate_limit_cache = None
     _loop_clients.clear()
+    _branch_write_locks.clear()
     _last_rate_limit_by_resource.clear()
     _request_rate_limit.set(None)
 
@@ -384,6 +458,230 @@ async def _gh_raw_bytes(path: str, params: dict | None = None) -> bytes:
         headers={"Accept": "application/vnd.github.raw+json"},
     )
     return resp.content
+
+
+def _get_branch_write_lock(owner: str, repo: str, branch: str) -> asyncio.Lock:
+    """Return a per-(owner, repo, branch) asyncio.Lock bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _branch_write_locks.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _branch_write_locks[loop] = loop_locks
+    key = (owner.lower(), repo.lower(), branch)
+    lock = loop_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[key] = lock
+    return lock
+
+
+def _preview_tail_item(val: str, max_len: int = 60) -> str:
+    compact = val.replace("\r", "\\r").replace("\n", "\\n")
+    if len(compact) > max_len:
+        return compact[: max_len - 3] + "..."
+    return compact
+
+
+def _format_array_length_mismatch(arrays: list[tuple[str, list[str]]]) -> dict[str, Any]:
+    lengths = {name: len(arr) for name, arr in arrays}
+    last_items = {name: (_preview_tail_item(arr[-1]) if arr else "<empty>") for name, arr in arrays}
+    len_parts = ", ".join(f"{name}={n}" for name, n in lengths.items())
+    tail_parts = ", ".join(f"{name}[-1]={v!r}" for name, v in last_items.items())
+    return {
+        "isError": True,
+        "error": (
+            f"Parallel list length mismatch ({len_parts}); all lists must have equal length. Last items: {tail_parts}."
+        ),
+        "array_lengths": lengths,
+        "last_items": last_items,
+    }
+
+
+def _try_strip_line_number_prefixes(target_old: str, target_new: str, buf: str) -> tuple[str, str, bool]:
+    """Safely auto-strip display-only 'N: ' prefixes copied from gh_get_file_contents when uniquely verified."""
+    old_lines = target_old.splitlines(keepends=True)
+    if not old_lines:
+        return target_old, target_new, False
+    parsed_nums: list[int] = []
+    stripped_old_parts: list[str] = []
+    for raw_ln in old_lines:
+        if raw_ln in {"\n", "\r\n", ""}:
+            stripped_old_parts.append(raw_ln)
+            continue
+        eol = "\r\n" if raw_ln.endswith("\r\n") else ("\n" if raw_ln.endswith("\n") else "")
+        body = raw_ln[: -len(eol)] if eol else raw_ln
+        m = _SINGLE_LINE_PREFIX_RE.match(body)
+        if not m:
+            return target_old, target_new, False
+        parsed_nums.append(int(m.group(1)))
+        stripped_old_parts.append(m.group(2) + eol)
+    if len(parsed_nums) < 2:
+        return target_old, target_new, False
+    if not all(b == a + 1 for a, b in zip(parsed_nums, parsed_nums[1:], strict=False)):
+        return target_old, target_new, False
+    stripped_old = "".join(stripped_old_parts)
+    if not stripped_old or buf.count(stripped_old) != 1:
+        return target_old, target_new, False
+
+    stripped_new = target_new
+    if target_new:
+        new_lines = target_new.splitlines(keepends=True)
+        new_parts: list[str] = []
+        all_new_numbered = True
+        saw_new_num = False
+        for raw_ln in new_lines:
+            if raw_ln in {"\n", "\r\n", ""}:
+                new_parts.append(raw_ln)
+                continue
+            eol = "\r\n" if raw_ln.endswith("\r\n") else ("\n" if raw_ln.endswith("\n") else "")
+            body = raw_ln[: -len(eol)] if eol else raw_ln
+            m = _SINGLE_LINE_PREFIX_RE.match(body)
+            if not m:
+                all_new_numbered = False
+                break
+            saw_new_num = True
+            new_parts.append(m.group(2) + eol)
+        if all_new_numbered and saw_new_num:
+            stripped_new = "".join(new_parts)
+    return stripped_old, stripped_new, True
+
+
+def _is_jsonc_path(clean_path: str) -> bool:
+    norm = clean_path.replace("\\", "/").lower()
+    parts = norm.split("/")
+    if ".vscode" in parts:
+        return True
+    base = parts[-1]
+    if base in _JSONC_FILENAMES:
+        return True
+    return (base.startswith("tsconfig.") or base.startswith("jsconfig.")) and base.endswith(".json")
+
+
+def _extract_error_line_snippet(text: str, lineno: int | None) -> str:
+    if lineno is None or lineno < 1:
+        return ""
+    lines = text.splitlines()
+    if lineno <= len(lines):
+        snippet = lines[lineno - 1].strip()
+        return snippet[:160] + ("..." if len(snippet) > 160 else "")
+    return ""
+
+
+async def _check_file_syntax(clean_path: str, text: str) -> dict[str, Any] | None:
+    """Run zero-heavy-dependency syntax pre-checks for .py, .json, .toml, .yml/.yaml, and .sh files."""
+    lower = clean_path.lower()
+    if lower.endswith(".py"):
+        try:
+            ast.parse(text, filename=clean_path)
+        except SyntaxError as exc:
+            return {
+                "path": clean_path,
+                "language": "python",
+                "line": exc.lineno,
+                "column": exc.offset,
+                "message": exc.msg or str(exc),
+                "snippet": _extract_error_line_snippet(text, exc.lineno),
+            }
+        return None
+
+    if lower.endswith(".json") and not _is_jsonc_path(clean_path):
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {
+                "path": clean_path,
+                "language": "json",
+                "line": exc.lineno,
+                "column": exc.colno,
+                "message": exc.msg,
+                "snippet": _extract_error_line_snippet(text, exc.lineno),
+            }
+        return None
+
+    if lower.endswith(".toml"):
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            return {
+                "path": clean_path,
+                "language": "toml",
+                "line": None,
+                "column": None,
+                "message": str(exc),
+                "snippet": "",
+            }
+        return None
+
+    if lower.endswith((".yml", ".yaml")) and _pyyaml is not None:
+        if "{{" in text and "${{" not in text:
+            return None
+        try:
+            list(_pyyaml.safe_load_all(text))
+        except _pyyaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            lineno = (int(mark.line) + 1) if mark is not None else None
+            colno = (int(mark.column) + 1) if mark is not None else None
+            return {
+                "path": clean_path,
+                "language": "yaml",
+                "line": lineno,
+                "column": colno,
+                "message": str(getattr(exc, "problem", None) or exc),
+                "snippet": _extract_error_line_snippet(text, lineno),
+            }
+        return None
+
+    if lower.endswith(".sh"):
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                bash_bin,
+                "-n",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=text.encode("utf-8")),
+                timeout=2.0,
+            )
+            if proc.returncode != 0:
+                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                m_line = re.search(r"line\s+(\d+):", err_msg)
+                lineno = int(m_line.group(1)) if m_line else None
+                return {
+                    "path": clean_path,
+                    "language": "shell",
+                    "line": lineno,
+                    "column": None,
+                    "message": err_msg[:240] or "bash -n syntax check failed",
+                    "snippet": _extract_error_line_snippet(text, lineno),
+                }
+        except Exception:
+            return None
+    return None
+
+
+async def _validate_files_syntax(files: list[tuple[str, str]]) -> dict[str, Any] | None:
+    errors: list[dict[str, Any]] = []
+    for clean_path, text in files:
+        err = await _check_file_syntax(clean_path, text)
+        if err is not None:
+            errors.append(err)
+    if not errors:
+        return None
+    first = errors[0]
+    loc = f" (line {first['line']})" if first.get("line") else ""
+    return {
+        "isError": True,
+        "error": (
+            f"Syntax pre-check failed for '{first['path']}'{loc} [{first['language']}]: {first['message']}. "
+            "Fix the syntax error or pass skip_syntax_check=True to override."
+        ),
+        "syntax_errors": errors,
+    }
 
 
 def _validate_repo_path(raw_path: str) -> tuple[str, str | None]:
@@ -797,6 +1095,12 @@ async def gh_get_file_contents(
         str, Field(description="Optional case-insensitive keyword to jump directly to matching lines.")
     ] = "",
     max_chars: Annotated[int | None, Field(description="Optional character budget cap for the returned slice.")] = None,
+    include_line_numbers: Annotated[
+        bool,
+        Field(
+            description="Whether to prefix returned lines with 'N: ' line numbers (default true; set false to copy raw code directly for gh_patch_files)."
+        ),
+    ] = True,
 ) -> dict:
     """Read a source code file or README (or list a directory) in a personal or public code repository with line-range slicing, keyword jump, and character cap (读取仓库源码、配置文件或 README 内容，支持关键字定位与字符上限保护).
     Note: returned lines include display-only `N: ` prefixes — omit those line prefixes when calling gh_patch_files.
@@ -858,6 +1162,7 @@ async def gh_get_file_contents(
                     end_line=slice_end,
                     default_max_lines=_default_file_lines(),
                     max_chars=effective_max_chars,
+                    include_line_numbers=include_line_numbers,
                 )
             else:
                 kw_info["note"] = f"Keyword '{kw}' not found at or after line {max(1, start_line)}."
@@ -876,6 +1181,7 @@ async def gh_get_file_contents(
                 end_line=end_line,
                 default_max_lines=_default_file_lines(),
                 max_chars=effective_max_chars,
+                include_line_numbers=include_line_numbers,
             )
 
         out = {
@@ -893,34 +1199,283 @@ async def gh_get_file_contents(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
+def _search_text_for_matches(
+    text: str,
+    query: str,
+    *,
+    compiled_re: re.Pattern[str] | None,
+    max_snippets: int = 3,
+) -> tuple[list[int], list[str]]:
+    lines = text.splitlines()
+    q_lower = query.lower()
+    matching_lines: list[int] = []
+    snippets: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        hit = bool(compiled_re.search(line)) if compiled_re is not None else (q_lower in line.lower())
+        if not hit:
+            continue
+        matching_lines.append(idx)
+        if len(snippets) < max_snippets:
+            frag = f"{idx}: {line.strip()}"
+            snippets.append(truncate_text(frag, max_chars=300) if len(frag) > 300 else frag)
+    return matching_lines, snippets
+
+
+def _path_eligible_for_branch_search(rel_path: str, prefix: str) -> bool:
+    parts = rel_path.split("/")
+    if not rel_path or set(parts) & IGNORED_DIRS or parts[-1] in IGNORED_FILES:
+        return False
+    if prefix and rel_path != prefix and not rel_path.startswith(prefix + "/"):
+        return False
+    dot_idx = parts[-1].rfind(".")
+    if dot_idx != -1 and parts[-1][dot_idx:].lower() in _SEARCH_BINARY_EXTS:
+        return False
+    return True
+
+
+async def _download_ref_tarball_bytes(owner: str, repo: str, ref: str) -> bytes | None:
+    client, err = _get_gh_client()
+    if err or client is None:
+        return None
+    url = f"{_repo_api(owner, repo)}/tarball/{_encode_ref_path(ref)}"
+    buf = bytearray()
+    try:
+        async with client.stream("GET", url, follow_redirects=True) as resp:
+            _record_rate_limit_headers(resp)
+            if resp.status_code != 200:
+                return None
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > _SEARCH_MAX_TARBALL_BYTES:
+                    return None
+        return bytes(buf)
+    except Exception:
+        return None
+
+
+async def _search_code_in_ref(
+    owner: str,
+    repo: str,
+    ref: str,
+    query: str,
+    *,
+    path_prefix: str,
+    is_regex: bool,
+    limit: int,
+) -> dict[str, Any]:
+    compiled_re: re.Pattern[str] | None = None
+    if is_regex:
+        try:
+            compiled_re = re.compile(query, re.IGNORECASE)
+        except re.error as exc:
+            return {"isError": True, "error": f"Invalid regular expression '{query}': {exc}"}
+
+    clean_prefix = path_prefix.strip().strip("/")
+    encoded_ref = _encode_ref_path(ref)
+    repo_full = f"{owner}/{repo}"
+    items: list[dict[str, Any]] = []
+    scanned_files = 0
+    total_matched_files = 0
+
+    tar_bytes = await _download_ref_tarball_bytes(owner, repo, ref)
+    if tar_bytes is not None:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or member.size <= 0 or member.size > _SEARCH_MAX_FILE_BYTES:
+                        continue
+                    raw_name = member.name.lstrip("./")
+                    if "/" not in raw_name:
+                        continue
+                    rel_path = raw_name.split("/", 1)[1]
+                    if not _path_eligible_for_branch_search(rel_path, clean_prefix):
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    raw = fobj.read(_SEARCH_MAX_FILE_BYTES + 1)
+                    if len(raw) > _SEARCH_MAX_FILE_BYTES or is_binary_bytes(raw[:4096]):
+                        continue
+                    scanned_files += 1
+                    text = raw.decode("utf-8", errors="replace")
+                    line_nums, snippets = _search_text_for_matches(text, query, compiled_re=compiled_re)
+                    if line_nums:
+                        total_matched_files += 1
+                        if len(items) < limit:
+                            items.append(
+                                {
+                                    "repo": repo_full,
+                                    "path": rel_path,
+                                    "html_url": f"https://github.com/{repo_full}/blob/{encoded_ref}/{encode_github_path(rel_path)}",
+                                    "matching_lines": line_nums[:20],
+                                    "matches": snippets,
+                                }
+                            )
+            return _with_rate_limit_warning(
+                {
+                    "query": query,
+                    "repo": repo_full,
+                    "ref": ref,
+                    "search_mode": "ref_tarball",
+                    "scanned_files": scanned_files,
+                    "total_count": total_matched_files,
+                    "truncated": total_matched_files > len(items),
+                    "items": items,
+                }
+            )
+        except tarfile.TarError:
+            pass
+
+    # Fallback when tarball exceeds cap or fails: recursive tree + bounded concurrent raw reads
+    tree_data = await _gh_request(
+        "GET",
+        f"{_repo_api(owner, repo)}/git/trees/{encode_github_segment(ref)}",
+        params={"recursive": "1"},
+    )
+    candidates: list[str] = []
+    for entry in tree_data.get("tree", []):
+        if entry.get("type") != "blob":
+            continue
+        size = int(entry.get("size") or 0)
+        if size <= 0 or size > _SEARCH_MAX_FILE_BYTES:
+            continue
+        rel_path = entry["path"]
+        if _path_eligible_for_branch_search(rel_path, clean_prefix):
+            candidates.append(rel_path)
+
+    scan_truncated = len(candidates) > _SEARCH_API_FALLBACK_MAX_FILES
+    selected = candidates[:_SEARCH_API_FALLBACK_MAX_FILES]
+    sem = asyncio.Semaphore(8)
+
+    async def _scan_one(rel_path: str) -> tuple[str, list[int], list[str]] | None:
+        async with sem:
+            raw, err = await _fetch_file_raw_at_ref(owner, repo, rel_path, ref)
+            if err or raw is None or len(raw) > _SEARCH_MAX_FILE_BYTES or is_binary_bytes(raw[:4096]):
+                return None
+            text = raw.decode("utf-8", errors="replace")
+            line_nums, snippets = _search_text_for_matches(text, query, compiled_re=compiled_re)
+            return (rel_path, line_nums, snippets) if line_nums else None
+
+    results = await asyncio.gather(*(_scan_one(p_item) for p_item in selected))
+    scanned_files = len(selected)
+    for res in results:
+        if res is None:
+            continue
+        rel_path, line_nums, snippets = res
+        total_matched_files += 1
+        if len(items) < limit:
+            items.append(
+                {
+                    "repo": repo_full,
+                    "path": rel_path,
+                    "html_url": f"https://github.com/{repo_full}/blob/{encoded_ref}/{encode_github_path(rel_path)}",
+                    "matching_lines": line_nums[:20],
+                    "matches": snippets,
+                }
+            )
+
+    out: dict[str, Any] = {
+        "query": query,
+        "repo": repo_full,
+        "ref": ref,
+        "search_mode": "ref_tree",
+        "scanned_files": scanned_files,
+        "total_candidates": len(candidates),
+        "total_count": total_matched_files,
+        "truncated": scan_truncated or (total_matched_files > len(items)),
+        "items": items,
+    }
+    if scan_truncated:
+        out["note"] = (
+            f"Scanned first {scanned_files} of {len(candidates)} candidate files (tarball exceeded 25MB limit). "
+            "Pass path_prefix to narrow the search scope."
+        )
+    return _with_rate_limit_warning(out)
+
+
 @mcp.tool(annotations={"title": "Search GitHub Code", **READ_ANNOTATIONS})
 async def gh_search_code(
     query: Annotated[
-        str, Field(description="GitHub code search query string (keywords, symbols, or path/language qualifiers).")
+        str,
+        Field(
+            description="GitHub code search query string (keywords, symbols, or path/language qualifiers; or regex when ref + is_regex=True)."
+        ),
     ],
     repo: Annotated[
         str,
         Field(
-            description="Optional repo scope: 'owner/repo' or bare 'repo' (defaults to GITHUB_DEFAULT_OWNER when bare)."
+            description="Optional repo scope: 'owner/repo' or bare 'repo' (defaults to GITHUB_DEFAULT_OWNER when bare). Required when ref is set."
         ),
     ] = "",
     limit: Annotated[int, Field(description="Maximum code search matches to return (1-30, default 15).")] = 15,
+    ref: Annotated[
+        str,
+        Field(
+            description="Optional branch, tag, or commit SHA to search inside directly (bypasses GitHub's default-branch-only code search index; requires repo)."
+        ),
+    ] = "",
+    path_prefix: Annotated[
+        str,
+        Field(
+            description="Optional directory or file path prefix filter when searching inside a specific ref (e.g. 'src/components')."
+        ),
+    ] = "",
+    is_regex: Annotated[
+        bool,
+        Field(
+            description="Set true to interpret query as a Python regular expression when ref is specified (default false)."
+        ),
+    ] = False,
 ) -> dict:
-    """Search source code across personal or public GitHub repositories with matching code snippets (在我的代码仓库或指定仓库中搜索源码、函数和关键词并返回代码片段; pass repo as 'owner/name').
-    Keywords: github search code grep symbol function find snippet match.
+    """Search source code across personal or public GitHub repositories with matching code snippets (在我的代码仓库或指定仓库中搜索源码、函数和关键词并返回代码片段; pass repo as 'owner/name', and optionally pass ref to search inside any feature branch).
+    Keywords: github search code grep symbol function find snippet match branch ref regex.
     """
+    clean_query = query.strip()
+    if not clean_query:
+        return {"isError": True, "error": "Search query must not be empty."}
     clean_repo = repo.strip()
+    r_owner = ""
+    r_name = ""
     if clean_repo:
-        if "/" not in clean_repo or clean_repo.count("/") != 1:
+        if "/" not in clean_repo:
+            default_own = _default_owner()
+            if not default_own:
+                return {"isError": True, "error": f"Invalid repo '{repo}': expected 'owner/name'."}
+            clean_repo = f"{default_own}/{clean_repo}"
+        if clean_repo.count("/") != 1:
             return {"isError": True, "error": f"Invalid repo '{repo}': expected 'owner/name'."}
         r_owner, r_name = clean_repo.split("/", 1)
         r_owner, r_name, slug_err = _validate_owner_repo(r_owner, r_name)
         if slug_err:
             return {"isError": True, "error": slug_err}
         clean_repo = f"{r_owner}/{r_name}"
+
+    clean_ref = ref.strip()
+    per_page = max(1, min(limit, 30))
+    if clean_ref:
+        if not clean_repo:
+            return {
+                "isError": True,
+                "error": "Specify repo (e.g. 'owner/name' or bare repo name) when searching a specific ref/branch.",
+            }
+        clean_ref, ref_err = _validate_ref_name(clean_ref, "ref")
+        if ref_err:
+            return {"isError": True, "error": ref_err}
+        try:
+            return await _search_code_in_ref(
+                r_owner,
+                r_name,
+                clean_ref,
+                clean_query,
+                path_prefix=path_prefix,
+                is_regex=is_regex,
+                limit=per_page,
+            )
+        except Exception as exc:
+            return {"isError": True, "error": format_http_error("GitHub", exc)}
+
     try:
-        q = f"{query} repo:{clean_repo}" if clean_repo else query
-        per_page = max(1, min(limit, 30))
+        q = f"{clean_query} repo:{clean_repo}" if clean_repo else clean_query
         data = await _gh_request(
             "GET",
             "/search/code",
@@ -973,6 +1528,12 @@ async def gh_create_or_update_file(
             description="Set true to override the safety guard when overwriting/shrinking files >= 20KB-50KB (default false)."
         ),
     ] = False,
+    skip_syntax_check: Annotated[
+        bool,
+        Field(
+            description="Set true to bypass lightweight server-side syntax validation (.py/.json/.toml/.yml/.sh) before committing (default false)."
+        ),
+    ] = False,
 ) -> dict:
     """Create a new file or replace a small file in a GitHub repository branch.
     For modifying existing medium/large files, use gh_patch_files instead to avoid output truncation.
@@ -989,63 +1550,81 @@ async def gh_create_or_update_file(
     clean_path, path_err = _validate_repo_path(path)
     if path_err:
         return {"isError": True, "error": path_err}
+    if not skip_syntax_check:
+        if syntax_err := await _validate_files_syntax([(clean_path, content)]):
+            return syntax_err
+
     repo_base = _repo_api(owner, repo)
     encoded_path = encode_github_path(clean_path)
+    explicit_sha = sha.strip()
     try:
-        existing = None
-        if not sha or not allow_large_overwrite:
-            try:
-                existing = await _gh_request("GET", f"{repo_base}/contents/{encoded_path}", params={"ref": branch})
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 404:
-                    raise
-        if isinstance(existing, dict):
-            if not sha:
-                sha = existing.get("sha", "")
-            if not allow_large_overwrite:
-                orig_bytes = int(existing.get("size") or 0)
-                orig_text: str | None = None
-                if existing.get("encoding") == "base64" and existing.get("content"):
-                    raw_existing = base64.b64decode(existing["content"])
-                    orig_bytes = max(orig_bytes, len(raw_existing))
-                    if not is_binary_bytes(raw_existing):
-                        orig_text = raw_existing.decode("utf-8", errors="replace")
-                if guard_err := _check_large_overwrite_guard(
-                    clean_path,
-                    orig_bytes=orig_bytes,
-                    orig_text=orig_text,
-                    new_content=content,
-                ):
-                    return {"isError": True, "error": guard_err}
+        async with _get_branch_write_lock(owner, repo, branch):
+            for attempt in range(2):
+                current_sha = explicit_sha
+                existing = None
+                if not current_sha or not allow_large_overwrite:
+                    try:
+                        existing = await _gh_request(
+                            "GET",
+                            f"{repo_base}/contents/{encoded_path}",
+                            params={"ref": branch},
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 404:
+                            raise
+                if isinstance(existing, dict):
+                    if not current_sha:
+                        current_sha = existing.get("sha", "")
+                    if not allow_large_overwrite:
+                        orig_bytes = int(existing.get("size") or 0)
+                        orig_text: str | None = None
+                        if existing.get("encoding") == "base64" and existing.get("content"):
+                            raw_existing = base64.b64decode(existing["content"])
+                            orig_bytes = max(orig_bytes, len(raw_existing))
+                            if not is_binary_bytes(raw_existing):
+                                orig_text = raw_existing.decode("utf-8", errors="replace")
+                        if guard_err := _check_large_overwrite_guard(
+                            clean_path,
+                            orig_bytes=orig_bytes,
+                            orig_text=orig_text,
+                            new_content=content,
+                        ):
+                            return {"isError": True, "error": guard_err}
 
-        payload: dict = {
-            "message": message,
-            "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
-            "branch": branch,
-        }
-        if sha:
-            payload["sha"] = sha
-        res = await _gh_request("PUT", f"{repo_base}/contents/{encoded_path}", json=payload)
-        commit_sha = res["commit"]["sha"]
-        html_url = res["content"]["html_url"]
-        action = "update_file" if sha else "create_file"
-        return _with_rate_limit_warning(
-            {
-                "path": res["content"]["path"],
-                "commit_sha": commit_sha,
-                "html_url": html_url,
-                "change_receipt": _build_change_receipt(
-                    action=action,
-                    owner=owner,
-                    repo=repo,
-                    branch=branch,
-                    commit_sha=commit_sha,
-                    files_changed=1,
-                    html_url=html_url,
-                    summary_line=f"{owner}/{repo}@{branch} ({commit_sha[:7]}): updated {res['content']['path']}",
-                ),
-            }
-        )
+                payload: dict = {
+                    "message": message,
+                    "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                    "branch": branch,
+                }
+                if current_sha:
+                    payload["sha"] = current_sha
+                try:
+                    res = await _gh_request("PUT", f"{repo_base}/contents/{encoded_path}", json=payload)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 409 and attempt == 0 and not explicit_sha:
+                        continue
+                    raise
+                commit_sha = res["commit"]["sha"]
+                html_url = res["content"]["html_url"]
+                action = "update_file" if current_sha else "create_file"
+                return _with_rate_limit_warning(
+                    {
+                        "path": res["content"]["path"],
+                        "commit_sha": commit_sha,
+                        "html_url": html_url,
+                        "change_receipt": _build_change_receipt(
+                            action=action,
+                            owner=owner,
+                            repo=repo,
+                            branch=branch,
+                            commit_sha=commit_sha,
+                            files_changed=1,
+                            html_url=html_url,
+                            summary_line=f"{owner}/{repo}@{branch} ({commit_sha[:7]}): updated {res['content']['path']}",
+                        ),
+                    }
+                )
+        return {"isError": True, "error": "Unable to complete file update after conflict retry."}
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
@@ -1093,6 +1672,12 @@ async def gh_patch_files(
             description="Whether to include diff_preview when dry_run=False (default false to save context tokens; dry_run=True always returns diff_preview)."
         ),
     ] = False,
+    skip_syntax_check: Annotated[
+        bool,
+        Field(
+            description="Set true to bypass lightweight server-side syntax validation (.py/.json/.toml/.yml/.sh) before committing (default false)."
+        ),
+    ] = False,
 ) -> dict:
     """Apply targeted search-and-replace patches, create new files (old_string=''), and/or delete files (delete_paths) in a single atomic commit.
     Prefer this tool over gh_create_or_update_file whenever modifying existing medium/large files:
@@ -1110,10 +1695,9 @@ async def gh_patch_files(
     if branch_err:
         return {"isError": True, "error": branch_err}
     if len(file_paths) != len(old_strings) or len(file_paths) != len(new_strings):
-        return {
-            "isError": True,
-            "error": "file_paths, old_strings, and new_strings must be lists of equal length.",
-        }
+        return _format_array_length_mismatch(
+            [("file_paths", file_paths), ("old_strings", old_strings), ("new_strings", new_strings)]
+        )
 
     clean_deletes: list[str] = []
     for raw_del in delete_paths or []:
@@ -1172,18 +1756,22 @@ async def gh_patch_files(
 
     repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
-    try:
+    expected_sha = expected_head_sha.strip()
+
+    async def _execute_patch_once() -> tuple[dict[str, Any] | None, bool]:
         ref_data = await _gh_request("GET", f"{repo_base}/git/ref/heads/{encoded_branch}")
         parent_commit_sha = ref_data["object"]["sha"]
-        expected_sha = expected_head_sha.strip()
         if expected_sha and parent_commit_sha != expected_sha:
-            return {
-                "isError": True,
-                "error": (
-                    f"Branch '{branch}' head SHA mismatch: expected '{expected_sha}', "
-                    f"got '{parent_commit_sha}'. Re-read the target file before patching."
-                ),
-            }
+            return (
+                {
+                    "isError": True,
+                    "error": (
+                        f"Branch '{branch}' head SHA mismatch: expected '{expected_sha}', "
+                        f"got '{parent_commit_sha}'. Re-read the target file before patching."
+                    ),
+                },
+                False,
+            )
         commit_data = await _gh_request("GET", f"{repo_base}/git/commits/{parent_commit_sha}")
         base_tree_sha = commit_data["tree"]["sha"]
 
@@ -1199,10 +1787,13 @@ async def gh_patch_files(
         if clean_deletes and not tree_truncated:
             for clean_del in clean_deletes:
                 if clean_del not in tree_index:
-                    return {
-                        "isError": True,
-                        "error": f"Cannot delete '{clean_del}': file does not exist on branch '{branch}'.",
-                    }
+                    return (
+                        {
+                            "isError": True,
+                            "error": f"Cannot delete '{clean_del}': file does not exist on branch '{branch}'.",
+                        },
+                        False,
+                    )
 
         # Validate created files do NOT already exist on branch (prevent accidental overwrite via old_string="")
         for clean_new in create_paths:
@@ -1214,29 +1805,35 @@ async def gh_patch_files(
                 if raw_check is not None or (check_err and "not found" not in check_err.lower()):
                     exists_already = True
             if exists_already:
-                return {
-                    "isError": True,
-                    "error": (
-                        f"Empty old_strings entry for '{clean_new}': file already exists on branch '{branch}'. "
-                        "Include surrounding context lines in old_strings to patch an existing file."
-                    ),
-                }
+                return (
+                    {
+                        "isError": True,
+                        "error": (
+                            f"Empty old_strings entry for '{clean_new}': file already exists on branch '{branch}'. "
+                            "Include surrounding context lines in old_strings to patch an existing file."
+                        ),
+                    },
+                    False,
+                )
 
         unique_paths = list(dict.fromkeys(p for p, _, _ in patches))
         file_states: dict[str, dict] = {}
         for clean_path in unique_paths:
             raw_bytes, fetch_err = await _fetch_file_raw_at_ref(owner, repo, clean_path, parent_commit_sha)
             if fetch_err or raw_bytes is None:
-                return {"isError": True, "error": fetch_err or f"Unable to fetch '{clean_path}'."}
+                return ({"isError": True, "error": fetch_err or f"Unable to fetch '{clean_path}'."}, False)
             if is_binary_bytes(raw_bytes):
-                return {"isError": True, "error": f"Cannot patch binary file '{clean_path}'."}
+                return ({"isError": True, "error": f"Cannot patch binary file '{clean_path}'."}, False)
             try:
                 orig_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
-                return {
-                    "isError": True,
-                    "error": f"Cannot patch '{clean_path}': file is not valid UTF-8 ({exc}).",
-                }
+                return (
+                    {
+                        "isError": True,
+                        "error": f"Cannot patch '{clean_path}': file is not valid UTF-8 ({exc}).",
+                    },
+                    False,
+                )
             nl_style = _detect_newline_style(orig_text)
             work_text = orig_text.replace("\r\n", "\n") if nl_style == "\r\n" else orig_text
             file_states[clean_path] = {
@@ -1249,12 +1846,22 @@ async def gh_patch_files(
             }
 
         patch_errors: list[dict] = []
+        patch_warnings: list[str] = []
         for patch_idx, (clean_path, old_str, new_str) in enumerate(patches):
             st = file_states[clean_path]
             target_old = old_str.replace("\r\n", "\n") if st["nl_style"] in {"\r\n", "\n"} else old_str
             target_new = new_str.replace("\r\n", "\n") if st["nl_style"] in {"\r\n", "\n"} else new_str
             buf = st["work_text"]
             count = buf.count(target_old)
+            if count == 0:
+                stripped_old, stripped_new, auto_stripped = _try_strip_line_number_prefixes(target_old, target_new, buf)
+                if auto_stripped:
+                    target_old = stripped_old
+                    target_new = stripped_new
+                    count = 1
+                    patch_warnings.append(
+                        f"Patch #{patch_idx} on '{clean_path}': auto-stripped display-only 'N: ' line-number prefixes."
+                    )
             if count == 0:
                 err_msg = f"Patch target not found in '{clean_path}' (0 matches) on branch '{branch}'."
                 if _LINE_PREFIX_RE.search(old_str):
@@ -1291,7 +1898,7 @@ async def gh_patch_files(
                     err_out["closest_matches"] = first_err["closest_matches"]
                 if "match_locations" in first_err:
                     err_out["match_locations"] = first_err["match_locations"]
-                return err_out
+                return err_out, False
             err_out = {
                 "isError": True,
                 "error": (
@@ -1304,7 +1911,7 @@ async def gh_patch_files(
                 err_out["closest_matches"] = first_err["closest_matches"]
             if "match_locations" in first_err:
                 err_out["match_locations"] = first_err["match_locations"]
-            return err_out
+            return err_out, False
 
         final_files: list[tuple[str, str, str]] = []
         files_summary: list[dict] = []
@@ -1394,10 +2001,17 @@ async def gh_patch_files(
             )
 
         if not any_net_change:
-            return {
-                "isError": True,
-                "error": "Patches produced no net changes across any file; commit aborted.",
-            }
+            return (
+                {
+                    "isError": True,
+                    "error": "Patches produced no net changes across any file; commit aborted.",
+                },
+                False,
+            )
+
+        if not skip_syntax_check:
+            if syntax_err := await _validate_files_syntax([(cp, ft) for cp, ft, _ in final_files]):
+                return syntax_err, False
 
         combined_diff = (
             truncate_text("\n".join(diff_chunks), max_chars=_default_diff_chars()) if (dry_run or include_diff) else ""
@@ -1414,7 +2028,9 @@ async def gh_patch_files(
                 dry_out["files_to_create"] = list(create_paths.keys())
             if clean_deletes:
                 dry_out["files_to_delete"] = clean_deletes
-            return _with_rate_limit_warning(dry_out)
+            if patch_warnings:
+                dry_out["warnings"] = patch_warnings
+            return _with_rate_limit_warning(dry_out), False
 
         blob_sem = asyncio.Semaphore(4)
 
@@ -1461,11 +2077,17 @@ async def gh_patch_files(
                 "parents": [parent_commit_sha],
             },
         )
-        await _gh_request(
-            "PATCH",
-            f"{repo_base}/git/refs/heads/{encoded_branch}",
-            json={"sha": new_commit["sha"]},
-        )
+        try:
+            await _gh_request(
+                "PATCH",
+                f"{repo_base}/git/refs/heads/{encoded_branch}",
+                json={"sha": new_commit["sha"]},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422 and not expected_sha:
+                return None, True
+            raise
+
         commit_sha = new_commit["sha"]
         html_url = new_commit.get("html_url", "")
         out_payload: dict[str, Any] = {
@@ -1499,7 +2121,24 @@ async def gh_patch_files(
             out_payload["files_deleted"] = clean_deletes
         if include_diff:
             out_payload["diff_preview"] = combined_diff
-        return _with_rate_limit_warning(out_payload)
+        if patch_warnings:
+            out_payload["warnings"] = patch_warnings
+        return _with_rate_limit_warning(out_payload), False
+
+    try:
+        lock_ctx: Any = nullcontext() if dry_run else _get_branch_write_lock(owner, repo, branch)
+        async with lock_ctx:
+            for attempt in range(2):
+                res_payload, should_retry = await _execute_patch_once()
+                if should_retry and attempt == 0:
+                    continue
+                if res_payload is not None:
+                    return res_payload
+                break
+        return {
+            "isError": True,
+            "error": f"Branch '{branch}' advanced concurrently (HTTP 422) after retry; re-read target files and retry.",
+        }
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
@@ -1628,6 +2267,12 @@ async def gh_push_multiple_files(
         bool,
         Field(description="Set true to validate and preview affected files without creating a commit (default false)."),
     ] = False,
+    skip_syntax_check: Annotated[
+        bool,
+        Field(
+            description="Set true to bypass lightweight server-side syntax validation (.py/.json/.toml/.yml/.sh) before committing (default false)."
+        ),
+    ] = False,
 ) -> dict:
     """Create, replace, or delete multiple files in a single atomic commit using Git Data API.
     Pass delete_paths to remove or atomically rename/split files in the same commit.
@@ -1644,10 +2289,7 @@ async def gh_push_multiple_files(
     if branch_err:
         return {"isError": True, "error": branch_err}
     if len(file_paths) != len(file_contents):
-        return {
-            "isError": True,
-            "error": "file_paths and file_contents must be lists of equal length.",
-        }
+        return _format_array_length_mismatch([("file_paths", file_paths), ("file_contents", file_contents)])
 
     clean_updates: list[str] = []
     for raw_path in file_paths:
@@ -1680,20 +2322,28 @@ async def gh_push_multiple_files(
             "error": f"Paths cannot appear in both file_paths and delete_paths: {sorted(overlap)}.",
         }
 
+    if not skip_syntax_check and clean_updates:
+        if syntax_err := await _validate_files_syntax(list(zip(clean_updates, file_contents, strict=True))):
+            return syntax_err
+
     repo_base = _repo_api(owner, repo)
     encoded_branch = _encode_ref_path(branch)
-    try:
+    expected_sha = expected_head_sha.strip()
+
+    async def _execute_push_once() -> tuple[dict[str, Any] | None, bool]:
         ref_data = await _gh_request("GET", f"{repo_base}/git/ref/heads/{encoded_branch}")
         parent_commit_sha = ref_data["object"]["sha"]
-        expected_sha = expected_head_sha.strip()
         if expected_sha and parent_commit_sha != expected_sha:
-            return {
-                "isError": True,
-                "error": (
-                    f"Branch '{branch}' head SHA mismatch: expected '{expected_sha}', "
-                    f"got '{parent_commit_sha}'. Re-fetch branch state before pushing."
-                ),
-            }
+            return (
+                {
+                    "isError": True,
+                    "error": (
+                        f"Branch '{branch}' head SHA mismatch: expected '{expected_sha}', "
+                        f"got '{parent_commit_sha}'. Re-fetch branch state before pushing."
+                    ),
+                },
+                False,
+            )
         commit_data = await _gh_request("GET", f"{repo_base}/git/commits/{parent_commit_sha}")
         base_tree_sha = commit_data["tree"]["sha"]
 
@@ -1701,10 +2351,13 @@ async def gh_push_multiple_files(
         if clean_deletes and not tree_truncated:
             for clean_del in clean_deletes:
                 if clean_del not in tree_index:
-                    return {
-                        "isError": True,
-                        "error": f"Cannot delete '{clean_del}': file does not exist on branch '{branch}'.",
-                    }
+                    return (
+                        {
+                            "isError": True,
+                            "error": f"Cannot delete '{clean_del}': file does not exist on branch '{branch}'.",
+                        },
+                        False,
+                    )
 
         if not allow_large_overwrite:
             for clean_path, content in zip(clean_updates, file_contents, strict=True):
@@ -1730,19 +2383,22 @@ async def gh_push_multiple_files(
                         orig_text=None,
                         new_content=content,
                     ):
-                        return {"isError": True, "error": guard_err}
+                        return ({"isError": True, "error": guard_err}, False)
 
         if dry_run:
-            return _with_rate_limit_warning(
-                {
-                    "dry_run": True,
-                    "repo": f"{owner}/{repo}",
-                    "branch": branch,
-                    "base_commit_sha": parent_commit_sha,
-                    "files_to_update": clean_updates,
-                    "files_to_delete": clean_deletes,
-                    "tree_truncated": tree_truncated,
-                }
+            return (
+                _with_rate_limit_warning(
+                    {
+                        "dry_run": True,
+                        "repo": f"{owner}/{repo}",
+                        "branch": branch,
+                        "base_commit_sha": parent_commit_sha,
+                        "files_to_update": clean_updates,
+                        "files_to_delete": clean_deletes,
+                        "tree_truncated": tree_truncated,
+                    }
+                ),
+                False,
             )
 
         blob_sem = asyncio.Semaphore(4)
@@ -1791,11 +2447,17 @@ async def gh_push_multiple_files(
                 "parents": [parent_commit_sha],
             },
         )
-        await _gh_request(
-            "PATCH",
-            f"{repo_base}/git/refs/heads/{encoded_branch}",
-            json={"sha": new_commit["sha"]},
-        )
+        try:
+            await _gh_request(
+                "PATCH",
+                f"{repo_base}/git/refs/heads/{encoded_branch}",
+                json={"sha": new_commit["sha"]},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422 and not expected_sha:
+                return None, True
+            raise
+
         commit_sha = new_commit["sha"]
         html_url = new_commit.get("html_url", "")
         result: dict = {
@@ -1814,13 +2476,29 @@ async def gh_push_multiple_files(
                 html_url=html_url,
                 summary_line=(
                     f"{owner}/{repo}@{branch} ({commit_sha[:7]}): "
-                    f"updated {len(clean_updates)}, deleted {len(clean_deletes)}"
+                    f"updated {len(clean_updates)} file(s)"
+                    + (f", deleted {len(clean_deletes)} file(s)" if clean_deletes else "")
                 ),
             ),
         }
         if clean_deletes:
             result["files_deleted"] = clean_deletes
-        return _with_rate_limit_warning(result)
+        return _with_rate_limit_warning(result), False
+
+    try:
+        lock_ctx: Any = nullcontext() if dry_run else _get_branch_write_lock(owner, repo, branch)
+        async with lock_ctx:
+            for attempt in range(2):
+                res_payload, should_retry = await _execute_push_once()
+                if should_retry and attempt == 0:
+                    continue
+                if res_payload is not None:
+                    return res_payload
+                break
+        return {
+            "isError": True,
+            "error": f"Branch '{branch}' advanced concurrently (HTTP 422) after retry; re-fetch branch state and retry.",
+        }
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
@@ -2371,38 +3049,329 @@ async def gh_list_releases(
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
 
+_FAILED_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required"}
+
+
+def _serialize_workflow_run(run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": run["id"],
+        "name": run.get("name") or "",
+        "head_branch": run.get("head_branch") or "",
+        "head_sha": run.get("head_sha") or "",
+        "status": run.get("status") or "",
+        "conclusion": run.get("conclusion") or "",
+        "event": run.get("event") or "",
+        "created_at": run.get("created_at") or "",
+        "updated_at": run.get("updated_at") or "",
+        "html_url": run.get("html_url") or "",
+    }
+
+
+async def _fetch_run_jobs_summary(
+    owner: str,
+    repo: str,
+    run_id: int,
+    *,
+    include_failed_logs: bool = True,
+    max_log_chars: int = 12000,
+    max_log_jobs: int = 3,
+) -> dict[str, Any]:
+    data = await _gh_request(
+        "GET",
+        f"{_repo_api(owner, repo)}/actions/runs/{run_id}/jobs",
+        params={"per_page": 100},
+    )
+    raw_jobs = data.get("jobs", [])
+    failed_jobs = [j for j in raw_jobs if (j.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS]
+    clamped_budget = max(1000, min(max_log_chars, 40000))
+    denom = min(len(failed_jobs), max(1, max_log_jobs)) if failed_jobs else 1
+    per_job_budget = max(1000, clamped_budget // denom)
+    logs_fetched = 0
+
+    jobs_out: list[dict[str, Any]] = []
+    for j in raw_jobs:
+        conclusion = j.get("conclusion") or ""
+        steps = [
+            {
+                "number": s.get("number", 0),
+                "name": s.get("name") or "",
+                "status": s.get("status") or "",
+                "conclusion": s.get("conclusion") or "",
+            }
+            for s in (j.get("steps") or [])
+        ]
+        job_entry: dict[str, Any] = {
+            "id": j["id"],
+            "name": j.get("name") or "",
+            "status": j.get("status") or "",
+            "conclusion": conclusion,
+            "html_url": j.get("html_url") or "",
+            "steps": steps,
+        }
+        if include_failed_logs and conclusion.lower() in _FAILED_CONCLUSIONS and logs_fetched < max_log_jobs:
+            logs_fetched += 1
+            log_text, log_err = await _gh_fetch_job_log(owner, repo, int(j["id"]))
+            if log_text is not None:
+                job_entry["log_tail"] = truncate_tail(log_text, max_chars=per_job_budget)
+            else:
+                job_entry["log_error"] = log_err or "Unable to fetch job logs."
+        jobs_out.append(job_entry)
+
+    return {
+        "repo": f"{owner}/{repo}",
+        "run_id": run_id,
+        "total_jobs": data.get("total_count", len(jobs_out)),
+        "failed_jobs_count": len(failed_jobs),
+        "jobs": jobs_out,
+    }
+
+
+async def _ci_poll_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+@mcp.tool(annotations={"title": "Check CI / Workflow Runs & Failure Logs", **READ_ANNOTATIONS})
+async def gh_check_ci(
+    owner: Annotated[str, Field(description="Repository owner username or organization.")],
+    repo: Annotated[str, Field(description="Repository name without owner prefix.")],
+    branch: Annotated[
+        str, Field(description="Optional branch name to filter workflow runs (e.g. 'feat/my-change' or 'main').")
+    ] = "",
+    head_sha: Annotated[
+        str, Field(description="Optional exact commit SHA to track all CI/deploy workflows triggered by that commit.")
+    ] = "",
+    workflow_name: Annotated[
+        str,
+        Field(
+            description="Optional case-insensitive substring filter on workflow name (e.g. 'CI', 'Deploy', 'Release')."
+        ),
+    ] = "",
+    run_id: Annotated[
+        int | None, Field(description="Optional specific workflow run ID to inspect or continue polling.")
+    ] = None,
+    wait_seconds: Annotated[
+        int,
+        Field(
+            description="Optional server-side polling wait budget in seconds (0-45, default 0). Stays within host 60s timeout; for long workflows (1-15 min), returns in_progress + run_id so you can poll again."
+        ),
+    ] = 0,
+    limit: Annotated[
+        int, Field(description="Maximum recent workflow runs to return when run_id is omitted (1-20, default 5).")
+    ] = 5,
+    include_failed_logs: Annotated[
+        bool, Field(description="Whether to automatically fetch trailing logs for failed jobs (default true).")
+    ] = True,
+    max_log_chars: Annotated[
+        int, Field(description="Total character budget for returned failure logs (default 12000).")
+    ] = 12000,
+) -> dict:
+    """Inspect GitHub Actions CI/deploy workflow runs, optionally wait up to 45s for completion, and automatically fetch job steps and trailing failure logs in one call.
+    Supports filtering by branch, head_sha, workflow_name (e.g. CI vs Deploy), or polling a specific run_id across turns for long-running workflows.
+    Keywords: github actions ci cd deploy workflow status wait poll jobs failure logs check build.
+    """
+    owner, repo, slug_err = _validate_owner_repo(owner, repo)
+    if slug_err:
+        return {"isError": True, "error": slug_err}
+    clean_branch = branch.strip()
+    if clean_branch:
+        clean_branch, branch_err = _validate_ref_name(clean_branch, "branch")
+        if branch_err:
+            return {"isError": True, "error": branch_err}
+    clean_sha = head_sha.strip()
+    clean_wf = workflow_name.strip().lower()
+    clamped_wait = max(0, min(wait_seconds, _CI_MAX_WAIT_SECONDS))
+    clamped_limit = max(1, min(limit, 20))
+    repo_base = _repo_api(owner, repo)
+    started = time.monotonic()
+    deadline = started + float(clamped_wait)
+    poll_idx = 0
+
+    try:
+        if run_id is not None:
+            while True:
+                run_raw = await _gh_request("GET", f"{repo_base}/actions/runs/{run_id}")
+                run_item = _serialize_workflow_run(run_raw)
+                status = (run_item["status"] or "").lower()
+                if status == "completed" or clamped_wait <= 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.5:
+                    break
+                interval = _CI_POLL_INTERVALS[min(poll_idx, len(_CI_POLL_INTERVALS) - 1)]
+                poll_idx += 1
+                await _ci_poll_sleep(min(interval, remaining))
+
+            is_done = (run_item["status"] or "").lower() == "completed"
+            jobs_info = await _fetch_run_jobs_summary(
+                owner,
+                repo,
+                run_id,
+                include_failed_logs=include_failed_logs and is_done,
+                max_log_chars=max_log_chars,
+            )
+            elapsed = round(time.monotonic() - started, 1)
+            out: dict[str, Any] = {
+                "repo": f"{owner}/{repo}",
+                "overall_status": run_item["conclusion"] if is_done and run_item["conclusion"] else run_item["status"],
+                "timed_out_waiting": bool(clamped_wait > 0 and not is_done),
+                "elapsed_seconds": elapsed,
+                "runs": [run_item],
+                "inspected_runs": [jobs_info],
+            }
+            if not is_done:
+                out["next_poll_hint"] = (
+                    f"Workflow run {run_id} is still {run_item['status']}. "
+                    f"Call gh_check_ci(owner='{owner}', repo='{repo}', run_id={run_id}, wait_seconds=45) to continue waiting."
+                )
+            return _with_rate_limit_warning(out)
+
+        # List/track mode (branch / head_sha / workflow_name / latest runs)
+        async def _fetch_filtered_runs() -> list[dict[str, Any]]:
+            params: dict[str, Any] = {"per_page": max(clamped_limit * 3, 20)}
+            if clean_branch:
+                params["branch"] = clean_branch
+            if clean_sha:
+                params["head_sha"] = clean_sha
+            data = await _gh_request("GET", f"{repo_base}/actions/runs", params=params)
+            raw_list = data.get("workflow_runs", [])
+            serialized = [_serialize_workflow_run(r) for r in raw_list]
+            if clean_wf:
+                serialized = [r for r in serialized if clean_wf in (r["name"] or "").lower()]
+            return serialized
+
+        runs: list[dict[str, Any]] = []
+        tracked_runs: list[dict[str, Any]] = []
+        while True:
+            runs = await _fetch_filtered_runs()
+            if runs:
+                if clean_sha:
+                    tracked_runs = runs[:clamped_limit]
+                elif clean_branch:
+                    latest_sha = runs[0].get("head_sha") or ""
+                    if latest_sha:
+                        tracked_runs = [r for r in runs if r.get("head_sha") == latest_sha][:clamped_limit]
+                    else:
+                        tracked_runs = runs[:1]
+                else:
+                    tracked_runs = runs[:clamped_limit]
+
+                all_completed = all((r["status"] or "").lower() == "completed" for r in tracked_runs)
+                if all_completed or clamped_wait <= 0:
+                    break
+            else:
+                if clamped_wait <= 0 or (not clean_sha and not clean_branch):
+                    break
+                if (time.monotonic() - started) >= min(float(clamped_wait), _CI_STARTUP_GRACE_SECONDS):
+                    break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            interval = _CI_POLL_INTERVALS[min(poll_idx, len(_CI_POLL_INTERVALS) - 1)]
+            poll_idx += 1
+            await _ci_poll_sleep(min(interval, remaining))
+
+        elapsed = round(time.monotonic() - started, 1)
+        if not tracked_runs:
+            return _with_rate_limit_warning(
+                {
+                    "repo": f"{owner}/{repo}",
+                    "overall_status": "no_runs",
+                    "timed_out_waiting": False,
+                    "elapsed_seconds": elapsed,
+                    "runs": [],
+                    "inspected_runs": [],
+                    "note": "No matching GitHub Actions workflow runs found for the specified filter.",
+                }
+            )
+
+        active_runs = [r for r in tracked_runs if (r["status"] or "").lower() != "completed"]
+        failed_runs = [r for r in tracked_runs if (r["conclusion"] or "").lower() in _FAILED_CONCLUSIONS]
+        if active_runs:
+            overall = "in_progress"
+        elif failed_runs:
+            overall = "failure"
+        else:
+            overall = tracked_runs[0].get("conclusion") or "completed"
+
+        inspected_runs: list[dict[str, Any]] = []
+        if failed_runs:
+            per_run_budget = max(2000, max_log_chars // min(len(failed_runs), 2))
+            for fr in failed_runs[:2]:
+                inspected_runs.append(
+                    await _fetch_run_jobs_summary(
+                        owner,
+                        repo,
+                        int(fr["id"]),
+                        include_failed_logs=include_failed_logs,
+                        max_log_chars=per_run_budget,
+                        max_log_jobs=2,
+                    )
+                )
+        elif active_runs:
+            for ar in active_runs[:2]:
+                inspected_runs.append(
+                    await _fetch_run_jobs_summary(
+                        owner,
+                        repo,
+                        int(ar["id"]),
+                        include_failed_logs=False,
+                        max_log_chars=max_log_chars,
+                    )
+                )
+
+        out = {
+            "repo": f"{owner}/{repo}",
+            "overall_status": overall,
+            "timed_out_waiting": bool(clamped_wait > 0 and active_runs),
+            "elapsed_seconds": elapsed,
+            "runs": runs[:clamped_limit],
+            "tracked_runs_count": len(tracked_runs),
+            "inspected_runs": inspected_runs,
+        }
+        if active_runs:
+            first_active = active_runs[0]
+            out["next_poll_hint"] = (
+                f"{len(active_runs)} workflow run(s) still running (e.g. '{first_active['name']}' run_id={first_active['id']}). "
+                f"Call gh_check_ci(owner='{owner}', repo='{repo}', run_id={first_active['id']}, wait_seconds=45) to continue waiting."
+            )
+        return _with_rate_limit_warning(out)
+    except Exception as exc:
+        return {"isError": True, "error": format_http_error("GitHub", exc)}
+
+
 @mcp.tool(annotations={"title": "List GitHub Actions Workflow Runs", **READ_ANNOTATIONS})
 async def gh_list_workflow_runs(
     owner: Annotated[str, Field(description="Repository owner username or organization.")],
     repo: Annotated[str, Field(description="Repository name without owner prefix.")],
     limit: Annotated[int, Field(description="Maximum workflow runs to return (1-30, default 10).")] = 10,
+    branch: Annotated[str, Field(description="Optional branch name to filter workflow runs.")] = "",
+    head_sha: Annotated[str, Field(description="Optional commit SHA to filter workflow runs.")] = "",
 ) -> dict:
-    """List recent GitHub Actions workflow runs and their CI/CD status (pass run id to gh_get_workflow_run_jobs for step status and failure logs).
-    Keywords: github actions workflow runs ci cd build status.
+    """List recent GitHub Actions workflow runs and their CI/CD status (for quick CI + failure logs with optional wait, prefer pinned gh_check_ci).
+    Keywords: github actions workflow runs ci cd build status history.
     """
     owner, repo, slug_err = _validate_owner_repo(owner, repo)
     if slug_err:
         return {"isError": True, "error": slug_err}
+    clean_branch = branch.strip()
+    if clean_branch:
+        clean_branch, branch_err = _validate_ref_name(clean_branch, "branch")
+        if branch_err:
+            return {"isError": True, "error": branch_err}
     try:
         per_page = max(1, min(limit, 50))
+        params: dict[str, Any] = {"per_page": per_page}
+        if clean_branch:
+            params["branch"] = clean_branch
+        if head_sha.strip():
+            params["head_sha"] = head_sha.strip()
         data = await _gh_request(
             "GET",
             f"{_repo_api(owner, repo)}/actions/runs",
-            params={"per_page": per_page},
+            params=params,
         )
-        runs = [
-            {
-                "id": run["id"],
-                "name": run.get("name") or "",
-                "head_branch": run.get("head_branch") or "",
-                "status": run.get("status") or "",
-                "conclusion": run.get("conclusion") or "",
-                "event": run.get("event") or "",
-                "created_at": run.get("created_at") or "",
-                "html_url": run.get("html_url") or "",
-            }
-            for run in data.get("workflow_runs", [])[:per_page]
-        ]
+        runs = [_serialize_workflow_run(run) for run in data.get("workflow_runs", [])[:per_page]]
         return _with_rate_limit_warning(
             {"repo": f"{owner}/{repo}", "total_count": data.get("total_count", len(runs)), "runs": runs}
         )
@@ -2429,56 +3398,14 @@ async def gh_get_workflow_run_jobs(
     if slug_err:
         return {"isError": True, "error": slug_err}
     try:
-        data = await _gh_request(
-            "GET",
-            f"{_repo_api(owner, repo)}/actions/runs/{run_id}/jobs",
-            params={"per_page": 100},
+        summary = await _fetch_run_jobs_summary(
+            owner,
+            repo,
+            run_id,
+            include_failed_logs=include_failed_logs,
+            max_log_chars=max_log_chars,
         )
-        raw_jobs = data.get("jobs", [])
-        failed_conclusions = {"failure", "timed_out", "cancelled", "action_required"}
-        failed_jobs = [j for j in raw_jobs if (j.get("conclusion") or "").lower() in failed_conclusions]
-        clamped_budget = max(1000, min(max_log_chars, 40000))
-        per_job_budget = max(1000, clamped_budget // min(len(failed_jobs), 3)) if failed_jobs else clamped_budget
-        logs_fetched = 0
-
-        jobs_out = []
-        for j in raw_jobs:
-            conclusion = j.get("conclusion") or ""
-            steps = [
-                {
-                    "number": s.get("number", 0),
-                    "name": s.get("name") or "",
-                    "status": s.get("status") or "",
-                    "conclusion": s.get("conclusion") or "",
-                }
-                for s in (j.get("steps") or [])
-            ]
-            job_entry: dict = {
-                "id": j["id"],
-                "name": j.get("name") or "",
-                "status": j.get("status") or "",
-                "conclusion": conclusion,
-                "html_url": j.get("html_url") or "",
-                "steps": steps,
-            }
-            if include_failed_logs and conclusion.lower() in failed_conclusions and logs_fetched < 3:
-                logs_fetched += 1
-                log_text, log_err = await _gh_fetch_job_log(owner, repo, int(j["id"]))
-                if log_text is not None:
-                    job_entry["log_tail"] = truncate_tail(log_text, max_chars=per_job_budget)
-                else:
-                    job_entry["log_error"] = log_err or "Unable to fetch job logs."
-            jobs_out.append(job_entry)
-
-        return _with_rate_limit_warning(
-            {
-                "repo": f"{owner}/{repo}",
-                "run_id": run_id,
-                "total_jobs": data.get("total_count", len(jobs_out)),
-                "failed_jobs_count": len(failed_jobs),
-                "jobs": jobs_out,
-            }
-        )
+        return _with_rate_limit_warning(summary)
     except Exception as exc:
         return {"isError": True, "error": format_http_error("GitHub", exc)}
 
