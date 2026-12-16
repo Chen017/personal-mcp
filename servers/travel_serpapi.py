@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlunparse
@@ -607,6 +607,28 @@ def _make_cache_key(endpoint: str, params: dict[str, str]) -> str:
     return json.dumps([endpoint, sorted_items], ensure_ascii=False, separators=(",", ":"))
 
 
+def _is_upstream_serpapi_cached(payload: dict[str, Any], req_started_utc: float) -> bool:
+    meta = payload.get("search_metadata")
+    if not isinstance(meta, dict):
+        return False
+    if str(meta.get("status") or "").strip().lower() == "cached":
+        return True
+    if meta.get("cached") is True:
+        return True
+    created_raw = meta.get("created_at")
+    if isinstance(created_raw, str) and created_raw.strip():
+        cleaned = created_raw.strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%dT%H:%M:%SZ"):
+            try:
+                dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+                if (req_started_utc - dt.timestamp()) > 10.0:
+                    return True
+                break
+            except ValueError:
+                continue
+    return False
+
+
 async def _serpapi_search(
     engine: str,
     params: dict[str, Any],
@@ -639,6 +661,8 @@ async def _serpapi_search(
         except Exception as exc:
             return None, False, format_http_error("SerpApi", exc)
 
+    req_started_utc = time.time()
+
     async def _do_fetch() -> dict[str, Any]:
         client = _get_http_client()
         query = {**req_params, "api_key": api_key}
@@ -653,9 +677,6 @@ async def _serpapi_search(
                 return {"_no_results": True, "_message": err_msg}
             raise ValueError(err_msg)
         return payload
-
-    if use_cache:
-        _cache.misses += 1
 
     task = asyncio.create_task(_do_fetch())
     _cache._in_flight[cache_key] = task
@@ -672,8 +693,10 @@ async def _serpapi_search(
         return None, False, format_http_error("SerpApi", exc)
 
     if use_cache:
+        _cache.misses += 1
         _cache.set(cache_key, data)
-    return data, False, None
+    upstream_cached = _is_upstream_serpapi_cached(data, req_started_utc)
+    return data, upstream_cached, None
 
 
 async def _fetch_serpapi_account() -> dict[str, Any]:

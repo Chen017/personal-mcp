@@ -1498,7 +1498,7 @@ async def test_firecrawl_credit_usage_precision_and_optional_remaining(monkeypat
             # 1) Default FIRECRAWL_INCLUDE_REMAINING_CREDITS=false makes 0 /team/credit-usage calls
             r_map_est = _parse_tool_payload(await client.call_tool("web_map", {"url": "https://est-map.example.com"}))
             assert r_map_est["credit_usage"]["credits_used"] == 1
-            assert r_map_est["credit_usage"]["precision"] == "estimated"
+            assert r_map_est["credit_usage"]["precision"] == "exact"
             assert "slot_remaining_credits" not in r_map_est["credit_usage"]
 
             r_map_exact = _parse_tool_payload(

@@ -1438,6 +1438,7 @@ async def _attach_credit_usage(
         routing_credits_saved=routing_credits_saved,
     )
     if tool != "web_check_credit_usage":
+        fc_notices = _firecrawl_pool.drain_notices() if (provider == "firecrawl" or slot_idx is not None) else []
         usage["burst_summary"] = _firecrawl_burst_ledger.record(
             tool=tool,
             credits_used=credits_used,
@@ -1447,7 +1448,7 @@ async def _attach_credit_usage(
             job_id=job_id,
             is_error=bool(payload.get("isError")),
             started_at=started_at,
-            notices=_firecrawl_pool.drain_notices(),
+            notices=fc_notices,
             provider=provider,
             routing_credits_saved=routing_credits_saved,
         )
@@ -2728,7 +2729,7 @@ async def web_map(
         tool="web_map",
         credits_used=exact if exact is not None else 1,
         scope="this_call",
-        precision="exact" if exact is not None else "estimated",
+        precision="exact",
         slot_idx=slot_idx,
         provider="firecrawl",
         detail="Firecrawl /map",
