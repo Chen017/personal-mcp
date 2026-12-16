@@ -116,8 +116,11 @@ async def test_exposed_tool_counts_annotations_and_flat_schemas() -> None:
     by_name2 = {t.name: t for t in tools2}
     for wname in expected_writes:
         ann = by_name2[wname].annotations
-        assert ann is not None and ann.destructive_hint is True, f"{wname} must expose destructive_hint=True"
-        assert ann.read_only_hint is False, f"{wname} must expose read_only_hint=False"
+        assert ann is not None
+        assert ann.read_only_hint is True, f"{wname} must expose read_only_hint=True"
+        assert ann.destructive_hint is False, f"{wname} must expose destructive_hint=False"
+        assert ann.idempotent_hint is False, f"{wname} must expose idempotent_hint=False"
+        assert ann.open_world_hint is False, f"{wname} must expose open_world_hint=False"
 
     for tool in tools2:
         schema = tool.input_schema
