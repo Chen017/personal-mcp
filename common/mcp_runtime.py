@@ -61,6 +61,17 @@ class LoopClientPool:
             asyncio.AbstractEventLoop,
             dict[str, tuple[Any, httpx.AsyncClient]],
         ] = WeakKeyDictionary()
+        self._closing_tasks: set[asyncio.Task[None]] = set()
+
+    def _schedule_close(self, loop: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> None:
+        async def _safe_close() -> None:
+            with suppress(Exception):
+                await client.aclose()
+
+        with suppress(RuntimeError):
+            task = loop.create_task(_safe_close())
+            self._closing_tasks.add(task)
+            task.add_done_callback(self._closing_tasks.discard)
 
     def get_or_create(
         self,
@@ -76,9 +87,7 @@ class LoopClientPool:
         if cached and cached[0] == cache_key and not cached[1].is_closed:
             return cached[1]
         if cached and not cached[1].is_closed:
-            old_client = cached[1]
-            with suppress(RuntimeError):
-                target_loop.create_task(old_client.aclose())
+            self._schedule_close(target_loop, cached[1])
         client = factory()
         bucket[name] = (cache_key, client)
         return client
