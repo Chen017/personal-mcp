@@ -1,7 +1,0 @@
-{
-  "suite": "mcp-qa",
-  "version": 1,
-  "flags": {
-    "strict": true
-  }
-}
