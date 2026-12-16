@@ -1,4 +1,4 @@
-"""Temporary QA test module."""
+"""Temporary QA test module (updated)."""
 
 
 def greet(name: str) -> str:
@@ -9,4 +9,10 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
-VALUE = 1
+def repeat_msg(msg: str) -> str:
+    return msg
+
+
+VALUE = 2
+DUPLICATE_LINE = "same"
+OTHER_LINE = "same"
