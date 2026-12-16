@@ -676,3 +676,595 @@ async def test_line_numbers_toggle_auto_strip_and_array_mismatch_diagnostics(
             assert mismatch["last_items"]["new_strings"] == "x = 2"
     finally:
         github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_search_my_issues_and_prs_kind_all_concurrent_merge_dedup_sort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/search/issues":
+            q = request.url.params.get("q", "")
+            seen_queries.append(q)
+            if "is:pr" in q or "is:pull-request" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "total_count": 2,
+                        "items": [
+                            {
+                                "number": 10,
+                                "title": "PR newest",
+                                "state": "open",
+                                "pull_request": {"url": "https://api.github.com/repos/alice/app/pulls/10"},
+                                "repository_url": "https://api.github.com/repos/alice/app",
+                                "user": {"login": "alice"},
+                                "labels": [],
+                                "comments": 1,
+                                "updated_at": "2026-04-03T12:00:00Z",
+                                "html_url": _gh_url("/alice/app/pull/10"),
+                            },
+                            {
+                                "number": 11,
+                                "title": "Duplicate item",
+                                "state": "open",
+                                "pull_request": {"url": "https://api.github.com/repos/alice/app/pulls/11"},
+                                "repository_url": "https://api.github.com/repos/alice/app",
+                                "user": {"login": "alice"},
+                                "labels": [],
+                                "comments": 0,
+                                "updated_at": "2026-04-01T12:00:00Z",
+                                "html_url": _gh_url("/alice/app/pull/11"),
+                            },
+                        ],
+                    },
+                )
+            if "is:issue" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "total_count": 2,
+                        "items": [
+                            {
+                                "number": 5,
+                                "title": "Issue middle",
+                                "state": "open",
+                                "repository_url": "https://api.github.com/repos/alice/app",
+                                "user": {"login": "alice"},
+                                "labels": [{"name": "bug"}],
+                                "comments": 2,
+                                "updated_at": "2026-04-02T12:00:00Z",
+                                "html_url": _gh_url("/alice/app/issues/5"),
+                            },
+                            {
+                                "number": 11,
+                                "title": "Duplicate item",
+                                "state": "open",
+                                "pull_request": {"url": "https://api.github.com/repos/alice/app/pulls/11"},
+                                "repository_url": "https://api.github.com/repos/alice/app",
+                                "user": {"login": "alice"},
+                                "labels": [],
+                                "comments": 0,
+                                "updated_at": "2026-04-01T12:00:00Z",
+                                "html_url": _gh_url("/alice/app/pull/11"),
+                            },
+                        ],
+                    },
+                )
+            return httpx.Response(
+                422,
+                json={"message": "Validation Failed: Query must include 'is:issue' or 'is:pull-request'"},
+            )
+        return httpx.Response(404)
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # kind="all" runs both is:pr and is:issue concurrently, deduplicates, sorts desc, slices to limit
+            res_all = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_search_my_issues_and_prs", "arguments": {"kind": "all", "limit": 2}},
+                )
+            )
+            assert "isError" not in res_all
+            assert len(seen_queries) == 2
+            assert any("is:pr" in q for q in seen_queries)
+            assert any("is:issue" in q for q in seen_queries)
+            assert res_all["total_count"] == 4
+            assert res_all["count"] == 2
+            assert [it["number"] for it in res_all["items"]] == [10, 5]
+            assert [it["kind"] for it in res_all["items"]] == ["pr", "issue"]
+
+            # Full limit shows deduplication (3 unique items instead of 4)
+            res_dedup = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_search_my_issues_and_prs", "arguments": {"kind": "all", "limit": 10}},
+                )
+            )
+            assert res_dedup["count"] == 3
+            assert [it["number"] for it in res_dedup["items"]] == [10, 5, 11]
+
+            # Explicit is:pull-request in query with kind="all" issues a single request
+            seen_queries.clear()
+            res_explicit = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_search_my_issues_and_prs",
+                        "arguments": {"kind": "all", "query": "is:pull-request"},
+                    },
+                )
+            )
+            assert "isError" not in res_explicit
+            assert len(seen_queries) == 1
+            assert "is:pull-request" in seen_queries[0]
+
+            # kind="issue" preserves single-query behavior
+            seen_queries.clear()
+            res_issue = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_search_my_issues_and_prs", "arguments": {"kind": "issue"}},
+                )
+            )
+            assert "isError" not in res_issue
+            assert len(seen_queries) == 1
+            assert "is:issue" in seen_queries[0]
+    finally:
+        github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_hidden_cleanup_tools_delete_branch_update_issue_and_pr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+
+    delete_paths: list[str] = []
+    patch_calls: list[tuple[str, dict[str, Any]]] = []
+    low_rate_headers = {
+        "X-RateLimit-Remaining": "10",
+        "X-RateLimit-Limit": "5000",
+        "X-RateLimit-Reset": "1700000000",
+        "X-RateLimit-Resource": "core",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if request.method == "GET" and path == "/repos/alice/app":
+            return httpx.Response(200, json={"default_branch": "main"}, headers=low_rate_headers)
+        if request.method == "DELETE" and path == "/repos/alice/app/git/refs/heads/test/foo":
+            delete_paths.append(path)
+            return httpx.Response(204, headers=low_rate_headers)
+        if request.method == "DELETE" and path == "/repos/alice/app/git/refs/heads/missing-branch":
+            return httpx.Response(422, json={"message": "Reference does not exist"}, headers=low_rate_headers)
+        if request.method == "PATCH" and path == "/repos/alice/app/issues/42":
+            patch_calls.append((path, body))
+            return httpx.Response(
+                200,
+                json={
+                    "number": 42,
+                    "state": body.get("state", "closed"),
+                    "state_reason": body.get("state_reason", "completed"),
+                    "title": body.get("title", "Old title"),
+                    "labels": [{"name": lb} for lb in body.get("labels", [])],
+                    "html_url": _gh_url("/alice/app/issues/42"),
+                },
+                headers=low_rate_headers,
+            )
+        if request.method == "PATCH" and path == "/repos/alice/app/pulls/17":
+            patch_calls.append((path, body))
+            return httpx.Response(
+                200,
+                json={
+                    "number": 17,
+                    "state": body.get("state", "closed"),
+                    "title": body.get("title", "Updated PR"),
+                    "base": {"ref": body.get("base", "main")},
+                    "html_url": _gh_url("/alice/app/pull/17"),
+                },
+                headers=low_rate_headers,
+            )
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # Verify all 3 cleanup tools are hidden (not pinned in list_tools)
+            visible_names = {t.name for t in await client.list_tools()}
+            assert "gh_delete_branch" not in visible_names
+            assert "gh_update_issue" not in visible_names
+            assert "gh_update_pull_request" not in visible_names
+
+            # 1) gh_delete_branch: owner guard fail-closed
+            denied = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_delete_branch",
+                        "arguments": {"owner": "other", "repo": "app", "branch": "test/foo"},
+                    },
+                )
+            )
+            assert denied["isError"] is True
+            assert "GITHUB_ALLOWED_WRITE_OWNERS" in denied["error"]
+
+            # 2) gh_delete_branch: strictly refuse default branch
+            refused_default = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_delete_branch",
+                        "arguments": {"owner": "alice", "repo": "app", "branch": "main"},
+                    },
+                )
+            )
+            assert refused_default["isError"] is True
+            assert "default branch" in refused_default["error"].lower()
+            assert delete_paths == []
+
+            # 3) gh_delete_branch: non-existent branch returns clean error
+            missing_res = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_delete_branch",
+                        "arguments": {"owner": "alice", "repo": "app", "branch": "missing-branch"},
+                    },
+                )
+            )
+            assert missing_res["isError"] is True
+            assert "does not exist" in missing_res["error"]
+
+            # 4) gh_delete_branch: success on slash branch with receipt + rate_limit_warning
+            del_ok = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_delete_branch",
+                        "arguments": {"owner": "alice", "repo": "app", "branch": "test/foo"},
+                    },
+                )
+            )
+            assert "isError" not in del_ok
+            assert del_ok["deleted"] is True
+            assert delete_paths == ["/repos/alice/app/git/refs/heads/test/foo"]
+            assert del_ok["change_receipt"]["action"] == "delete_branch"
+            assert "deleted branch test/foo" in del_ok["change_receipt"]["summary_line"]
+            assert "new_pr_url" not in del_ok["change_receipt"]
+            assert "rate_limit_warning" in del_ok
+
+            # 5) gh_update_issue: validation & success
+            bad_state = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_issue",
+                        "arguments": {"owner": "alice", "repo": "app", "issue_number": 42, "state": "merged"},
+                    },
+                )
+            )
+            assert bad_state["isError"] is True
+
+            bad_reason = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_issue",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "issue_number": 42,
+                            "state_reason": "wontfix",
+                        },
+                    },
+                )
+            )
+            assert bad_reason["isError"] is True
+
+            empty_issue = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "gh_update_issue", "arguments": {"owner": "alice", "repo": "app", "issue_number": 42}},
+                )
+            )
+            assert empty_issue["isError"] is True
+
+            issue_ok = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_issue",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "issue_number": 42,
+                            "state": "closed",
+                            "state_reason": "completed",
+                            "labels": ["done"],
+                        },
+                    },
+                )
+            )
+            assert "isError" not in issue_ok
+            assert issue_ok["state"] == "closed"
+            assert issue_ok["state_reason"] == "completed"
+            assert issue_ok["labels"] == ["done"]
+            assert issue_ok["change_receipt"]["action"] == "update_issue"
+            assert "rate_limit_warning" in issue_ok
+
+            # 6) gh_update_pull_request: validation & success (no merge)
+            bad_pr_state = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_pull_request",
+                        "arguments": {"owner": "alice", "repo": "app", "pull_number": 17, "state": "merged"},
+                    },
+                )
+            )
+            assert bad_pr_state["isError"] is True
+
+            empty_pr = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_pull_request",
+                        "arguments": {"owner": "alice", "repo": "app", "pull_number": 17},
+                    },
+                )
+            )
+            assert empty_pr["isError"] is True
+
+            pr_ok = _parse_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {
+                        "name": "gh_update_pull_request",
+                        "arguments": {
+                            "owner": "alice",
+                            "repo": "app",
+                            "pull_number": 17,
+                            "state": "closed",
+                            "title": "Close stale PR",
+                            "base": "develop",
+                        },
+                    },
+                )
+            )
+            assert "isError" not in pr_ok
+            assert pr_ok["state"] == "closed"
+            assert pr_ok["base"] == "develop"
+            assert pr_ok["change_receipt"]["action"] == "update_pull_request"
+            assert "rate_limit_warning" in pr_ok
+            assert patch_calls[-1] == (
+                "/repos/alice/app/pulls/17",
+                {"state": "closed", "title": "Close stale PR", "base": "develop"},
+            )
+    finally:
+        github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_get_file_contents_occurrence_and_context_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+
+    lines = [f"line {i}" for i in range(1, 61)]
+    lines[9] = "def needle_func_one():  # line 10"
+    lines[29] = "def needle_func_two():  # line 30"
+    lines[49] = "def needle_func_three():  # line 50"
+    body_text = "\n".join(lines) + "\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/repos/alice/app/contents/multi.py":
+            return httpx.Response(
+                200,
+                json={
+                    "path": "multi.py",
+                    "sha": "sha_multi",
+                    "size": len(body_text),
+                    "encoding": "base64",
+                    "content": base64.b64encode(body_text.encode("utf-8")).decode("ascii"),
+                    "html_url": _gh_url("/alice/app/blob/main/multi.py"),
+                },
+            )
+        return httpx.Response(404)
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            # 2nd occurrence with context_lines=2 -> lines 28..32
+            res2 = _parse_payload(
+                await client.call_tool(
+                    "gh_get_file_contents",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "path": "multi.py",
+                        "find_keyword": "needle_func",
+                        "occurrence": 2,
+                        "context_lines": 2,
+                    },
+                )
+            )
+            assert "isError" not in res2
+            assert res2["start_line"] == 28
+            assert res2["end_line"] == 32
+            assert res2["keyword_search"]["total_matches"] == 3
+            assert res2["keyword_search"]["matched_occurrence"] == 2
+            assert res2["keyword_search"]["matched_line"] == 30
+            assert "30: def needle_func_two():" in res2["content"]
+
+            # occurrence > total_matches clamps to last match with helpful note and context_lines=0
+            res_clamp = _parse_payload(
+                await client.call_tool(
+                    "gh_get_file_contents",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "path": "multi.py",
+                        "find_keyword": "needle_func",
+                        "occurrence": 9,
+                        "context_lines": 0,
+                    },
+                )
+            )
+            assert res_clamp["start_line"] == 50
+            assert res_clamp["end_line"] == 50
+            assert res_clamp["keyword_search"]["matched_occurrence"] == 3
+            assert res_clamp["keyword_search"]["matched_line"] == 50
+            assert "exceeds 3 match(es)" in res_clamp["keyword_search"]["note"]
+
+            # Invalid occurrence / context_lines rejected cleanly
+            bad_occ = _parse_payload(
+                await client.call_tool(
+                    "gh_get_file_contents",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "path": "multi.py",
+                        "find_keyword": "needle_func",
+                        "occurrence": 0,
+                    },
+                )
+            )
+            assert bad_occ["isError"] is True
+
+            bad_ctx = _parse_payload(
+                await client.call_tool(
+                    "gh_get_file_contents",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "path": "multi.py",
+                        "find_keyword": "needle_func",
+                        "context_lines": -1,
+                    },
+                )
+            )
+            assert bad_ctx["isError"] is True
+    finally:
+        github_personal.set_test_transport(None)
+
+
+@pytest.mark.asyncio
+async def test_change_receipt_summary_line_wording(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_PAT", "github_pat_test")
+    monkeypatch.setenv("GITHUB_DEFAULT_OWNER", "alice")
+    monkeypatch.setenv("GITHUB_ALLOWED_WRITE_OWNERS", "alice")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/repos/alice/app/contents/brand_new.py":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if request.method == "GET" and path == "/repos/alice/app/contents/existing.py":
+            raw = b"x = 1\n"
+            return httpx.Response(
+                200,
+                json={
+                    "path": "existing.py",
+                    "sha": "old_blob_sha",
+                    "size": len(raw),
+                    "encoding": "base64",
+                    "content": base64.b64encode(raw).decode("ascii"),
+                },
+            )
+        if request.method == "PUT" and path.startswith("/repos/alice/app/contents/"):
+            rel = path.removeprefix("/repos/alice/app/contents/")
+            return httpx.Response(
+                201,
+                json={
+                    "content": {"path": rel, "html_url": _gh_url(f"/alice/app/blob/feat/{rel}")},
+                    "commit": {"sha": "1234567890abcdef"},
+                },
+            )
+        if request.method == "GET" and path == "/repos/alice/app/git/ref/heads/feat":
+            return httpx.Response(200, json={"object": {"sha": "head_sha_0"}})
+        if request.method == "GET" and path == "/repos/alice/app/git/commits/head_sha_0":
+            return httpx.Response(200, json={"tree": {"sha": "tree_sha_0"}})
+        if request.method == "GET" and path == "/repos/alice/app/git/trees/tree_sha_0":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"path": "old1.py", "type": "blob", "mode": "100644", "size": 10},
+                        {"path": "old2.py", "type": "blob", "mode": "100644", "size": 10},
+                    ],
+                },
+            )
+        if request.method == "POST" and path == "/repos/alice/app/git/trees":
+            return httpx.Response(201, json={"sha": "new_tree_sha"})
+        if request.method == "POST" and path == "/repos/alice/app/git/commits":
+            return httpx.Response(
+                201, json={"sha": "fedcba9876543210", "html_url": _gh_url("/alice/app/commit/fedcba9876543210")}
+            )
+        if request.method == "PATCH" and path == "/repos/alice/app/git/refs/heads/feat":
+            return httpx.Response(200, json={"object": {"sha": "fedcba9876543210"}})
+        return httpx.Response(404, json={"message": f"Unhandled {request.method} {path}"})
+
+    github_personal.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(github_personal.mcp) as client:
+            created = _parse_payload(
+                await client.call_tool(
+                    "gh_create_or_update_file",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat",
+                        "path": "brand_new.py",
+                        "content": "y = 2\n",
+                        "message": "create new file",
+                    },
+                )
+            )
+            assert created["change_receipt"]["action"] == "create_file"
+            assert "created brand_new.py" in created["change_receipt"]["summary_line"]
+            assert "updated brand_new.py" not in created["change_receipt"]["summary_line"]
+
+            updated = _parse_payload(
+                await client.call_tool(
+                    "gh_create_or_update_file",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat",
+                        "path": "existing.py",
+                        "content": "x = 2\n",
+                        "message": "update existing file",
+                    },
+                )
+            )
+            assert updated["change_receipt"]["action"] == "update_file"
+            assert "updated existing.py" in updated["change_receipt"]["summary_line"]
+
+            deleted_only = _parse_payload(
+                await client.call_tool(
+                    "gh_push_multiple_files",
+                    {
+                        "owner": "alice",
+                        "repo": "app",
+                        "branch": "feat",
+                        "file_paths": [],
+                        "file_contents": [],
+                        "delete_paths": ["old1.py", "old2.py"],
+                        "message": "remove obsolete files",
+                    },
+                )
+            )
+            assert "isError" not in deleted_only
+            assert deleted_only["change_receipt"]["summary_line"] == "alice/app@feat (fedcba9): deleted 2 file(s)"
+            assert "updated 0" not in deleted_only["change_receipt"]["summary_line"]
+    finally:
+        github_personal.set_test_transport(None)
