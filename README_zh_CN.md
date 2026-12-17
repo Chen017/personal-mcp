@@ -48,7 +48,7 @@
 │ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
 │ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
 │                              │ │                              │ │                              │
-│ • 10 工具 -> 对外暴露 9 个   │ │ • 30 工具 -> 对外暴露 15 个  │ │ • 零 CDN Apple Motion UI     │
+│ • 11 工具 -> 对外暴露 11 个  │ │ • 30 工具 -> 对外暴露 15 个  │ │ • 零 CDN Apple Motion UI     │
 │ • 思源 RPC + Keenable/FC 路由│ │ • GitHub REST API + PAT      │ │ • 公网全链路 HTTPS+MCP 探针  │
 │ • ASGI 遥测中间件            │ │ • ASGI 遥测中间件            │ │ • SQLite WAL 统计与实时日志  │
 └──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
@@ -63,7 +63,7 @@
 
 | 服务 | 监听地址 | 对外暴露 (`list_tools`) | 后端总工具 | 置顶工具 (`always_visible`) | BM25 隐藏工具 (`search_tools` + `call_tool`) |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **9** | **10** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_batch_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_check_credit_usage` |
+| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **11** | **11** | `notes_list_shares`, `notes_get_share_tree`, `notes_search_notes`, `notes_read_document`, `notes_batch_read`, `web_search`, `web_scrape`, `web_batch_scrape`, `web_map` | `notes_get_document_outline`, `web_check_credit_usage` |
 | **GitHub** (`servers.github_personal`) | `127.0.0.1:8102` | **15** | **30** | **6 读**：`gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`, `gh_fetch_directory_bundle`, `gh_check_ci`<br>**7 写（`idempotentHint=False`，免弹窗）**：`gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **14 只读/下载 + 3 清理写工具**：`gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_delete_branch`, `gh_update_issue`, `gh_update_pull_request` |
 | **Travel & Scholar** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 只读 (`readOnlyHint=True`)**：`flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 只读/诊断**：`hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 

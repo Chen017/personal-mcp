@@ -422,3 +422,134 @@ async def test_notes_search_whole_word_and_formula_and_read_table_cleanup(
             assert '<p><span data-type="text">keep literal html in code fence</span></p>' in content
     finally:
         notes_web.set_test_transports()
+
+
+@pytest.mark.asyncio
+async def test_notes_batch_read_content_outline_and_error_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NOTES_INTERNAL_URL", "http://127.0.0.1:9999/mcp")
+    monkeypatch.setenv("NOTES_INTERNAL_TOKEN", "test-token")
+
+    rpc_calls: list[tuple[str, dict]] = []
+
+    def notes_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        params = body["params"]
+        name = params["name"]
+        args = params["arguments"]
+        rpc_calls.append((name, args))
+        did = args.get("doc_id", "")
+
+        if did == "d_missing":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"isError": True, "content": [{"type": "text", "text": "Document not found"}]},
+                },
+            )
+        if name == "get_document_outline":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "structuredContent": {
+                            "doc_id": did,
+                            "title": f"Lecture {did}",
+                            "headings": [{"level": 1, "text": f"Heading {did}", "offset": 0}],
+                        }
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "structuredContent": {
+                        "doc_id": did,
+                        "title": f"Doc {did}",
+                        "content": f'# {did}\n<p><span data-type="text">Ring $R$ with $1 \\neq 0$&#10;</span></p>',
+                    }
+                },
+            },
+        )
+
+    notes_web.set_test_transports(notes=httpx.MockTransport(notes_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # Validation errors
+            r_empty = _parse_payload(await client.call_tool("notes_batch_read", {"share": "s1", "doc_ids": []}))
+            assert r_empty["isError"] is True
+            r_too_many = _parse_payload(
+                await client.call_tool(
+                    "notes_batch_read",
+                    {"share": "s1", "doc_ids": [f"d{i}" for i in range(20)]},
+                )
+            )
+            assert r_too_many["isError"] is True
+
+            # Content mode: deduplicates IDs, preserves order, cleans SiYuan HTML, isolates partial errors
+            r_content = _parse_payload(
+                await client.call_tool(
+                    "notes_batch_read",
+                    {
+                        "share": "course-rings",
+                        "doc_ids": ["d1", "d_missing", "d2", "d1"],
+                        "mode": "content",
+                        "max_chars_per_doc": 4000,
+                    },
+                )
+            )
+            assert "isError" not in r_content
+            assert r_content["mode"] == "content"
+            assert r_content["requested_count"] == 3
+            assert r_content["deduped_doc_ids"] == 1
+            assert r_content["succeeded_count"] == 2
+            assert r_content["failed_count"] == 1
+            assert [d["doc_id"] for d in r_content["documents"]] == ["d1", "d_missing", "d2"]
+            assert "<span" not in r_content["documents"][0]["content"]
+            assert "&#10;" not in r_content["documents"][0]["content"]
+            assert r"$1 \neq 0$" in r_content["documents"][0]["content"]
+            assert r_content["documents"][1]["isError"] is True
+
+            # Outline mode: fetches outlines in parallel
+            r_outline = _parse_payload(
+                await client.call_tool(
+                    "notes_batch_read",
+                    {"share": "course-rings", "doc_ids": ["d1", "d2"], "mode": "outline"},
+                )
+            )
+            assert r_outline["mode"] == "outline"
+            assert r_outline["succeeded_count"] == 2
+            assert r_outline["documents"][0]["headings"][0]["text"] == "Heading d1"
+            assert r_outline["documents"][1]["headings"][0]["text"] == "Heading d2"
+
+            # Total failure sets top-level isError=True
+            r_all_fail = _parse_payload(
+                await client.call_tool(
+                    "notes_batch_read",
+                    {"share": "course-rings", "doc_ids": ["d_missing"]},
+                )
+            )
+            assert r_all_fail["isError"] is True
+            assert r_all_fail["failed_count"] == 1
+
+            # Total char budget clamps per-doc max_chars when requesting many large docs
+            r_clamped = _parse_payload(
+                await client.call_tool(
+                    "notes_batch_read",
+                    {
+                        "share": "course-rings",
+                        "doc_ids": [f"d{i}" for i in range(10)],
+                        "max_chars_per_doc": 20000,
+                    },
+                )
+            )
+            assert r_clamped["succeeded_count"] == 10
+            assert r_clamped["effective_max_chars_per_doc"] == 6000
+    finally:
+        notes_web.set_test_transports()

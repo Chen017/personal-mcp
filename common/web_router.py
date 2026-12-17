@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
@@ -241,3 +242,133 @@ async def probe_remote_pdf(
             "ssrf_error": None,
             "status_code": None,
         }
+
+
+_SITE_CONSTRAINT_RE = re.compile(r'(?<![\w\-./])site:([^\s"\')]+)', re.IGNORECASE)
+_QUOTED_PHRASE_RE = re.compile(r'(-)?(?:"([^"]+)"|“([^”]+)”)')
+_WHITESPACE_RE = re.compile(r"\s+")
+_LONG_QUOTE_FALLBACK_MAX_CHARS = 24
+
+
+def _normalize_match_text(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip().casefold()
+
+
+def parse_search_query_constraints(query: str) -> tuple[list[str], list[str]]:
+    """Extract positive site: constraints and exact quoted phrases from a web search query."""
+    site_constraints: list[str] = []
+    seen_sites: set[str] = set()
+    for match in _SITE_CONSTRAINT_RE.finditer(query):
+        raw_site = match.group(1).strip().rstrip(".,;)")
+        norm_site = raw_site.lower()
+        if raw_site and norm_site not in seen_sites:
+            seen_sites.add(norm_site)
+            site_constraints.append(raw_site)
+
+    quoted_phrases: list[str] = []
+    seen_quotes: set[str] = set()
+    for match in _QUOTED_PHRASE_RE.finditer(query):
+        if match.group(1):
+            continue
+        raw_quote = (match.group(2) or match.group(3) or "").strip()
+        norm_quote = _normalize_match_text(raw_quote)
+        if norm_quote and norm_quote not in seen_quotes:
+            seen_quotes.add(norm_quote)
+            quoted_phrases.append(raw_quote)
+
+    return site_constraints, quoted_phrases
+
+
+def _url_matches_site_constraint(url: str, raw_site: str) -> bool:
+    """Return True when url falls under the host (and optional path prefix) of a site: constraint."""
+    site_candidate = raw_site.strip()
+    if not site_candidate:
+        return False
+    if "://" not in site_candidate:
+        site_candidate = f"https://{site_candidate}"
+    try:
+        site_parts = urlsplit(site_candidate)
+        url_parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+
+    target_host = (site_parts.hostname or "").strip().rstrip(".").lower()
+    url_host = (url_parts.hostname or "").strip().rstrip(".").lower()
+    if not target_host or not url_host:
+        return False
+    if url_host != target_host and not url_host.endswith(f".{target_host}"):
+        return False
+
+    target_path = (site_parts.path or "").rstrip("/").lower()
+    if not target_path:
+        return True
+    url_path = (url_parts.path or "").rstrip("/").lower()
+    return url_path == target_path or url_path.startswith(f"{target_path}/")
+
+
+def inspect_keenable_search_results(
+    query: str,
+    results: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Validate Keenable search results against empty hits, site: filters, and quoted phrases.
+
+    Returns (fallback_reason, constraint_warning). When fallback_reason is non-None,
+    provider="auto" should escalate to Firecrawl without putting Keenable into cooldown.
+    """
+    if not results:
+        return "Keenable search returned 0 results.", None
+
+    site_constraints, quoted_phrases = parse_search_query_constraints(query)
+
+    if site_constraints:
+        site_matched = sum(
+            1
+            for item in results
+            if isinstance(item, dict)
+            and any(_url_matches_site_constraint(str(item.get("url") or ""), site) for site in site_constraints)
+        )
+        if site_matched == 0:
+            sites_label = ", ".join(site_constraints)
+            return (
+                f"Keenable search ignored site: constraint ({sites_label}); 0/{len(results)} results matched.",
+                None,
+            )
+
+    if quoted_phrases:
+        haystacks = [
+            _normalize_match_text(f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}")
+            for item in results
+            if isinstance(item, dict)
+        ]
+        matched_by_phrase: dict[str, bool] = {}
+        for phrase in quoted_phrases:
+            norm_phrase = _normalize_match_text(phrase)
+            matched_by_phrase[phrase] = any(norm_phrase in hay for hay in haystacks)
+
+        if not any(matched_by_phrase.values()):
+            quotes_label = ", ".join(f'"{p}"' for p in quoted_phrases)
+            return (
+                f"Keenable search ignored quoted phrase constraint ({quotes_label}); 0/{len(results)} results matched.",
+                None,
+            )
+
+        missing_short = [
+            p for p in quoted_phrases if not matched_by_phrase[p] and len(p) <= _LONG_QUOTE_FALLBACK_MAX_CHARS
+        ]
+        if missing_short:
+            missing_label = ", ".join(f'"{p}"' for p in missing_short)
+            return (
+                f"Keenable search missed required quoted phrase ({missing_label}); 0/{len(results)} results matched.",
+                None,
+            )
+
+        missing_long = [p for p in quoted_phrases if not matched_by_phrase[p]]
+        if missing_long:
+            missing_label = ", ".join(f'"{p}"' for p in missing_long)
+            return (
+                None,
+                f"Keenable snippets did not visibly include long quoted phrase ({missing_label}); "
+                "verify or rerun with provider='firecrawl' if strict exact matching is needed.",
+            )
+
+    return None, None

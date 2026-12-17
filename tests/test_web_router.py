@@ -812,3 +812,208 @@ async def test_web_batch_scrape_budget_and_unsupported_cache_cap(monkeypatch: py
             assert "time budget exceeded" in res["error"].lower()
     finally:
         notes_web.reset_firecrawl_key_pool()
+
+
+@pytest.mark.asyncio
+async def test_keenable_search_false_hit_detection_and_auto_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from common.web_router import inspect_keenable_search_results
+
+    monkeypatch.setenv("KEENABLE_ENABLED", "true")
+    monkeypatch.setenv("KEENABLE_API_KEY", "kn-false-hit-key")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-false-hit-key")
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    notes_web.reset_firecrawl_key_pool()
+    notes_web.keenable_state.reset()
+    notes_web._web_cache.clear()
+
+    # Pure helper checks
+    reason_empty, warn_empty = inspect_keenable_search_results("plain query", [])
+    assert reason_empty is not None and "0 results" in reason_empty
+    assert warn_empty is None
+
+    # Negated -site: and -"..." must NOT trigger false-hit fallback, AND subsequent positive quotes must still parse!
+    from common.web_router import parse_search_query_constraints
+
+    sites_mix, quotes_mix = parse_search_query_constraints(
+        '(site:a.example.org OR site:b.example.org) -site:spam.example.org -"excluded phrase" "kept phrase"'
+    )
+    assert sites_mix == ["a.example.org", "b.example.org"]
+    assert quotes_mix == ["kept phrase"]
+
+    reason_neg, warn_neg = inspect_keenable_search_results(
+        'notary -site:spam.example.org -"excluded phrase" "Notary Guide"',
+        [{"title": "Notary Guide", "url": _u("gov.example.org", "/guide"), "snippet": "Official steps"}],
+    )
+    assert reason_neg is None and warn_neg is None
+
+    # Long (>24 chars) missing quote with another matching quote produces warning only (no credit burn)
+    long_phrase = "a very long quoted sentence that gets clipped from short snippets"
+    reason_long, warn_long = inspect_keenable_search_results(
+        f'"TargetOrg" "{long_phrase}"',
+        [{"title": "TargetOrg official page", "url": _u("target.example.org", "/p"), "snippet": "Overview"}],
+    )
+    assert reason_long is None
+    assert warn_long is not None and long_phrase in warn_long
+
+    # Integration with web_search: Keenable returns irrelevant results for quoted / site: / empty queries
+    fc_queries: list[str] = []
+
+    def keenable_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        q = body["query"]
+        if q == "zero results query":
+            return httpx.Response(200, json={"results": [], "usage": {"credits": 1}})
+        if q == "site:notary.example.org/guide fees":
+            # Matches host but wrong path prefix (/guide-other should NOT match /guide)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Unrelated",
+                            "url": _u("other.example.net", "/post"),
+                            "snippet": "Random post",
+                        },
+                        {
+                            "title": "Wrong path",
+                            "url": _u("notary.example.org", "/guide-other/1"),
+                            "snippet": "Different section",
+                        },
+                    ],
+                    "usage": {"credits": 1},
+                },
+            )
+        if '"EastNotary"' in q:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Dataset diff 2006",
+                            "url": _u("random.example.net", "/diff"),
+                            "snippet": "Completely unrelated decoration Q&A",
+                        }
+                    ],
+                    "usage": {"credits": 1},
+                },
+            )
+        if '"SuqianNotary"' in q:
+            # Generic second quote matched, but entity quote missed -> must fallback
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "OtherCity OneStop Service",
+                            "url": _u("othercity.example.gov", "/news"),
+                            "snippet": "OneStop portal launch in another province",
+                        }
+                    ],
+                    "usage": {"credits": 1},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Valid Hit",
+                        "url": _u("notary.example.org", "/guide/checklist"),
+                        "snippet": "Valid checklist",
+                    }
+                ],
+                "usage": {"credits": 1},
+            },
+        )
+
+    def firecrawl_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        fc_queries.append(body["query"])
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "creditsUsed": 2,
+                "data": {
+                    "web": [
+                        {
+                            "title": f"FC exact match for {body['query']}",
+                            "url": _u("notary.example.org", "/guide/exact"),
+                            "description": "Exact verified result",
+                        }
+                    ]
+                },
+            },
+        )
+
+    notes_web.set_test_transports(
+        keenable=httpx.MockTransport(keenable_handler),
+        firecrawl=httpx.MockTransport(firecrawl_handler),
+    )
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 1) Quoted phrase totally ignored -> auto fallback to Firecrawl, Keenable stays healthy (no cooldown)
+            r_quote = _parse_payload(
+                await client.call_tool("web_search", {"query": '"EastNotary" "required documents"'})
+            )
+            assert r_quote["provider"] == "firecrawl"
+            assert r_quote["fallback_from"] == "keenable"
+            assert "ignored quoted phrase" in r_quote["fallback_reason"]
+            assert notes_web.keenable_state.status == "ready"
+
+            # 2) Multi-quote where entity quote missed -> auto fallback to Firecrawl
+            r_entity = _parse_payload(await client.call_tool("web_search", {"query": '"SuqianNotary" "OneStop"'}))
+            assert r_entity["provider"] == "firecrawl"
+            assert r_entity["fallback_from"] == "keenable"
+            assert "SuqianNotary" in r_entity["fallback_reason"]
+
+            # 3) site: host/path ignored -> auto fallback to Firecrawl
+            r_site = _parse_payload(
+                await client.call_tool("web_search", {"query": "site:notary.example.org/guide fees"})
+            )
+            assert r_site["provider"] == "firecrawl"
+            assert r_site["fallback_from"] == "keenable"
+            assert "ignored site: constraint" in r_site["fallback_reason"]
+
+            # 4) Empty Keenable results -> auto fallback to Firecrawl
+            r_zero = _parse_payload(await client.call_tool("web_search", {"query": "zero results query"}))
+            assert r_zero["provider"] == "firecrawl"
+            assert r_zero["fallback_from"] == "keenable"
+            assert "0 results" in r_zero["fallback_reason"]
+
+            # 5) Explicit provider="keenable" does NOT escalate to Firecrawl, but surfaces constraint_warning
+            fc_count_before = len(fc_queries)
+            r_strict = _parse_payload(
+                await client.call_tool(
+                    "web_search",
+                    {"query": '"EastNotary" "required documents"', "provider": "keenable"},
+                )
+            )
+            assert r_strict["provider"] == "keenable"
+            assert len(fc_queries) == fc_count_before
+            assert "constraint_warning" in r_strict
+
+            # 6) Valid Keenable site: hit stays on Keenable (0 Firecrawl credits)
+            r_valid = _parse_payload(
+                await client.call_tool("web_search", {"query": "site:notary.example.org/guide checklist"})
+            )
+            assert r_valid["provider"] == "keenable"
+            assert "constraint_warning" not in r_valid
+            assert len(fc_queries) == fc_count_before
+
+            # 7) Graceful degrade: if Firecrawl is unavailable during false-hit fallback, return Keenable results + warning
+            monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+            notes_web.reset_firecrawl_key_pool()
+            r_degraded = _parse_payload(
+                await client.call_tool("web_search", {"query": '"EastNotary" "no fc key"', "refresh": True})
+            )
+            assert "isError" not in r_degraded
+            assert r_degraded["provider"] == "keenable"
+            assert r_degraded["count"] == 1
+            assert "constraint_warning" in r_degraded
+            assert "fallback_error" in r_degraded
+    finally:
+        notes_web.set_test_transports()
+        notes_web.reset_firecrawl_key_pool()
+        notes_web.keenable_state.reset()
+        notes_web._web_cache.clear()

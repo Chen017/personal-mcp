@@ -36,7 +36,7 @@ This guide documents repository layout, module ownership, architectural invarian
 │   ├── GEMINI_SETUP.md             # Token setup, Gemini registration, Saved Info cards & checks
 │   └── MAINTENANCE.md              # This file
 ├── servers/
-│   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (5) + Smart Web Router (5)
+│   ├── notes_web.py                # Server 1: SiYuan Notes RPC wrapper (6) + Smart Web Router (5)
 │   ├── github_personal.py          # Server 2: GitHub REST API wrapper (31)
 │   ├── travel_serpapi.py           # Server 3: Travel & SerpApi Google Flights/Hotels wrapper (9)
 │   └── dashboard.py                # Server 4: Independent probe & analytics dashboard (:8103)
@@ -68,7 +68,7 @@ This guide documents repository layout, module ownership, architectural invarian
 
 | Module | Ownership & Responsibility |
 | :--- | :--- |
-| [servers/notes_web.py](../servers/notes_web.py) | Exposes 9 pinned/BM25 MCP tools (10 backend: 5 Notes + 5 Web) over `:8101/mcp` plus `/internal/status` (routing stats, Keenable state, Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
+| [servers/notes_web.py](../servers/notes_web.py) | Exposes 11 pinned/BM25 MCP tools (11 backend: 6 Notes + 5 Web) over `:8101/mcp` plus `/internal/status` (routing stats, Keenable state, Firecrawl slot cache + live uncached SiYuan `list_shares` probe). |
 | [servers/github_personal.py](../servers/github_personal.py) | Exposes 15 pinned/BM25 MCP tools over `:8102/mcp` plus `/internal/status` (uptime, git SHA, GitHub `core`/`search` rate limits). |
 | [servers/travel_serpapi.py](../servers/travel_serpapi.py) | Exposes 7 pinned/BM25 MCP tools (9 backend) over `:8104/mcp` plus `/internal/status` (uptime, git SHA, LRU cache stats, 300s cached SerpApi `/account.json` snapshot). |
 | [servers/dashboard.py](../servers/dashboard.py) | Independent Starlette UI & API server (`:8103`); executes fresh-connection public MCP `tools/list` handshake probes and serves SQLite metrics/logs. |
@@ -108,7 +108,7 @@ Gemini's pre-router evaluates App name, `instructions`, and exposed tool descrip
 
 ### 6. SQLite WAL Telemetry, Public End-to-End Probing & Zero-CDN UI
 - Telemetry writes and dashboard queries share one SQLite WAL file (`common/telemetry.py`) with automatic `90d` / `50,000`-row retention pruning.
-- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`9` / `15` / `7` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
+- `servers/dashboard.py` checks public availability by issuing a fresh-connection HTTPS `tools/list` handshake against the configured capability URLs (`11` / `15` / `7` tools check) while keeping `SiYuan Share` on a live uncached localhost RPC probe.
 - Probe tokens are derived from `SECRET_PATH_DASHBOARD` (or `INTERNAL_PROBE_TOKEN`) so `NOTES_INTERNAL_TOKEN` never leaves localhost. See [DASHBOARD.md](DASHBOARD.md) and [DESIGN_SYSTEM.md](../DESIGN_SYSTEM.md) for full details.
 
 ### 7. Versioned Releases & SemVer Tag Contract

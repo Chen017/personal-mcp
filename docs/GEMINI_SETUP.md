@@ -130,7 +130,7 @@ Proactively use @Travel & Scholar for live flight/hotel searches, cross-region p
 
 Test each prompt in a **brand-new conversation** to verify pre-routing and tool execution:
 
-1. **Notes + BM25 hidden tools**: `"Check my notes and show the folder tree and outline of a course."` → invokes `notes_list_shares`, then `search_tools` + `call_tool` for `notes_get_share_tree` / `notes_get_document_outline`.
+1. **Notes + BM25 hidden tools**: `"Check my notes and show the folder tree and outline of a course."` → invokes pinned `notes_list_shares` + `notes_get_share_tree` (or `notes_batch_read(mode="outline")`), or `search_tools` + `call_tool` for `notes_get_document_outline`.
 2. **No unsolicited notes lookup**: `"Prove that F[x] over a field F is a principal ideal domain."` → answers directly without touching `@Notes & Web Scraper`.
 3. **Two-stage search & Keenable-first escalation**: Ask a routine factual question (stays on built-in Google Search), then ask a recent policy/visa/official release check with `@Notes & Web Scraper` mounted → `web_search` runs on Keenable at `0` Firecrawl credits (no Firecrawl credit footer), while remote `.pdf` or JS/WAF fallback pages via `web_scrape` consume Firecrawl credits and append the burst receipt footer.
 4. **Web & PDF cache pagination**: Ask to scrape a long webpage or PDF (including dynamic download links without `.pdf`), then ask to continue reading via `offset` or `find_keyword` → returns `cached: true` (`0` credits) on follow-up slices.

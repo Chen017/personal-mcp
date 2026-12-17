@@ -48,7 +48,7 @@ This repository solves those with three isolated, stateless FastMCP servers behi
 │ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
 │ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
 │                              │ │                              │ │                              │
-│ • 10 tools -> 9 exposed      │ │ • 30 tools -> 15 exposed     │ │ • Zero-CDN Apple Motion UI   │
+│ • 11 tools -> 11 exposed     │ │ • 30 tools -> 15 exposed     │ │ • Zero-CDN Apple Motion UI   │
 │ • SiYuan RPC + Keenable/FC   │ │ • GitHub REST API + PAT      │ │ • End-to-end MCP TLS probes  │
 │ • ASGI telemetry middleware  │ │ • ASGI telemetry middleware  │ │ • SQLite WAL analytics & log │
 └──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
@@ -63,7 +63,7 @@ This repository solves those with three isolated, stateless FastMCP servers behi
 
 | Server | Port | Exposed (`list_tools`) | Backend Total | Pinned Tools (`always_visible`) | BM25 Hidden Tools (`search_tools` + `call_tool`) |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **9** | **10** | `notes_search_notes`, `notes_read_document`, `notes_list_shares`, `web_search`, `web_scrape`, `web_batch_scrape`, `web_map` | `notes_get_share_tree`, `notes_get_document_outline`, `web_check_credit_usage` |
+| **Notes & Web Scraper** (`servers.notes_web`) | `127.0.0.1:8101` | **11** | **11** | `notes_list_shares`, `notes_get_share_tree`, `notes_search_notes`, `notes_read_document`, `notes_batch_read`, `web_search`, `web_scrape`, `web_batch_scrape`, `web_map` | `notes_get_document_outline`, `web_check_credit_usage` |
 | **GitHub** (`servers.github_personal`) | `127.0.0.1:8102` | **15** | **31** | **6 Read**: `gh_list_repos`, `gh_get_repo_tree`, `gh_get_file_contents`, `gh_search_code`, `gh_fetch_directory_bundle`, `gh_check_ci`<br>**7 Write (`idempotentHint=False`, low-friction)**: `gh_create_or_update_file`, `gh_patch_files`, `gh_create_pull_request`, `gh_create_branch`, `gh_push_multiple_files`, `gh_create_issue`, `gh_comment_issue_or_pr` | **14 Read / Download + 4 Cleanup / Merge Write**: `gh_get_repo_info`, `gh_list_branches`, `gh_list_commits`, `gh_get_commit_diff`, `gh_compare_commits`, `gh_list_issues`, `gh_get_issue`, `gh_list_pull_requests`, `gh_get_pull_request_detail`, `gh_search_my_issues_and_prs`, `gh_list_releases`, `gh_list_workflow_runs`, `gh_get_workflow_run_jobs`, `gh_get_archive_download_url`, `gh_delete_branch`, `gh_update_issue`, `gh_update_pull_request`, `gh_merge_pull_request` |
 | **Travel & Scholar** (`servers.travel_serpapi`) | `127.0.0.1:8104` | **7** | **9** | **5 Read (`readOnlyHint=True`)**: `flights_search`, `flights_get_return_flights`, `flights_get_booking_options`, `hotels_search`, `hotels_get_property_details` | **4 Read / Diagnostics**: `hotels_price_calendar`, `hotels_get_reviews`, `serpapi_raw_search`, `serpapi_check_account` |
 

@@ -57,6 +57,7 @@ from common.utils import (
 )
 from common.web_router import (
     DEFAULT_FIRECRAWL_EXCLUDE_TAGS,
+    inspect_keenable_search_results,
     is_firecrawl_unsupported_error,
     normalize_domain_key,
     probe_remote_pdf,
@@ -85,24 +86,26 @@ def _build_server_instructions() -> str:
     blog_domain = _blog_site_domain()
     return f"""
 Personal SiYuan Notes ({notes_domain}) & multi-backend Web/PDF Reader (Keenable + Firecrawl v2):
-1. Notes ({notes_domain} / 我的笔记、思源笔记、课程笔记): Use for "check my notes", "my notes", "course notes", or {notes_domain} URLs (distinct from Google Keep/Drive). Pinned: `notes_list_shares`, `notes_search_notes`, `notes_read_document` (Markdown + LaTeX).
+1. Notes ({notes_domain} / 我的笔记、思源笔记、课程笔记): Use for "check my notes", "my notes", "course notes", or {notes_domain} URLs (distinct from Google Keep/Drive). Pinned: `notes_list_shares`, `notes_get_share_tree`, `notes_search_notes`, `notes_read_document`, `notes_batch_read` (batch Markdown + LaTeX or H1-H6 outlines).
 2. Web & PDF ({blog_domain} & any external URL / 抓取网页、远程PDF):
-   - `web_search`: Keenable Search default (0 Firecrawl cr) with Firecrawl fallback; pass `provider="firecrawl"` for strict `tbs` recency or exact `site:` posts.
+   - `web_search`: Keenable Search default (0 Firecrawl cr) with auto Firecrawl fallback on errors, 0 results, or ignored `site:`/quoted phrases; pass `provider="firecrawl"` for strict `tbs` recency.
    - `web_scrape`: Auto-routes PDFs to Firecrawl (`pdf_mode`); regular pages try Keenable first and escalate to Firecrawl on JS/anti-bot walls or `force_firecrawl=True`/`wait_for_ms`. Cached ~30m for 0-cr `offset`/`find_keyword`.
    - `web_map`: Enumerates sub-pages/PDFs via Firecrawl `/map`.
    - `web_batch_scrape`: Smart-routed batch scrape (confirm before `confirm_large=True`).
    - Receipt: Read highest `burst_seq` in `credit_usage.burst_summary` (excluding `web_check_credit_usage`): show Firecrawl only if `burst_total_credits > 0`/notices; show Keenable call counts only (no credits).
 
 Hidden tools (ENGLISH keywords in `search_tools`, then `call_tool`):
-- Notes: `notes_get_share_tree`, `notes_get_document_outline`.
+- Notes: `notes_get_document_outline`.
 - Web: `web_check_credit_usage`.
 """.strip()
 
 
 PINNED_TOOLS = [
+    "notes_list_shares",
+    "notes_get_share_tree",
     "notes_search_notes",
     "notes_read_document",
-    "notes_list_shares",
+    "notes_batch_read",
     "web_search",
     "web_scrape",
     "web_batch_scrape",
@@ -885,7 +888,7 @@ async def _attach_credit_usage(
     return out
 
 
-# ==================== 1. SiYuan Notes Tools (5 total: 3 pinned + 2 hidden) ====================
+# ==================== 1. SiYuan Notes Tools (6 total: 5 pinned + 1 hidden) ====================
 
 _ASCII_WORD_QUERY_RE = re.compile(r"[A-Za-z]+(?:[-'][A-Za-z]+)*(?:\s+[A-Za-z]+(?:[-'][A-Za-z]+)*)*")
 _SIYUAN_FORMULA_PLACEHOLDER_RE = re.compile(r"\bFormula\b")
@@ -1083,6 +1086,131 @@ async def notes_read_document(
     return cleaned
 
 
+_MAX_BATCH_NOTES = 15
+_BATCH_NOTES_CONCURRENCY = 5
+_MAX_BATCH_NOTES_TOTAL_CHARS = 60000
+_BATCH_NOTES_TIMEOUT_SECONDS = 45.0
+
+
+@mcp.tool(annotations={"title": "Batch Read Personal Note Documents", **READ_ONLY_ANNOTATIONS})
+async def notes_batch_read(
+    share: Annotated[str, Field(description="Notebook share ID or full share URL containing the target notes.")],
+    doc_ids: Annotated[
+        list[str],
+        Field(description="List of document IDs to read in parallel (1-15 unique IDs, ordered as requested)."),
+    ],
+    mode: Annotated[
+        Literal["content", "outline"],
+        Field(
+            description=(
+                "Read mode: 'content' returns cleaned Markdown with LaTeX preserved (default); "
+                "'outline' returns H1-H6 headings and character offsets per document."
+            )
+        ),
+    ] = "content",
+    max_chars_per_doc: Annotated[
+        int,
+        Field(description="Maximum Markdown characters per document in 'content' mode (1000-20000, default 6000)."),
+    ] = 6000,
+    offset: Annotated[
+        int,
+        Field(description="0-based character offset applied per document in 'content' mode (default 0)."),
+    ] = 0,
+) -> dict:
+    """Batch read Markdown content or H1-H6 outlines for multiple SiYuan notes in parallel (批量并发读取多篇思源笔记正文或章节大纲，适合跨讲义复习与作业汇总).
+    Keywords: siyuan notes batch read multiple documents outlines headings parallel review lectures.
+    """
+    clean_share = share.strip()
+    if not clean_share:
+        return {"isError": True, "error": "share must be a non-empty string."}
+
+    raw_nonempty = [d.strip() for d in (doc_ids or []) if isinstance(d, str) and d.strip()]
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for did in raw_nonempty:
+        if did not in seen_ids:
+            seen_ids.add(did)
+            clean_ids.append(did)
+    deduped_count = len(raw_nonempty) - len(clean_ids)
+
+    if not clean_ids:
+        return {"isError": True, "error": "Provide a non-empty list of doc_ids."}
+    if len(clean_ids) > _MAX_BATCH_NOTES:
+        return {
+            "isError": True,
+            "error": (f"Too many doc_ids ({len(clean_ids)}); pass at most {_MAX_BATCH_NOTES} unique doc_ids per call."),
+        }
+
+    clamped_chars = max(1000, min(max_chars_per_doc, 20000))
+    effective_chars = min(clamped_chars, max(1000, _MAX_BATCH_NOTES_TOTAL_CHARS // len(clean_ids)))
+    clamped_offset = max(0, offset)
+    sem = asyncio.Semaphore(_BATCH_NOTES_CONCURRENCY)
+
+    async def _fetch_one(did: str) -> dict[str, Any]:
+        async with sem:
+            if mode == "outline":
+                res = await _call_siyuan_notes("get_document_outline", {"share": clean_share, "doc_id": did})
+            else:
+                res = await _call_siyuan_notes(
+                    "read_document",
+                    {"share": clean_share, "doc_id": did, "offset": clamped_offset, "max_chars": effective_chars},
+                )
+        if res.get("isError"):
+            return {"doc_id": did, "isError": True, "error": str(res.get("error") or "Failed to read note.")}
+        cleaned = dict(res)
+        cleaned.setdefault("doc_id", did)
+        if mode == "content":
+            for field in ("content", "markdown"):
+                if isinstance(cleaned.get(field), str):
+                    cleaned[field] = _clean_siyuan_markdown(cleaned[field])
+        return cleaned
+
+    tasks = {did: asyncio.create_task(_fetch_one(did)) for did in clean_ids}
+    done, pending = await asyncio.wait(tasks.values(), timeout=_BATCH_NOTES_TIMEOUT_SECONDS)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    documents: list[dict[str, Any]] = []
+    for did in clean_ids:
+        task = tasks[did]
+        if task in done and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                documents.append({"doc_id": did, "isError": True, "error": f"Unexpected error: {exc}"})
+            else:
+                documents.append(task.result())
+        else:
+            documents.append(
+                {
+                    "doc_id": did,
+                    "isError": True,
+                    "error": f"Timed out after {_BATCH_NOTES_TIMEOUT_SECONDS:.0f}s batch budget.",
+                }
+            )
+
+    failed_count = sum(1 for item in documents if item.get("isError"))
+    succeeded_count = len(documents) - failed_count
+
+    out: dict[str, Any] = {
+        "share": clean_share,
+        "mode": mode,
+        "requested_count": len(clean_ids),
+        "succeeded_count": succeeded_count,
+        "failed_count": failed_count,
+        "documents": documents,
+    }
+    if mode == "content" and effective_chars < clamped_chars:
+        out["effective_max_chars_per_doc"] = effective_chars
+    if deduped_count > 0:
+        out["deduped_doc_ids"] = deduped_count
+    if succeeded_count == 0 and failed_count > 0:
+        out["isError"] = True
+        out["error"] = f"All {failed_count} note reads failed."
+    return out
+
+
 @mcp.tool(annotations={"title": "Get Share Folder Tree", **READ_ONLY_ANNOTATIONS})
 async def notes_get_share_tree(
     share: Annotated[str, Field(description="Notebook share ID or full share URL.")],
@@ -1168,6 +1296,7 @@ async def _run_web_search_backend(
     fallback_from = ""
     fallback_reason = ""
     keenable_skip_reason = ""
+    keenable_degraded_results: list[dict[str, Any]] | None = None
 
     if provider == "keenable" and not _can_use_keenable("search"):
         skip_detail = _keenable_skip_reason("search") or "unavailable"
@@ -1185,35 +1314,46 @@ async def _run_web_search_backend(
         )
         if k_res.get("ok"):
             k_results = k_res.get("results") or []
-            _routing_stats["keenable_search_hits"] += 1
-            response_body: dict[str, Any] = {
-                "query": clean_query,
-                "limit": clamped_limit,
-                "provider": "keenable",
-                "count": len(k_results),
-                "credits_note": (
-                    "Served via Keenable Search. "
-                    "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
-                ),
-                "results": k_results,
-            }
-            return {
-                "response_body": response_body,
-                "provider": "keenable",
-                "credits_used": 0,
-                "precision": "routed_zero",
-                "routing_credits_saved": 0,
-                "detail": "Keenable Search.",
-                "fetch_remaining": False,
-            }, None
-
-        k_err = str(k_res.get("error") or "Keenable search failed.")
-        if provider == "keenable":
-            return {"isError": True, "error": k_err, "provider": "keenable"}, None
-        keenable_state.note_fallback()
-        _routing_stats["firecrawl_escalations"] += 1
-        fallback_from = "keenable"
-        fallback_reason = k_err
+            false_hit_reason, constraint_warning = inspect_keenable_search_results(clean_query, k_results)
+            if provider == "auto" and false_hit_reason:
+                keenable_state.note_fallback()
+                _routing_stats["firecrawl_escalations"] += 1
+                fallback_from = "keenable"
+                fallback_reason = false_hit_reason
+                keenable_degraded_results = k_results
+            else:
+                _routing_stats["keenable_search_hits"] += 1
+                response_body: dict[str, Any] = {
+                    "query": clean_query,
+                    "limit": clamped_limit,
+                    "provider": "keenable",
+                    "count": len(k_results),
+                    "credits_note": (
+                        "Served via Keenable Search. "
+                        "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
+                    ),
+                    "results": k_results,
+                }
+                warning_msg = constraint_warning or false_hit_reason
+                if warning_msg:
+                    response_body["constraint_warning"] = warning_msg
+                return {
+                    "response_body": response_body,
+                    "provider": "keenable",
+                    "credits_used": 0,
+                    "precision": "routed_zero",
+                    "routing_credits_saved": 0,
+                    "detail": "Keenable Search.",
+                    "fetch_remaining": False,
+                }, None
+        else:
+            k_err = str(k_res.get("error") or "Keenable search failed.")
+            if provider == "keenable":
+                return {"isError": True, "error": k_err, "provider": "keenable"}, None
+            keenable_state.note_fallback()
+            _routing_stats["firecrawl_escalations"] += 1
+            fallback_from = "keenable"
+            fallback_reason = k_err
     elif provider == "auto":
         skip_reason = _keenable_skip_reason("search")
         if skip_reason and skip_reason != "disabled":
@@ -1228,6 +1368,30 @@ async def _run_web_search_backend(
 
     res, slot_idx = await _fc_request_with_slot("POST", "/search", json=payload)
     if res.get("isError"):
+        if keenable_degraded_results is not None:
+            _routing_stats["keenable_search_hits"] += 1
+            degraded_body: dict[str, Any] = {
+                "query": clean_query,
+                "limit": clamped_limit,
+                "provider": "keenable",
+                "count": len(keenable_degraded_results),
+                "credits_note": (
+                    "Served via Keenable Search (Firecrawl fallback unavailable). "
+                    "Verify relevance or retry with broader terms."
+                ),
+                "constraint_warning": fallback_reason,
+                "fallback_error": str(res.get("error") or "Firecrawl fallback failed."),
+                "results": keenable_degraded_results,
+            }
+            return {
+                "response_body": degraded_body,
+                "provider": "keenable",
+                "credits_used": 0,
+                "precision": "routed_zero",
+                "routing_credits_saved": 0,
+                "detail": "Keenable Search (Firecrawl fallback unavailable).",
+                "fetch_remaining": False,
+            }, None
         err_out: dict[str, Any] = {**res, "provider": "firecrawl"}
         if fallback_from:
             err_out["fallback_from"] = fallback_from
@@ -1301,14 +1465,14 @@ async def web_search(
         Literal["auto", "keenable", "firecrawl"],
         Field(
             description=(
-                "Search backend: 'auto' (Keenable primary + Firecrawl fallback), 'keenable', "
-                "or 'firecrawl' (recommended for strict tbs recency or exact site: post discovery)."
+                "Search backend: 'auto' (Keenable primary + automatic Firecrawl fallback on errors, 0 results, "
+                "or ignored site:/quoted constraints), 'keenable', or 'firecrawl' (recommended for strict tbs recency)."
             )
         ),
     ] = "auto",
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and query live.")] = False,
 ) -> dict:
-    """Run a lightweight web search returning titles, URLs, and short snippets (defaults to zero-Firecrawl-credit Keenable Search with automatic Firecrawl fallback; repeat queries cached locally). Note: Keenable has weaker granularity for strict time filtering (`tbs`) and exact `site:` post discovery; pass `provider="firecrawl"` explicitly when strict `tbs` recency or exact `site:` post listing is required (多引擎智能搜索，默认优先走 Keenable 零 Firecrawl 额度；需严格 tbs 时间筛选或精确 site: 帖子检索时建议显式传 provider="firecrawl").
+    """Run a lightweight web search returning titles, URLs, and short snippets (defaults to zero-Firecrawl-credit Keenable Search with automatic Firecrawl fallback on errors, 0 results, or ignored `site:`/exact-quote constraints; repeat queries cached locally). Note: Keenable has weaker granularity for strict time filtering (`tbs`); pass `provider="firecrawl"` explicitly when strict `tbs` recency is required (多引擎智能搜索，默认优先走 Keenable 零 Firecrawl 额度，遇到报错、零结果或忽略 site:/精确引号约束时自动回退 Firecrawl；需严格 tbs 时间筛选时建议显式传 provider="firecrawl").
     Keywords: web search keenable firecrawl snippet verify second opinion recent tbs site query.
     """
     started_at = time.monotonic()
