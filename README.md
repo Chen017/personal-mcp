@@ -1,7 +1,7 @@
 <h1 align="center">Personal MCP Suite</h1>
 
 <p align="center">
-  Self-hosted triple <strong>FastMCP</strong> servers (Personal Notes + Firecrawl Web + GitHub + Travel SerpApi) with <strong>BM25 tool folding</strong>, <strong>Stateless Streamable HTTP</strong>, and an independent <strong>Apple Motion Probe &amp; Analytics Dashboard</strong>, built for Google Gemini Custom Apps and standard MCP clients.
+  Self-hosted triple <strong>FastMCP</strong> servers (Personal Notes + Keenable Primary / Firecrawl v2 Web &amp; PDF + GitHub + Travel SerpApi) with <strong>BM25 tool folding</strong>, <strong>Stateless Streamable HTTP</strong>, and an independent <strong>Apple Motion Probe &amp; Analytics Dashboard</strong>, built for Google Gemini Custom Apps, Antigravity 2.0, and standard MCP clients.
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 
 ## ✨ Why This Exists
 
-Connecting personal tools to cloud AI clients (such as Gemini Web & iOS Custom Apps) often runs into three practical bottlenecks:
+Connecting personal tools to cloud AI clients (such as Gemini Web & iOS Custom Apps or Antigravity 2.0) often runs into three practical bottlenecks:
 
 1. **OAuth refresh drops on mobile & session expiry**: Stateful HTTP sessions and consumer OAuth connectors frequently lose sessions after idle periods or service restarts.
 2. **Router isolation & tool bloat**: Exposing 30–40+ tools across multiple connectors bloats context schemas and lowers selection accuracy, while splitting closely related knowledge/web tools prevents fallback scraping inside the same conversation.
@@ -32,31 +32,40 @@ This repository solves those with three isolated, stateless FastMCP servers behi
 ## 🏗️ Architecture
 
 ```text
-                Gemini (Web / iOS) or any Streamable HTTP MCP Client
-                                        │
-                        HTTPS POST (Stateless JSON-RPC 2.0)
-                                        ▼
-                      Reverse Proxy (Nginx / Caddy + TLS)
-                  ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (access_log off)
-                  ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (access_log off)
-                  ├── /<SECRET_PATH_TRAVEL>/mcp ──► 127.0.0.1:8104/mcp (access_log off)
-                  └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
-                                        │
-          ┌─────────────────────────────┼─────────────────────────────┐
-          ▼                             ▼                             ▼
+               Gemini (Web / iOS), Antigravity 2.0, or any MCP Client
+                                         │
+                         HTTPS POST (Stateless JSON-RPC 2.0)
+                                         ▼
+                       Reverse Proxy (Nginx / Caddy + TLS)
+                   ├── /<SECRET_PATH_NOTES>/mcp  ──► 127.0.0.1:8101/mcp (access_log off)
+                   ├── /<SECRET_PATH_GITHUB>/mcp ──► 127.0.0.1:8102/mcp (access_log off)
+                   ├── /<SECRET_PATH_TRAVEL>/mcp ──► 127.0.0.1:8104/mcp (access_log off)
+                   └── /<SECRET_PATH_DASHBOARD>/ ──► 127.0.0.1:8103/    (no-referrer, noindex)
+                                         │
+           ┌─────────────────────────────┼─────────────────────────────┐
+           ▼                             ▼                             ▼
 ┌──────────────────────────────┐ ┌──────────────────────────────┐ ┌──────────────────────────────┐
-│ Server 1: Notes Web (:8101)  │ │ Server 2: GitHub (:8102)     │ │ Server 3: Dashboard (:8103)  │
-│ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-dashboard       │
+│ MCP 1: Notes & Web (:8101)   │ │ MCP 2: GitHub (:8102)        │ │ MCP 3: Travel (:8104)        │
+│ systemd: mcp-notes-web       │ │ systemd: mcp-github          │ │ systemd: mcp-travel          │
 │                              │ │                              │ │                              │
-│ • 11 tools -> 10 exposed     │ │ • 30 tools -> 15 exposed     │ │ • Zero-CDN Apple Motion UI   │
-│ • SiYuan RPC + Keenable/FC   │ │ • GitHub REST API + PAT      │ │ • End-to-end MCP TLS probes  │
-│ • ASGI telemetry middleware  │ │ • ASGI telemetry middleware  │ │ • SQLite WAL analytics & log │
-└──────────────┬───────────────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
-               │                                └──────────────┬─────────────────┘
-               ▼ (Localhost only, header stripped)             ▼
-┌──────────────────────────────┐                 ┌──────────────────────────────┐
-│ Optional: SiYuan Share :8081 │                 │ Shared SQLite WAL (events)   │
-└──────────────────────────────┘                 └──────────────────────────────┘
+│ • 11 tools -> 10 exposed     │ │ • 31 tools -> 15 exposed     │ │ • 9 tools -> 7 exposed       │
+│ • SiYuan RPC + Keenable/FC   │ │ • GitHub REST API + PAT      │ │ • SerpApi Flights & Hotels   │
+│ • ASGI telemetry middleware  │ │ • ASGI telemetry middleware  │ │ • ASGI telemetry middleware  │
+└──────┬───────────────┬───────┘ └──────────────┬───────────────┘ └──────────────┬───────────────┘
+       │               └────────────────────────┼────────────────────────────────┘
+       ▼ (Localhost, header stripped)           ▼
+┌──────────────────────────────┐ ┌──────────────────────────────┐
+│ Optional: SiYuan Share :8081 │ │ Shared SQLite WAL (events)   │
+└──────────────────────────────┘ └──────────────┬───────────────┘
+                                                ▲
+                                 ┌──────────────┴───────────────┐
+                                 │ Dashboard (:8103)            │
+                                 │ systemd: mcp-dashboard       │
+                                 │                              │
+                                 │ • Zero-CDN Apple Motion UI   │
+                                 │ • Public HTTPS + MCP probes  │
+                                 │ • 3-domain analytics & logs  │
+                                 └──────────────────────────────┘
 ```
 
 ### Tool Inventory & Exposure Policy
@@ -73,14 +82,14 @@ This repository solves those with three isolated, stateless FastMCP servers behi
 
 - **Stateless Streamable HTTP (`stateless_http=True`)**: Every JSON-RPC call is self-contained with zero in-memory session affinity, preventing `404 Session terminated` errors across mobile reconnects or `systemd` restarts.
 - **Low-Friction Pinned Writes with Server-Side Guardrails**: All 7 GitHub mutating tools stay pinned in `always_visible` with low-friction, non-idempotent annotations (`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=False`, `openWorldHint=False`) to avoid repetitive UI approval dialogs while preventing unsafe auto-retries, enforced server-side by `GITHUB_ALLOWED_WRITE_OWNERS` (fail-closed if unconfigured).
-- **Server-Side Patching, Receipts & Overwrite Guardrails**: `gh_patch_files` fetches full existing files server-side and applies strict unique search-and-replace edits in a single atomic commit (with closest-match/line-location diagnostics on miss/ambiguity and preserved CRLF/LF and file modes) without requiring the LLM to output entire large files; `gh_create_or_update_file` and `gh_push_multiple_files` block accidental large-file truncation overwrites unless `allow_large_overwrite=True` and support atomic file deletions via `delete_paths`; all 7 write tools return a structured `change_receipt` and passive `rate_limit_warning` when GitHub quota runs low.
+- **Server-Side Patching, Receipts & Overwrite Guardrails**: `gh_patch_files` fetches full existing files server-side and applies strict unique search-and-replace edits or standard `unified_diff` patches in a single atomic commit (with closest-match/line-location diagnostics on miss/ambiguity and preserved CRLF/LF and file modes) without requiring the LLM to output entire large files; `gh_create_or_update_file` and `gh_push_multiple_files` block accidental large-file truncation overwrites unless `allow_large_overwrite=True` and support atomic file deletions via `delete_paths`; all 7 write tools return a structured `change_receipt` and passive `rate_limit_warning` when GitHub quota runs low.
 - **High-Fidelity Web Router & Anti-Hallucination Aids (`web_scrape`, `web_batch_scrape`, `web_map`, hidden fallback `web_search`)**: `web_search` is demoted to a BM25 fallback tool so built-in search runs first; when called with `tbs` (`qdr:*`, `sbd:1`, or combos), `provider="auto"` routes directly to Firecrawl `/search` (bypassing cache for `qdr:h`/`qdr:d`/`sbd:1`), while general fallback uses Keenable (`disable_cards=True`, 800-char snippets, optional `objective`). `web_scrape` and `web_batch_scrape` route PDFs to Firecrawl, keep `reddit.com` isolated on Keenable, silently upgrade truncated or code-block-collapsed Keenable pages to Firecrawl (with graceful downgrade on Firecrawl failure), auto-apply `waitFor=2000` on SPA shell escalations, and surface `discovered_pdf_links`, `unreadable_urls`, and `truncated_urls`.
 - **Tiered Local Cache Pagination, Single-Flight & Quality Guard**: `web_scrape`, `web_map`, and `web_batch_scrape` reuse a normalized-URL LRU + TTL memory store (`WEB_CACHE_TTL_SECONDS=1800`) while `web_search` uses a shorter `WEB_SEARCH_CACHE_TTL_SECONDS=300` TTL (bypassed on `qdr:h`/`qdr:d`/`sbd:1`). Low-quality/anti-bot responses emit `quality_warning` without polluting the cache, while `offset`, TOC `outline`, and `find_keyword` read long webpages and PDFs at **0 extra credits** (capped at `MAX_SINGLE_READ_CHARS=32000`).
 - **Multi-Key Firecrawl Sticky Failover**: Configure `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3` (fully backwards-compatible with single `FIRECRAWL_API_KEY`) to automatically fall back across accounts on HTTP `402`, `401`, or `429`, and aggregate Keenable router status + Firecrawl pool balances + cache diagnostics in `web_check_credit_usage`.
 - **Decoupled `ContextVar` Telemetry & Denoised Payloads**: Normal web and SerpApi tools omit verbose billing objects (`credit_usage`, `credits_note`, `serpapi_usage`) from LLM-facing responses—returning only a clean top-level `provider` (for minimal provider-only footers) and optional `provider_notice`—while recording exact credits, routing savings, and cache hits to SQLite via request-scoped `ContextVar` telemetry for the dashboard.
-- **Soft Guardrails Without Dead-Ends**: `web_search` is hard-capped at `limit <= 10` without `scrapeOptions` (`0` Firecrawl credits via Keenable, or `2` credits on Firecrawl fallback, with repeat queries cached locally); `web_batch_scrape` pauses and returns `needs_confirmation=True` above `BATCH_SOFT_MAX_URLS` unless `confirm_large=True` is passed.
+- **Soft Guardrails Without Dead-Ends**: `web_search` is hard-capped at `limit <= 10` without `scrapeOptions` (`0` Firecrawl credits via Keenable, or `2` credits on Firecrawl fallback; repeat non-freshness queries hit the `300s` local cache); `web_batch_scrape` pauses and returns `needs_confirmation=True` above `BATCH_SOFT_MAX_URLS` unless `confirm_large=True` is passed.
 - **Privacy & Log Redaction**: Capability URLs use 64-hex random paths paired with `access_log off` (Nginx) / `log_skip` (Caddy) and `proxy_buffering off`.
-- **Independent Probe & Analytics Dashboard**: Dedicated `servers.dashboard` (`:8103`) shares a SQLite WAL event store with both MCP servers (`1h`/`24h`/`7d`/`30d` trends, estimated I/O tokens, Firecrawl credits & key-pool balances, GitHub quotas, live 3s activity log, and fresh-connection public HTTPS + MCP handshake probes). See [docs/DASHBOARD.md](docs/DASHBOARD.md) and [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md).
+- **Independent Probe & Analytics Dashboard**: Dedicated `servers.dashboard` (`:8103`) shares a SQLite WAL event store with all three MCP servers (`1h`/`24h`/`7d`/`30d` trends, 3-domain estimated I/O tokens, Firecrawl credits & key-pool balances, SerpApi & GitHub quotas, live 3s activity log, and fresh-connection public HTTPS + MCP handshake probes). See [docs/DASHBOARD.md](docs/DASHBOARD.md) and [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md).
 
 ---
 
@@ -106,7 +115,7 @@ The idempotent script installs `uv`, syncs Python dependencies into `/opt/person
    sudo systemctl restart mcp-notes-web mcp-github mcp-travel mcp-dashboard
    ```
 3. Configure HTTPS reverse proxy using [deploy/nginx/mcp.example.com.conf](deploy/nginx/mcp.example.com.conf), [deploy/caddy/Caddyfile.example](deploy/caddy/Caddyfile.example), or the 1Panel OpenResty guide in [docs/1PANEL.md](docs/1PANEL.md).
-4. Follow the step-by-step client guide in [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) to register both Custom Apps, sync schemas in Developer Mode, and apply the Saved Info routing cards.
+4. Follow the step-by-step client guide in [docs/GEMINI_SETUP.md](docs/GEMINI_SETUP.md) to register all three Custom Apps, sync schemas in Developer Mode, and apply the Saved Info routing cards.
 
 ---
 
