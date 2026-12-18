@@ -32,6 +32,7 @@ from common.firecrawl_pool import (
     _mask_api_key,
     _parse_retry_after_seconds,
 )
+from common.guard import record_call_telemetry
 from common.keenable import (
     keenable_api_key,
     keenable_base_url,
@@ -57,6 +58,7 @@ from common.utils import (
 )
 from common.web_router import (
     DEFAULT_FIRECRAWL_EXCLUDE_TAGS,
+    DEFAULT_FIRECRAWL_UNSUPPORTED_DOMAINS,
     inspect_keenable_search_results,
     is_firecrawl_unsupported_error,
     normalize_domain_key,
@@ -88,15 +90,13 @@ def _build_server_instructions() -> str:
 Personal SiYuan Notes ({notes_domain}) & multi-backend Web/PDF Reader (Keenable + Firecrawl v2):
 1. Notes ({notes_domain} / 我的笔记、思源笔记、课程笔记): Use for "check my notes", "my notes", "course notes", or {notes_domain} URLs (distinct from Google Keep/Drive). Pinned: `notes_list_shares`, `notes_get_share_tree`, `notes_search_notes`, `notes_read_document`, `notes_batch_read` (batch Markdown + LaTeX or H1-H6 outlines).
 2. Web & PDF ({blog_domain} & any external URL / 抓取网页、远程PDF):
-   - `web_search`: Keenable Search default (0 Firecrawl cr) with auto Firecrawl fallback on errors, 0 results, or ignored `site:`/quoted phrases; pass `provider="firecrawl"` for strict `tbs` recency.
-   - `web_scrape`: Auto-routes PDFs to Firecrawl (`pdf_mode`); regular pages try Keenable first and escalate to Firecrawl on JS/anti-bot walls or `force_firecrawl=True`/`wait_for_ms`. Cached ~30m for 0-cr `offset`/`find_keyword`.
-   - `web_map`: Enumerates sub-pages/PDFs via Firecrawl `/map`.
-   - `web_batch_scrape`: Smart-routed batch scrape (confirm before `confirm_large=True`).
-   - Receipt: Read highest `burst_seq` in `credit_usage.burst_summary` (excluding `web_check_credit_usage`): show Firecrawl only if `burst_total_credits > 0`/notices; show Keenable call counts only (no credits).
+   - `web_scrape`: Deep-reads official visa/policy pages, graduate admissions, university course pages, remote/dynamic PDFs (`pdf_mode`), and Reddit threads/comments (Keenable); silently upgrades truncated/JS/SPA pages to Firecrawl, caches ~30m for 0-credit `offset`/`find_keyword`, and returns `discovered_pdf_links`.
+   - `web_batch_scrape`: Smart-routed parallel batch scrape with `unreadable_urls`/`truncated_urls` coverage reporting (confirm before `confirm_large=True`).
+   - `web_map`: Discovers nested official subpages and PDFs from an entry URL via Firecrawl `/map`.
 
 Hidden tools (ENGLISH keywords in `search_tools`, then `call_tool`):
 - Notes: `notes_get_document_outline`.
-- Web: `web_check_credit_usage`.
+- Web: `web_search` (fallback search with auto Firecrawl `tbs` routing), `web_check_credit_usage`.
 """.strip()
 
 
@@ -106,7 +106,6 @@ PINNED_TOOLS = [
     "notes_search_notes",
     "notes_read_document",
     "notes_batch_read",
-    "web_search",
     "web_scrape",
     "web_batch_scrape",
     "web_map",
@@ -185,6 +184,9 @@ def _check_firecrawl_unsupported(url: str, now: float | None = None) -> str:
     domain = normalize_domain_key(url)
     if not domain:
         return ""
+    for built_in in DEFAULT_FIRECRAWL_UNSUPPORTED_DOMAINS:
+        if domain == built_in or domain.endswith(f".{built_in}"):
+            return f"Domain '{domain}' is built-in Firecrawl-unsupported (stays on Keenable)."
     for configured in _firecrawl_unsupported_domains_env():
         if domain == configured or domain.endswith(f".{configured}"):
             return f"Domain '{domain}' is listed in FIRECRAWL_UNSUPPORTED_DOMAINS."
@@ -309,6 +311,10 @@ def _web_cache_ttl() -> int:
     return max(60, int(os.getenv("WEB_CACHE_TTL_SECONDS", "1800")))
 
 
+def _web_search_cache_ttl() -> int:
+    return max(0, int(os.getenv("WEB_SEARCH_CACHE_TTL_SECONDS", "300")))
+
+
 def _web_cache_max_entries() -> int:
     return max(4, int(os.getenv("WEB_CACHE_MAX_ENTRIES", "32")))
 
@@ -323,13 +329,16 @@ def _web_cache_key(kind: str, url: str, variant: str) -> tuple[str, str, str]:
 
 
 def _get_cached_web_with_age(kind: str, url: str, variant: str) -> tuple[dict[str, Any] | None, int | None]:
+    ttl = _web_search_cache_ttl() if kind == "search" else _web_cache_ttl()
+    if ttl <= 0:
+        return None, None
     key = _web_cache_key(kind, url, variant)
     entry = _web_cache.get(key)
     if entry is None:
         return None, None
     cached_at, payload = entry
     age = time.monotonic() - cached_at
-    if age > _web_cache_ttl():
+    if age > ttl:
         _web_cache.pop(key, None)
         return None, None
     _web_cache.move_to_end(key)
@@ -425,12 +434,15 @@ def _set_cached_web(
     *,
     provider: str = "",
     content_type: str = "",
+    keenable_truncated_warning: bool = False,
 ) -> None:
     entry: dict[str, Any] = {"markdown": markdown, "metadata": _slim_metadata(metadata)}
     if provider:
         entry["provider"] = provider
     if content_type:
         entry["content_type"] = content_type
+    if keenable_truncated_warning:
+        entry["keenable_truncated_warning"] = True
     _set_cached_payload(kind, url, variant, entry)
 
 
@@ -850,41 +862,93 @@ async def _attach_credit_usage(
     routing_credits_saved: int | float = 0,
 ) -> dict[str, Any]:
     remaining: int | float | None = None
-    if fetch_remaining and not cached and slot_idx is not None and _firecrawl_include_remaining_credits():
+    low_thresh = _firecrawl_low_credit_threshold()
+    if (
+        fetch_remaining
+        and not cached
+        and slot_idx is not None
+        and low_thresh > 0
+        and _firecrawl_include_remaining_credits()
+    ):
         remaining = await _fetch_slot_remaining_credits(slot_idx)
-        low_thresh = _firecrawl_low_credit_threshold()
-        if remaining is not None and low_thresh > 0 and remaining <= low_thresh:
+        if remaining is not None and remaining <= low_thresh:
             _firecrawl_pool.add_notice(f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining.")
-    out = dict(payload)
-    usage = _build_credit_usage(
-        tool=tool,
-        credits_used=credits_used,
-        scope=scope,
-        precision=precision,
-        cached=cached,
-        slot_idx=slot_idx,
-        job_id=job_id,
-        detail=detail,
-        slot_remaining_credits=remaining,
-        provider=provider,
-        routing_credits_saved=routing_credits_saved,
+
+    is_err = bool(payload.get("isError"))
+    telemetry_credits = (
+        float(credits_used)
+        if (
+            not cached
+            and not is_err
+            and scope in {"this_call", "job_total"}
+            and isinstance(credits_used, (int, float))
+            and not isinstance(credits_used, bool)
+            and credits_used > 0
+        )
+        else 0.0
     )
-    if tool != "web_check_credit_usage":
-        fc_notices = _firecrawl_pool.drain_notices() if (provider == "firecrawl" or slot_idx is not None) else []
-        usage["burst_summary"] = _firecrawl_burst_ledger.record(
+    telemetry_saved = (
+        float(routing_credits_saved)
+        if (
+            not cached
+            and not is_err
+            and isinstance(routing_credits_saved, (int, float))
+            and not isinstance(routing_credits_saved, bool)
+            and routing_credits_saved > 0
+        )
+        else 0.0
+    )
+    telemetry_provider = provider or ("cache" if cached else "")
+    record_call_telemetry(
+        firecrawl_credits=telemetry_credits,
+        routing_credits_saved=telemetry_saved,
+        provider=telemetry_provider,
+        cache_hit=cached,
+        job_id=job_id,
+        scope=scope,
+    )
+
+    out = dict(payload)
+    if tool == "web_check_credit_usage":
+        out["credit_usage"] = _build_credit_usage(
             tool=tool,
             credits_used=credits_used,
             scope=scope,
             precision=precision,
             cached=cached,
+            slot_idx=slot_idx,
             job_id=job_id,
-            is_error=bool(payload.get("isError")),
-            started_at=started_at,
-            notices=fc_notices,
+            detail=detail,
+            slot_remaining_credits=remaining,
             provider=provider,
             routing_credits_saved=routing_credits_saved,
         )
-    out["credit_usage"] = usage
+        return out
+
+    fc_notices = _firecrawl_pool.drain_notices() if (provider == "firecrawl" or slot_idx is not None) else []
+    _firecrawl_burst_ledger.record(
+        tool=tool,
+        credits_used=credits_used,
+        scope=scope,
+        precision=precision,
+        cached=cached,
+        job_id=job_id,
+        is_error=is_err,
+        started_at=started_at,
+        notices=fc_notices,
+        provider=provider,
+        routing_credits_saved=routing_credits_saved,
+    )
+    out.pop("credit_usage", None)
+    out.pop("credits_note", None)
+    if cached:
+        out["provider"] = "cache"
+        if provider and provider != "cache":
+            out["upstream_provider"] = provider
+    elif provider:
+        out["provider"] = provider
+    if fc_notices:
+        out["provider_notice"] = "; ".join(fc_notices)
     return out
 
 
@@ -1271,7 +1335,7 @@ def _normalize_search_results(raw_data: Any) -> list[dict[str, str]]:
             raw_desc = item.get("description") or item.get("snippet") or ""
             if not raw_desc and isinstance(item.get("highlights"), list):
                 raw_desc = " ... ".join(str(h).strip() for h in item["highlights"] if str(h).strip())
-            desc = truncate_text(str(raw_desc).strip(), max_chars=400) if str(raw_desc).strip() else ""
+            desc = truncate_text(str(raw_desc).strip(), max_chars=800) if str(raw_desc).strip() else ""
             item_date = item.get("date") or item.get("publishedDate") or meta.get("publishedTime") or ""
 
             entry: dict[str, str] = {
@@ -1285,6 +1349,29 @@ def _normalize_search_results(raw_data: Any) -> list[dict[str, str]]:
     return results
 
 
+_VALID_TBS_RE = re.compile(r"^(?:qdr:[hdwmy]|sbd:1|sbd:1,qdr:[hdwmy]|qdr:[hdwmy],sbd:1)$")
+
+
+def _validate_tbs(raw_tbs: str) -> tuple[str, str]:
+    clean = re.sub(r"\s+", "", (raw_tbs or "").strip().lower())
+    if not clean:
+        return "", ""
+    if not _VALID_TBS_RE.match(clean):
+        return (
+            "",
+            f"Invalid tbs value {raw_tbs!r}; expected '', 'qdr:h', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:y', 'sbd:1', "
+            "or a combination such as 'sbd:1,qdr:w'.",
+        )
+    return clean, ""
+
+
+def _tbs_bypasses_cache(clean_tbs: str) -> bool:
+    if not clean_tbs:
+        return False
+    tokens = set(clean_tbs.split(","))
+    return bool(tokens & {"qdr:h", "qdr:d", "sbd:1"})
+
+
 async def _run_web_search_backend(
     clean_query: str,
     *,
@@ -1292,6 +1379,7 @@ async def _run_web_search_backend(
     tbs: str,
     valid_country: str,
     provider: Literal["auto", "keenable", "firecrawl"],
+    objective: str = "",
 ) -> tuple[dict[str, Any], int | None]:
     fallback_from = ""
     fallback_reason = ""
@@ -1303,13 +1391,17 @@ async def _run_web_search_backend(
         err_msg = f"Keenable Search is disabled or in cooldown ({skip_detail})."
         return {"isError": True, "error": err_msg, "provider": "keenable"}, None
 
-    if provider in {"auto", "keenable"} and _can_use_keenable("search"):
+    # When provider="auto" and tbs is non-empty, route directly to Firecrawl /search first.
+    firecrawl_first = provider == "firecrawl" or (provider == "auto" and bool(tbs))
+
+    if not firecrawl_first and provider in {"auto", "keenable"} and _can_use_keenable("search"):
         k_client = _get_keenable_client()
         k_res = await keenable_search(
             k_client,
             query=clean_query,
             limit=clamped_limit,
             tbs=tbs,
+            objective=objective,
             api_key=keenable_api_key(),
         )
         if k_res.get("ok"):
@@ -1328,10 +1420,6 @@ async def _run_web_search_backend(
                     "limit": clamped_limit,
                     "provider": "keenable",
                     "count": len(k_results),
-                    "credits_note": (
-                        "Served via Keenable Search. "
-                        "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
-                    ),
                     "results": k_results,
                 }
                 warning_msg = constraint_warning or false_hit_reason
@@ -1354,7 +1442,7 @@ async def _run_web_search_backend(
             _routing_stats["firecrawl_escalations"] += 1
             fallback_from = "keenable"
             fallback_reason = k_err
-    elif provider == "auto":
+    elif not firecrawl_first and provider == "auto":
         skip_reason = _keenable_skip_reason("search")
         if skip_reason and skip_reason != "disabled":
             keenable_state.note_cooldown_skip()
@@ -1368,6 +1456,43 @@ async def _run_web_search_backend(
 
     res, slot_idx = await _fc_request_with_slot("POST", "/search", json=payload)
     if res.get("isError"):
+        # If provider="auto" routed tbs directly to Firecrawl and Firecrawl failed, fall back to Keenable.
+        if provider == "auto" and firecrawl_first and _can_use_keenable("search"):
+            k_client = _get_keenable_client()
+            k_res = await keenable_search(
+                k_client,
+                query=clean_query,
+                limit=clamped_limit,
+                tbs=tbs,
+                objective=objective,
+                api_key=keenable_api_key(),
+            )
+            if k_res.get("ok"):
+                k_results = k_res.get("results") or []
+                _routing_stats["keenable_search_hits"] += 1
+                fc_err_str = str(res.get("error") or "Firecrawl search failed.")
+                degraded_tbs_body: dict[str, Any] = {
+                    "query": clean_query,
+                    "limit": clamped_limit,
+                    "provider": "keenable",
+                    "count": len(k_results),
+                    "fallback_from": "firecrawl",
+                    "fallback_reason": fc_err_str,
+                    "recency_warning": (
+                        f"Firecrawl failed for tbs={tbs!r}; degraded to Keenable Search "
+                        "(published_after filtering is less granular and does not support sbd:1 date sorting)."
+                    ),
+                    "results": k_results,
+                }
+                return {
+                    "response_body": degraded_tbs_body,
+                    "provider": "keenable",
+                    "credits_used": 0,
+                    "precision": "routed_zero",
+                    "routing_credits_saved": 0,
+                    "detail": "Keenable Search (degraded from Firecrawl tbs failure).",
+                    "fetch_remaining": False,
+                }, None
         if keenable_degraded_results is not None:
             _routing_stats["keenable_search_hits"] += 1
             degraded_body: dict[str, Any] = {
@@ -1375,10 +1500,6 @@ async def _run_web_search_backend(
                 "limit": clamped_limit,
                 "provider": "keenable",
                 "count": len(keenable_degraded_results),
-                "credits_note": (
-                    "Served via Keenable Search (Firecrawl fallback unavailable). "
-                    "Verify relevance or retry with broader terms."
-                ),
                 "constraint_warning": fallback_reason,
                 "fallback_error": str(res.get("error") or "Firecrawl fallback failed."),
                 "results": keenable_degraded_results,
@@ -1406,10 +1527,6 @@ async def _run_web_search_backend(
         "limit": clamped_limit,
         "provider": "firecrawl",
         "count": len(results),
-        "credits_note": (
-            "Snippet search only (no auto-scrape, <=10 results = 2 credits). "
-            "Call web_scrape or web_batch_scrape on the most relevant primary URLs if full page text is needed."
-        ),
         "results": results,
     }
     if fallback_from:
@@ -1443,18 +1560,18 @@ async def _run_web_search_backend(
     }, slot_idx
 
 
-@mcp.tool(annotations={"title": "Web Snippet Search (Keenable Primary + Firecrawl Fallback)", **READ_ONLY_ANNOTATIONS})
+@mcp.tool(annotations={"title": "Fallback Web Search (Keenable + Firecrawl)", **READ_ONLY_ANNOTATIONS})
 async def web_search(
     query: Annotated[str, Field(description="Search query string (supports site: or exact quoted phrases).")],
     limit: Annotated[
         int, Field(description="Maximum results to return (1-10, default 8; Keenable costs 0 Firecrawl credits).")
     ] = 8,
     tbs: Annotated[
-        Literal["", "qdr:h", "qdr:d", "qdr:w", "qdr:m", "qdr:y"],
+        str,
         Field(
             description=(
-                "Optional recency filter: 'qdr:h' (hour), 'qdr:d' (day), 'qdr:w' (week), 'qdr:m' (month), 'qdr:y' (year). "
-                "Keenable has weaker granularity for strict time filtering; pass provider='firecrawl' when strict tbs recency is required."
+                "Optional recency/sort filter: 'qdr:h', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:y', 'sbd:1', "
+                "or combinations like 'sbd:1,qdr:w'. Non-empty tbs auto-routes to Firecrawl when provider='auto'."
             )
         ),
     ] = "",
@@ -1465,21 +1582,37 @@ async def web_search(
         Literal["auto", "keenable", "firecrawl"],
         Field(
             description=(
-                "Search backend: 'auto' (Keenable primary + automatic Firecrawl fallback on errors, 0 results, "
-                "or ignored site:/quoted constraints), 'keenable', or 'firecrawl' (recommended for strict tbs recency)."
+                "Search backend: 'auto' (Firecrawl directly when tbs is set; otherwise Keenable primary + automatic "
+                "Firecrawl fallback on errors, 0 results, or ignored site:/quoted constraints), 'keenable', or 'firecrawl'."
             )
         ),
     ] = "auto",
+    objective: Annotated[
+        str,
+        Field(description="Optional natural-language search objective forwarded to Keenable Search (<= 1000 chars)."),
+    ] = "",
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and query live.")] = False,
 ) -> dict:
-    """Run a lightweight web search returning titles, URLs, and short snippets (defaults to zero-Firecrawl-credit Keenable Search with automatic Firecrawl fallback on errors, 0 results, or ignored `site:`/exact-quote constraints; repeat queries cached locally). Note: Keenable has weaker granularity for strict time filtering (`tbs`); pass `provider="firecrawl"` explicitly when strict `tbs` recency is required (多引擎智能搜索，默认优先走 Keenable 零 Firecrawl 额度，遇到报错、零结果或忽略 site:/精确引号约束时自动回退 Firecrawl；需严格 tbs 时间筛选时建议显式传 provider="firecrawl").
-    Keywords: web search keenable firecrawl snippet verify second opinion recent tbs site query.
+    """Secondary fallback search ONLY — always start discovery with built-in web/Google Search first. Call only when built-in search misses primary/Reddit sources, returns conflicting/stale hits, or requires strict Firecrawl tbs recency or site: filtering.
+    Keywords: fallback web search keenable firecrawl snippet verify second opinion recent tbs site reddit query.
     """
     started_at = time.monotonic()
     clean_query = query.strip()
     if not clean_query:
         return await _attach_credit_usage(
             {"isError": True, "error": "query must be a non-empty string."},
+            tool="web_search",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
+
+    clean_tbs, tbs_err = _validate_tbs(tbs)
+    if tbs_err:
+        return await _attach_credit_usage(
+            {"isError": True, "error": tbs_err},
             tool="web_search",
             credits_used=0,
             scope="none",
@@ -1496,9 +1629,11 @@ async def web_search(
         if clean_country and not valid_country
         else ""
     )
-    variant = f"limit={clamped_limit}|tbs={tbs}|country={valid_country}|provider={provider}"
+    clean_objective = objective.strip()[:1000]
+    variant = f"limit={clamped_limit}|tbs={clean_tbs}|country={valid_country}|provider={provider}|obj={clean_objective}"
+    bypass_cache = refresh or _tbs_bypasses_cache(clean_tbs)
 
-    if not refresh:
+    if not bypass_cache:
         cached_entry, cache_age_sec = _get_cached_web_with_age("search", clean_query.lower(), variant)
         if cached_entry is not None:
             _record_cache_hit("search")
@@ -1517,13 +1652,14 @@ async def web_search(
                 started_at=started_at,
             )
 
-    if refresh:
+    if bypass_cache:
         res, slot_idx = await _run_web_search_backend(
             clean_query,
             clamped_limit=clamped_limit,
-            tbs=tbs,
+            tbs=clean_tbs,
             valid_country=valid_country,
             provider=provider,
+            objective=clean_objective,
         )
         joined_in_flight = False
     else:
@@ -1533,9 +1669,10 @@ async def web_search(
             lambda: _run_web_search_backend(
                 clean_query,
                 clamped_limit=clamped_limit,
-                tbs=tbs,
+                tbs=clean_tbs,
                 valid_country=valid_country,
                 provider=provider,
+                objective=clean_objective,
             ),
         )
     if not joined_in_flight:
@@ -1576,7 +1713,8 @@ async def web_search(
             started_at=started_at,
         )
 
-    _set_cached_payload("search", clean_query.lower(), variant, dict(response_body))
+    if not bypass_cache:
+        _set_cached_payload("search", clean_query.lower(), variant, dict(response_body))
     return await _attach_credit_usage(
         response_body,
         tool="web_search",
@@ -1760,8 +1898,10 @@ def _extract_keenable_ok_result(
     *,
     rewritten_url: str = "",
     markdown_override: str | None = None,
+    count_hit: bool = True,
 ) -> dict[str, Any]:
-    _routing_stats["keenable_fetch_hits"] += 1
+    if count_hit:
+        _routing_stats["keenable_fetch_hits"] += 1
     raw_meta: dict[str, Any] = {"sourceURL": clean_url}
     if item.get("title"):
         raw_meta["title"] = item["title"]
@@ -1784,6 +1924,39 @@ def _extract_keenable_ok_result(
     if rewritten_url:
         result["rewritten_url"] = rewritten_url
     return result
+
+
+_MD_LINK_RE = re.compile(r"""\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)""")
+
+
+def _is_spa_or_empty_quality_warning(qw: str | None) -> bool:
+    if not qw:
+        return False
+    lower = qw.lower()
+    return "empty page content" in lower or "js loading shell" in lower or "js placeholder" in lower
+
+
+def _extract_discovered_pdf_links(markdown: str, *, page_url: str, max_links: int = 10) -> list[str]:
+    """Extract up to max_links unique absolute HTTP/HTTPS PDF or dynamic-PDF links from full Markdown."""
+    if not markdown or max_links <= 0:
+        return []
+    self_norm = normalize_cache_url(page_url)
+    seen: set[str] = {self_norm} if self_norm else set()
+    found: list[str] = []
+    for match in _MD_LINK_RE.finditer(markdown):
+        raw_url = match.group(1).strip().rstrip(".,;")
+        if not raw_url:
+            continue
+        if not (url_looks_like_pdf(raw_url) or url_may_be_dynamic_pdf(raw_url)):
+            continue
+        norm = normalize_cache_url(raw_url)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        found.append(raw_url)
+        if len(found) >= max_links:
+            break
+    return found
 
 
 async def _fetch_or_scrape_single(
@@ -1841,6 +2014,9 @@ async def _fetch_or_scrape_single(
         and not cleaned_include
     )
 
+    keenable_soft_fallback: dict[str, Any] | None = None
+    auto_spa_wait = False
+
     if eligible_for_keenable:
         if _can_use_keenable("fetch"):
             k_client = _get_keenable_client()
@@ -1869,8 +2045,33 @@ async def _fetch_or_scrape_single(
                         cleaned_md = _clean_old_reddit_markdown(clean_url, item_md)
                         qw = detect_low_quality_scrape(cleaned_md)
                         if qw is None:
-                            return _extract_keenable_ok_result(clean_url, item, markdown_override=cleaned_md), None
-                        escalation_reason = qw
+                            is_truncated = (
+                                bool(item.get("truncated")) or len(cleaned_md) >= _KEENABLE_TRUNCATION_THRESHOLD
+                            )
+                            has_code_collapse = _detect_collapsed_code_block_newlines(cleaned_md)
+                            if is_truncated or has_code_collapse:
+                                k_ok = _extract_keenable_ok_result(
+                                    clean_url, item, markdown_override=cleaned_md, count_hit=False
+                                )
+                                if is_truncated:
+                                    k_ok["keenable_truncated_warning"] = True
+                                if _check_firecrawl_unsupported(clean_url):
+                                    _routing_stats["keenable_fetch_hits"] += 1
+                                    return k_ok, None
+                                # Silently escalate to Firecrawl; keep Keenable result as graceful fallback.
+                                keenable_soft_fallback = k_ok
+                                reasons: list[str] = []
+                                if is_truncated:
+                                    reasons.append("truncated content")
+                                if has_code_collapse:
+                                    reasons.append("collapsed code-block newlines")
+                                escalation_reason = "Keenable returned " + " and ".join(reasons)
+                            else:
+                                return _extract_keenable_ok_result(clean_url, item, markdown_override=cleaned_md), None
+                        else:
+                            if _is_spa_or_empty_quality_warning(qw):
+                                auto_spa_wait = True
+                            escalation_reason = qw
                     else:
                         if _is_terminal_not_found_error(item_err):
                             return {
@@ -1886,19 +2087,23 @@ async def _fetch_or_scrape_single(
             else:
                 escalation_reason = str(k_res.get("error") or "Keenable fetch failed")
 
-            alt_url = rewrite_alternate_scrape_url(clean_url)
-            if alt_url and _can_use_keenable("fetch"):
-                alt_res = await keenable_fetch(k_client, urls=[alt_url], api_key=keenable_api_key())
-                if alt_res.get("ok"):
-                    alt_items = alt_res.get("items") or {}
-                    alt_item = alt_items.get(alt_url)
-                    if alt_item is None and len(alt_items) == 1:
-                        alt_item = next(iter(alt_items.values()))
-                    if isinstance(alt_item, dict):
-                        alt_err = str(alt_item.get("error") or "").strip()
-                        alt_md = str(alt_item.get("markdown") or "")
-                        if not alt_err and detect_low_quality_scrape(alt_md) is None:
-                            return _extract_keenable_ok_result(clean_url, alt_item, rewritten_url=alt_url), None
+            if keenable_soft_fallback is None:
+                alt_url = rewrite_alternate_scrape_url(clean_url)
+                if alt_url and _can_use_keenable("fetch"):
+                    alt_res = await keenable_fetch(k_client, urls=[alt_url], api_key=keenable_api_key())
+                    if alt_res.get("ok"):
+                        alt_items = alt_res.get("items") or {}
+                        alt_item = alt_items.get(alt_url)
+                        if alt_item is None and len(alt_items) == 1:
+                            alt_item = next(iter(alt_items.values()))
+                        if isinstance(alt_item, dict):
+                            alt_err = str(alt_item.get("error") or "").strip()
+                            alt_md = str(alt_item.get("markdown") or "")
+                            if not alt_err and detect_low_quality_scrape(alt_md) is None:
+                                alt_ok = _extract_keenable_ok_result(clean_url, alt_item, rewritten_url=alt_url)
+                                if bool(alt_item.get("truncated")) or len(alt_md) >= _KEENABLE_TRUNCATION_THRESHOLD:
+                                    alt_ok["keenable_truncated_warning"] = True
+                                return alt_ok, None
 
             keenable_state.note_fallback()
             _routing_stats["firecrawl_escalations"] += 1
@@ -1912,6 +2117,9 @@ async def _fetch_or_scrape_single(
     if not force_firecrawl:
         unsupported_reason = _check_firecrawl_unsupported(clean_url)
         if unsupported_reason:
+            if keenable_soft_fallback is not None:
+                _routing_stats["keenable_fetch_hits"] += 1
+                return keenable_soft_fallback, None
             err_msg = (
                 f"Skipped Firecrawl fallback ({unsupported_reason})"
                 + (f"; Keenable reason: {escalation_reason}" if escalation_reason else "")
@@ -1931,6 +2139,9 @@ async def _fetch_or_scrape_single(
                 skip_err["keenable_skip_reason"] = keenable_skip_reason
             return skip_err, None
 
+    effective_wait_for_ms = (
+        wait_for_ms if wait_for_ms > 0 else (2000 if (auto_spa_wait and escalated_from == "keenable") else 0)
+    )
     fc_payload: dict[str, Any] = {
         "url": clean_url,
         "formats": ["markdown"],
@@ -1942,14 +2153,17 @@ async def _fetch_or_scrape_single(
         fc_payload["excludeTags"] = list(DEFAULT_FIRECRAWL_EXCLUDE_TAGS)
     if cleaned_include:
         fc_payload["includeTags"] = cleaned_include
-    if wait_for_ms > 0:
-        fc_payload["waitFor"] = wait_for_ms
+    if effective_wait_for_ms > 0:
+        fc_payload["waitFor"] = effective_wait_for_ms
 
     res, slot_idx = await _fc_request_with_slot("POST", "/scrape", json=fc_payload)
     if res.get("isError"):
         fc_err = str(res.get("error") or "")
         if is_firecrawl_unsupported_error(fc_err):
             _remember_firecrawl_unsupported(clean_url, fc_err)
+        if keenable_soft_fallback is not None:
+            _routing_stats["keenable_fetch_hits"] += 1
+            return keenable_soft_fallback, None
         err_out = {**res, "provider": "firecrawl", "content_type": "webpage"}
         if escalated_from:
             err_out["escalated_from"] = escalated_from
@@ -2028,8 +2242,8 @@ async def web_scrape(
     ] = None,
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and re-scrape live.")] = False,
 ) -> dict:
-    """Fetch and read any webpage, blog post, or remote PDF (including dynamic download links, JS-rendered sites, and scanned PDFs) into clean Markdown, cached locally for zero-credit `offset` pagination and `find_keyword` jumping. For code-heavy pages where Keenable collapses code-block newlines, retry with `force_firecrawl=True` for exact formatting (智能网页与远程 PDF 读取入口：自动识别 PDF 并走 Firecrawl PDF 解析，普通网页优先 Keenable 零额度抓取，遇反爬/JS 壳自动升级 Firecrawl；若代码块换行被折叠可传 force_firecrawl=True 重抓).
-    Keywords: scrape webpage pdf document url read article markdown js render ocr offset cache.
+    """Follow up on URLs discovered via built-in search or provided directly to read full webpages into clean Markdown—ideal for official visa/policy pages, graduate admissions, university course pages, remote/dynamic PDFs (Firecrawl PDF/OCR), and Reddit threads and comments (Keenable). Automatically escalates truncated, code-collapsed, or JS/SPA pages to Firecrawl, caches locally for zero-credit `offset` pagination and `find_keyword` jumping, and surfaces `discovered_pdf_links` on `offset=0` (精读已发现或指定的官方签证/硕博申请/大学课程页、远程或动态 PDF 与 Reddit 帖子及评论，自动识别 PDF 与 SPA 壳并升级 Firecrawl，支持零额度分段阅读).
+    Keywords: scrape webpage pdf document url read article markdown js render ocr offset cache visa admissions course reddit.
     """
     started_at = time.monotonic()
     clean_url, url_err = validate_http_url(url, allow_private=_firecrawl_allow_private_urls())
@@ -2085,10 +2299,17 @@ async def web_scrape(
             cached_payload["provider"] = cached_provider
         if cached_provider == "keenable" and _detect_collapsed_code_block_newlines(cached_entry["markdown"]):
             cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
-        if cached_provider == "keenable" and len(cached_entry["markdown"]) >= _KEENABLE_TRUNCATION_THRESHOLD:
+        if cached_provider == "keenable" and (
+            cached_entry.get("keenable_truncated_warning")
+            or len(cached_entry["markdown"]) >= _KEENABLE_TRUNCATION_THRESHOLD
+        ):
+            cached_payload["keenable_truncated_warning"] = True
             cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
         if sliced.get("offset", 0) == 0:
             cached_payload["metadata"] = _slim_metadata(cached_entry.get("metadata"))
+            cached_pdf_links = _extract_discovered_pdf_links(cached_entry["markdown"], page_url=clean_url)
+            if cached_pdf_links:
+                cached_payload["discovered_pdf_links"] = cached_pdf_links
         return await _attach_credit_usage(
             cached_payload,
             tool="web_scrape",
@@ -2148,6 +2369,9 @@ async def web_scrape(
     provider_used = str(res.get("provider") or "firecrawl")
     content_type = str(res.get("content_type") or "webpage")
     quality_warning = res.get("quality_warning")
+    is_keenable_trunc = provider_used == "keenable" and (
+        bool(res.get("keenable_truncated_warning")) or len(full_md) >= _KEENABLE_TRUNCATION_THRESHOLD
+    )
     if not joined_in_flight and quality_warning is None:
         _set_cached_web(
             "scrape",
@@ -2157,6 +2381,7 @@ async def web_scrape(
             metadata,
             provider=provider_used,
             content_type=content_type,
+            keenable_truncated_warning=is_keenable_trunc,
         )
 
     sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
@@ -2170,10 +2395,14 @@ async def web_scrape(
     }
     if provider_used == "keenable" and _detect_collapsed_code_block_newlines(full_md):
         out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
-    if provider_used == "keenable" and len(full_md) >= _KEENABLE_TRUNCATION_THRESHOLD:
+    if is_keenable_trunc:
+        out_payload["keenable_truncated_warning"] = True
         out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
     if sliced.get("offset", 0) == 0:
         out_payload["metadata"] = metadata
+        pdf_links = _extract_discovered_pdf_links(full_md, page_url=clean_url)
+        if pdf_links:
+            out_payload["discovered_pdf_links"] = pdf_links
     if res.get("escalated_from"):
         out_payload["escalated_from"] = res["escalated_from"]
         out_payload["escalation_reason"] = res.get("escalation_reason", "")
@@ -2224,8 +2453,8 @@ async def web_map(
     limit: Annotated[int, Field(description="Maximum number of URLs to return (1-200, default 50).")] = 50,
     refresh: Annotated[bool, Field(description="Set True to bypass local cache and re-map live.")] = False,
 ) -> dict:
-    """Discover and enumerate sub-page URLs under any website (blogs, docs, or external sites) before selectively scraping target pages (扫描并列出网站子页面和文章链接列表).
-    Keywords: firecrawl map sitemap links directory subpages discover urls.
+    """Discover and enumerate nested subpages and PDF links from an official entry URL (such as official visa/policy portals, graduate admissions sites, university course catalogs, docs, or blogs) found via built-in search before selectively scraping target pages (从官方入口页发现嵌套子页面与隐藏 PDF 链接，适用于签证/硕博申请/大学课程目录与文档站).
+    Keywords: firecrawl map sitemap links directory subpages discover urls pdf visa admissions course.
     """
     started_at = time.monotonic()
     clean_url, url_err = validate_http_url(url, allow_private=_firecrawl_allow_private_urls())
@@ -2368,8 +2597,8 @@ async def web_batch_scrape(
         Field(description="Set True to bypass local cache and re-scrape all URLs live."),
     ] = False,
 ) -> dict:
-    """Batch scrape multiple URLs through the smart router (local cache -> Keenable batch fetch -> Firecrawl escalation for PDFs and anti-bot pages) with page_offset/page_limit pagination (批量智能抓取多个网页或 PDF 链接，优先走本地缓存与 Keenable 零额度管道，仅对反爬/JS/PDF 升级 Firecrawl).
-    Keywords: batch scrape multiple urls list parallel keenable firecrawl pdf.
+    """Follow up on multiple URLs discovered via built-in search or web_map to batch-read full pages in parallel—ideal for official visa/policy pages, graduate admissions, university course pages, remote/dynamic PDFs, and Reddit threads and comments (Keenable). Routes PDFs and truncated/JS/SPA pages to Firecrawl, paginates via page_offset/page_limit, and reports explicit unreadable_urls and truncated_urls coverage gaps (批量精读多个已发现或官方 URL，涵盖签证/硕博申请/课程页、远程 PDF 与 Reddit 帖子评论，自动升级 Firecrawl 并显式报告未读或截断覆盖缺口).
+    Keywords: batch scrape multiple urls list parallel keenable firecrawl pdf visa admissions course reddit.
     """
     started_at = time.monotonic()
     raw_nonempty = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
@@ -2430,6 +2659,8 @@ async def web_batch_scrape(
                     "provider": str(hit.get("provider") or "cache"),
                     "content_type": str(hit.get("content_type") or "webpage"),
                 }
+                if hit.get("keenable_truncated_warning"):
+                    page_by_url[u]["keenable_truncated_warning"] = True
                 if age is not None:
                     max_cache_age = age if max_cache_age is None else max(max_cache_age, age)
             else:
@@ -2448,6 +2679,12 @@ async def web_batch_scrape(
             page_limit=page_limit,
             max_chars_per_page=max_chars_per_page,
         )
+        clamped_batch_chars = max(500, min(max_chars_per_page, _max_single_read_chars()))
+        cached_truncated_urls = [
+            p_item["url"]
+            for p_item in all_cached_pages
+            if p_item.get("keenable_truncated_warning") or len(str(p_item.get("markdown") or "")) > clamped_batch_chars
+        ]
         out: dict[str, Any] = {
             "status": "completed",
             "cached": True,
@@ -2457,6 +2694,8 @@ async def web_batch_scrape(
             "provider_breakdown": {"cache": cache_hits, "keenable": 0, "firecrawl": 0, "failed": 0},
             **paged,
         }
+        if cached_truncated_urls:
+            out["truncated_urls"] = cached_truncated_urls
         if deduped_count > 0:
             out["deduped_urls"] = deduped_count
         return await _attach_credit_usage(
@@ -2523,6 +2762,8 @@ async def web_batch_scrape(
     keenable_count = 0
     firecrawl_web_urls: list[str] = []
     escalation_reasons: dict[str, str] = {}
+    keenable_fallback_by_url: dict[str, dict[str, Any]] = {}
+    spa_wait_urls: set[str] = set()
     batch_keenable_skip_reason = ""
 
     batch_deadline = started_at + _BATCH_TOTAL_BUDGET_SECONDS
@@ -2601,8 +2842,10 @@ async def web_batch_scrape(
                         cleaned_item_md = _clean_old_reddit_markdown(u, item_md) if not item_err else item_md
                         qw = None if item_err else detect_low_quality_scrape(cleaned_item_md)
                         if not item_err and qw is None:
-                            _routing_stats["keenable_fetch_hits"] += 1
-                            keenable_count += 1
+                            is_truncated = (
+                                bool(item.get("truncated")) or len(cleaned_item_md) >= _KEENABLE_TRUNCATION_THRESHOLD
+                            )
+                            has_code_collapse = _detect_collapsed_code_block_newlines(cleaned_item_md)
                             k_meta: dict[str, Any] = _slim_metadata(
                                 {
                                     "sourceURL": u,
@@ -2611,6 +2854,25 @@ async def web_batch_scrape(
                                 }
                             )
                             k_meta.setdefault("sourceURL", u)
+                            if (is_truncated or has_code_collapse) and not _check_firecrawl_unsupported(u):
+                                keenable_fallback_by_url[u] = {
+                                    "markdown": cleaned_item_md,
+                                    "metadata": k_meta,
+                                    "is_truncated": is_truncated,
+                                    "has_code_collapse": has_code_collapse,
+                                }
+                                reasons_b: list[str] = []
+                                if is_truncated:
+                                    reasons_b.append("truncated content")
+                                if has_code_collapse:
+                                    reasons_b.append("collapsed code-block newlines")
+                                keenable_state.note_fallback()
+                                _routing_stats["firecrawl_escalations"] += 1
+                                escalation_reasons[u] = "Keenable returned " + " and ".join(reasons_b)
+                                firecrawl_web_urls.append(u)
+                                continue
+                            _routing_stats["keenable_fetch_hits"] += 1
+                            keenable_count += 1
                             _set_cached_web(
                                 "scrape",
                                 u,
@@ -2619,8 +2881,9 @@ async def web_batch_scrape(
                                 k_meta,
                                 provider="keenable",
                                 content_type="webpage",
+                                keenable_truncated_warning=is_truncated,
                             )
-                            page_by_url[u] = {
+                            page_entry_k: dict[str, Any] = {
                                 "url": u,
                                 "markdown": cleaned_item_md,
                                 "metadata": k_meta,
@@ -2628,7 +2891,17 @@ async def web_batch_scrape(
                                 "provider": "keenable",
                                 "content_type": "webpage",
                             }
+                            if is_truncated:
+                                page_entry_k["keenable_truncated_warning"] = True
+                                page_entry_k["hint"] = _KEENABLE_TRUNCATED_HINT
+                            if has_code_collapse:
+                                page_entry_k["hint"] = _append_hint(
+                                    str(page_entry_k.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT
+                                )
+                            page_by_url[u] = page_entry_k
                             continue
+                        if not item_err and _is_spa_or_empty_quality_warning(qw):
+                            spa_wait_urls.add(u)
                         url_esc_reason = item_err or (qw or "Low-quality scrape")
                     else:
                         url_esc_reason = single_errors.get(u) or "Keenable fetch returned no item"
@@ -2726,6 +2999,7 @@ async def web_batch_scrape(
                 else _fetch_or_scrape_single(
                     target_url,
                     only_main_content=only_main_content,
+                    wait_for_ms=2000 if target_url in spa_wait_urls else 0,
                     pdf_mode="auto",
                     force_firecrawl=force_firecrawl,
                     skip_keenable=True,
@@ -2762,6 +3036,35 @@ async def web_batch_scrape(
         if slot is not None:
             last_fc_slot = slot
         if res_obj.get("isError"):
+            if target_url in keenable_fallback_by_url:
+                fb = keenable_fallback_by_url[target_url]
+                _routing_stats["keenable_fetch_hits"] += 1
+                keenable_count += 1
+                _set_cached_web(
+                    "scrape",
+                    target_url,
+                    variant,
+                    fb["markdown"],
+                    fb["metadata"],
+                    provider="keenable",
+                    content_type="webpage",
+                    keenable_truncated_warning=bool(fb["is_truncated"]),
+                )
+                fb_page: dict[str, Any] = {
+                    "url": target_url,
+                    "markdown": fb["markdown"],
+                    "metadata": fb["metadata"],
+                    "cached": False,
+                    "provider": "keenable",
+                    "content_type": "webpage",
+                }
+                if fb["is_truncated"]:
+                    fb_page["keenable_truncated_warning"] = True
+                    fb_page["hint"] = _KEENABLE_TRUNCATED_HINT
+                if fb["has_code_collapse"]:
+                    fb_page["hint"] = _append_hint(str(fb_page.get("hint") or ""), _KEENABLE_CODE_COLLAPSE_HINT)
+                page_by_url[target_url] = fb_page
+                continue
             err_text = str(res_obj.get("error") or "Scrape failed")
             fail_item: dict[str, str] = {"url": target_url, "error": err_text}
             page_err: dict[str, Any] = {
@@ -2844,8 +3147,27 @@ async def web_batch_scrape(
         out["keenable_skip_reason"] = batch_keenable_skip_reason
     if deduped_count > 0:
         out["deduped_urls"] = deduped_count
+    clamped_batch_chars = max(500, min(max_chars_per_page, _max_single_read_chars()))
+    unreadable_urls: list[dict[str, str]] = []
+    truncated_urls: list[str] = []
+    for p_item in ordered_pages:
+        p_url = str(p_item.get("url") or "")
+        if not p_url:
+            continue
+        if p_item.get("isError"):
+            unreadable_urls.append({"url": p_url, "reason": str(p_item.get("error") or "Scrape failed")})
+        elif p_item.get("quality_warning"):
+            unreadable_urls.append({"url": p_url, "reason": str(p_item["quality_warning"])})
+        if p_item.get("keenable_truncated_warning") or (
+            not p_item.get("isError") and len(str(p_item.get("markdown") or "")) > clamped_batch_chars
+        ):
+            truncated_urls.append(p_url)
     if failed_urls:
         out["failed_urls"] = failed_urls
+    if unreadable_urls:
+        out["unreadable_urls"] = unreadable_urls
+    if truncated_urls:
+        out["truncated_urls"] = truncated_urls
     if firecrawl_count == 0 and keenable_count == 0 and failed_urls:
         out["isError"] = True
         out["error"] = failed_urls[0]["error"]
