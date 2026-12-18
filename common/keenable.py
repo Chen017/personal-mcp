@@ -312,11 +312,15 @@ keenable_state = KeenableState()
 
 def tbs_to_published_after(tbs: str, *, now_utc: datetime | None = None) -> str:
     """Convert Google-style tbs recency filter into Keenable published_after timestamp/date."""
-    clean = tbs.strip()
+    clean = tbs.strip().lower()
     if not clean:
         return ""
+    tokens = [tok.strip() for tok in clean.split(",") if tok.strip()]
+    qdr_token = next((tok for tok in tokens if tok.startswith("qdr:")), "")
+    if not qdr_token:
+        return ""
     ref = now_utc or datetime.now(UTC)
-    if clean == "qdr:h":
+    if qdr_token == "qdr:h":
         return (ref - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     days_map = {
         "qdr:d": 1,
@@ -324,7 +328,7 @@ def tbs_to_published_after(tbs: str, *, now_utc: datetime | None = None) -> str:
         "qdr:m": 30,
         "qdr:y": 365,
     }
-    days = days_map.get(clean)
+    days = days_map.get(qdr_token)
     if days is None:
         return ""
     return (ref - timedelta(days=days)).strftime("%Y-%m-%d")
@@ -373,7 +377,8 @@ async def keenable_search(
     query: str,
     limit: int = 8,
     tbs: str = "",
-    snippet_max_length: int = 360,
+    objective: str = "",
+    snippet_max_length: int = 800,
     api_key: str = "",
 ) -> dict[str, Any]:
     """Execute a search request via Keenable /v1/search or /v1/search/public."""
@@ -383,7 +388,11 @@ async def keenable_search(
         "query": query,
         "max_results": limit,
         "snippet_max_length": snippet_max_length,
+        "disable_cards": True,
     }
+    clean_objective = objective.strip()[:1000]
+    if clean_objective:
+        payload["objective"] = clean_objective
     published_after = tbs_to_published_after(tbs)
     if published_after:
         payload["published_after"] = published_after
@@ -391,10 +400,6 @@ async def keenable_search(
     started = time.monotonic()
     try:
         resp = await client.post(path, json=payload, headers=headers)
-        if resp.status_code in {400, 422} and "published_after" in payload:
-            fallback_payload = dict(payload)
-            fallback_payload.pop("published_after", None)
-            resp = await client.post(path, json=fallback_payload, headers=headers)
 
         latency_ms = (time.monotonic() - started) * 1000.0
         if resp.status_code == 429:

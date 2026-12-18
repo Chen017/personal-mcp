@@ -33,6 +33,8 @@ DEFAULT_FIRECRAWL_EXCLUDE_TAGS: tuple[str, ...] = (
 
 _REDDIT_ALT_HOSTS = {"old.reddit.com", "np.reddit.com", "m.reddit.com"}
 
+DEFAULT_FIRECRAWL_UNSUPPORTED_DOMAINS: tuple[str, ...] = ("reddit.com",)
+
 _FIRECRAWL_UNSUPPORTED_MARKERS = (
     "do not support this site",
     "does not support this site",

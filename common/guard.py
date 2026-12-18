@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from typing import Any
 
 from common.telemetry import (
@@ -29,6 +30,48 @@ ASGIApp = Callable[
 
 _MAX_INSPECT_BYTES = 1024 * 1024
 _MAX_TRACKED_JOBS = 512
+_current_call_telemetry: ContextVar[dict[str, Any] | None] = ContextVar("current_call_telemetry", default=None)
+
+
+def record_call_telemetry(
+    *,
+    firecrawl_credits: float | int = 0.0,
+    routing_credits_saved: float | int = 0.0,
+    provider: str = "",
+    cache_hit: bool = False,
+    job_id: str = "",
+    scope: str = "",
+) -> None:
+    """Record request-scoped telemetry for MCPTelemetryMiddleware without polluting tool payloads."""
+    bucket = _current_call_telemetry.get()
+    if bucket is None:
+        return
+    bucket["recorded"] = True
+    if provider:
+        bucket["provider"] = provider
+    if cache_hit:
+        bucket["cache_hit"] = True
+    if job_id:
+        bucket["job_id"] = job_id
+    if scope:
+        bucket["scope"] = scope
+    if (
+        isinstance(firecrawl_credits, (int, float))
+        and not isinstance(firecrawl_credits, bool)
+        and firecrawl_credits > 0
+    ):
+        if scope == "job_total" and job_id:
+            bucket["firecrawl_credits"] = float(firecrawl_credits)
+        else:
+            bucket["firecrawl_credits"] = float(bucket.get("firecrawl_credits") or 0.0) + float(firecrawl_credits)
+    if (
+        isinstance(routing_credits_saved, (int, float))
+        and not isinstance(routing_credits_saved, bool)
+        and routing_credits_saved > 0
+    ):
+        bucket["routing_credits_saved"] = float(bucket.get("routing_credits_saved") or 0.0) + float(
+            routing_credits_saved
+        )
 
 
 def _header_map(scope: dict[str, Any]) -> dict[str, str]:
@@ -387,6 +430,8 @@ class MCPTelemetryMiddleware:
                     resp_captured_len += min(len(chunk), remain)
             await send(message)
 
+        call_telemetry: dict[str, Any] = {}
+        telemetry_token = _current_call_telemetry.set(call_telemetry)
         exc_raised: BaseException | None = None
         try:
             await self.app(scope, replay_receive, tee_send)
@@ -394,6 +439,7 @@ class MCPTelemetryMiddleware:
             exc_raised = exc
             raise
         finally:
+            _current_call_telemetry.reset(telemetry_token)
             latency_ms = (time.monotonic() - started_mono) * 1000.0
             resp_bytes = b"".join(resp_parts)
 
@@ -417,6 +463,28 @@ class MCPTelemetryMiddleware:
                         job_credits_cache=self._job_credits,
                         job_delta_fn=store.record_job_credit_delta,
                     )
+                    if call_telemetry.get("recorded"):
+                        ctx_cache_hit = bool(call_telemetry.get("cache_hit", False))
+                        if ctx_cache_hit:
+                            resp_meta["cache_hit"] = True
+                        ctx_provider = str(call_telemetry.get("provider") or "").strip()
+                        if ctx_provider:
+                            resp_meta["provider"] = ctx_provider
+                        ctx_saved = float(call_telemetry.get("routing_credits_saved") or 0.0)
+                        if not resp_meta["cache_hit"] and resp_meta["status"] != "error" and ctx_saved > 0:
+                            resp_meta["routing_credits_saved"] = ctx_saved
+                        ctx_credits = float(call_telemetry.get("firecrawl_credits") or 0.0)
+                        ctx_scope = str(call_telemetry.get("scope") or "")
+                        ctx_job_id = str(call_telemetry.get("job_id") or "").strip()
+                        if (
+                            not resp_meta["cache_hit"]
+                            and ctx_scope in {"", "this_call", "job_total"}
+                            and ctx_credits > 0
+                        ):
+                            if ctx_scope == "job_total" and ctx_job_id:
+                                resp_meta["firecrawl_credits"] = store.record_job_credit_delta(ctx_job_id, ctx_credits)
+                            else:
+                                resp_meta["firecrawl_credits"] = ctx_credits
 
                 in_chars = len(req_info["input_text"])
                 if total_resp_bytes > len(resp_bytes) and len(resp_bytes) > 0:
