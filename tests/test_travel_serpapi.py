@@ -1090,33 +1090,24 @@ async def test_serpapi_usage_burst_receipt_and_no_daily_total() -> None:
                 {"origin": "HKG", "destination": "NRT", "outbound_date": "2027-04-01"},
             )
         )
-        u1 = r1["serpapi_usage"]
-        assert u1["provider"] == "serpapi"
-        assert u1["searches_used"] == 1
-        assert u1["cached"] is False
-        assert u1["burst_summary"] == {
-            "burst_seq": 1,
-            "burst_total_searches": 1,
-            "burst_breakdown": "flights_search: 1",
-        }
-        assert not any(k.startswith("today_") for k in u1["burst_summary"])
+        assert "serpapi_usage" not in r1
+        assert r1["provider"] == "serpapi"
+        assert travel_serpapi._serpapi_burst_ledger._seq == 1
+        assert len(travel_serpapi._serpapi_burst_ledger._entries) == 1
 
-        # Cached repeat call adds 0 searches and bumps burst_cached_calls
+        # Cached repeat call omits serpapi_usage, sets provider='cache' + upstream_provider='serpapi'
         r2 = _parse_payload(
             await client.call_tool(
                 "flights_search",
                 {"origin": "HKG", "destination": "NRT", "outbound_date": "2027-04-01"},
             )
         )
-        u2 = r2["serpapi_usage"]
-        assert u2["searches_used"] == 0
-        assert u2["cached"] is True
-        assert u2["burst_summary"] == {
-            "burst_seq": 2,
-            "burst_total_searches": 1,
-            "burst_breakdown": "flights_search: 1",
-            "burst_cached_calls": 1,
-        }
+        assert "serpapi_usage" not in r2
+        assert r2["provider"] == "cache"
+        assert r2["upstream_provider"] == "serpapi"
+        assert travel_serpapi._serpapi_burst_ledger._seq == 2
+        assert sum(1 for e in travel_serpapi._serpapi_burst_ledger._entries if not e.cached) == 1
+        assert sum(1 for e in travel_serpapi._serpapi_burst_ledger._entries if e.cached) == 1
 
         # Second live tool call in same burst accumulates
         r3 = _parse_payload(
@@ -1125,12 +1116,10 @@ async def test_serpapi_usage_burst_receipt_and_no_daily_total() -> None:
                 {"query": "Tokyo", "check_in_date": "2027-04-01", "check_out_date": "2027-04-03"},
             )
         )
-        assert r3["serpapi_usage"]["burst_summary"] == {
-            "burst_seq": 3,
-            "burst_total_searches": 2,
-            "burst_breakdown": "flights_search: 1, hotels_search: 1",
-            "burst_cached_calls": 1,
-        }
+        assert "serpapi_usage" not in r3
+        assert r3["provider"] == "serpapi"
+        assert travel_serpapi._serpapi_burst_ledger._seq == 3
+        assert sum(1 for e in travel_serpapi._serpapi_burst_ledger._entries if not e.cached) == 2
 
     # Direct ledger idle-gap reset check
     travel_serpapi._serpapi_burst_ledger.reset()

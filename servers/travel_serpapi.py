@@ -23,6 +23,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from common.guard import record_call_telemetry
 from common.mcp_runtime import (
     LoopClientPool,
     create_mcp_http_app,
@@ -223,7 +224,6 @@ Pinned read-only tools (all support per-call `gl` and `currency` overrides): `fl
 Key notes:
 - `flights_search` / `flights_get_return_flights` return short handles (`bt_...`, `dt_...`) that auto-inherit route, dates, cabin, `gl`, `currency`, and `hl`.
 - Cross-city multi-airport queries (e.g. `CAN,SZX,HKG`) may crowd out pricier hubs and return `price_insights: null`; same-city codes (`PVG,SHA`) preserve `price_insights`.
-- Per-turn receipt: read highest `burst_seq` from `serpapi_usage.burst_summary` (`burst_total_searches`, `burst_breakdown`, no daily total).
 
 Hidden tools (pass ENGLISH keywords to `search_tools`, then `call_tool`):
 - Hotels: flexible daily price calendar (`hotels_price_calendar`), paginated guest reviews (`hotels_get_reviews`).
@@ -437,18 +437,16 @@ def _attach_serpapi_usage(
     cached: bool,
     started_at: float | None = None,
 ) -> dict[str, Any]:
+    _serpapi_burst_ledger.record(
+        tool=tool,
+        cached=cached,
+        started_at=started_at,
+    )
+    record_call_telemetry(provider="serpapi", cache_hit=cached)
     out = dict(payload)
-    out["serpapi_usage"] = {
-        "provider": "serpapi",
-        "tool": tool,
-        "searches_used": 0 if cached else 1,
-        "cached": cached,
-        "burst_summary": _serpapi_burst_ledger.record(
-            tool=tool,
-            cached=cached,
-            started_at=started_at,
-        ),
-    }
+    out["provider"] = "cache" if cached else "serpapi"
+    if cached:
+        out["upstream_provider"] = "serpapi"
     return out
 
 

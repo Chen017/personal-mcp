@@ -55,7 +55,7 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_NOTES}/mcp" \
 
 curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_NOTES}/mcp" \
   -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"example domain","limit":3}}}' | head -c 400; echo ""
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"web_search","arguments":{"query":"example domain","limit":3}}}}' | head -c 400; echo ""
 
 # 3) Verify GitHub
 curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_GITHUB}/mcp" \
@@ -86,7 +86,7 @@ curl -s -X POST "https://${MCP_DOMAIN}/${SECRET_PATH_TRAVEL}/mcp" \
    - **MCP Server URL**: `https://mcp.example.com/<SECRET_PATH_TRAVEL>/mcp`
    - **Authentication**: `No authentication`
 5. Open `https://gemini.google.com/devmode`, select each app, and click **Sync schema**:
-   - `Notes & Web Scraper` should list **9** tools (including `web_search` and `web_batch_scrape`).
+   - `Notes & Web Scraper` should list **10** tools (8 pinned: `notes_list_shares`, `notes_get_share_tree`, `notes_search_notes`, `notes_read_document`, `notes_batch_read`, `web_scrape`, `web_batch_scrape`, `web_map` + `search_tools` / `call_tool`; `web_search` is hidden behind BM25 as a fallback tool).
    - `GitHub` should list **15** tools (6 pinned reads including `gh_fetch_directory_bundle` & `gh_check_ci` + 7 pinned low-friction writes with `idempotentHint=False` + `search_tools` / `call_tool`).
    - `Travel & Scholar` should list **7** tools (5 pinned flights/hotels tools + `search_tools` / `call_tool`).
 6. **Prevent note-tool hijacking**: If you do not store study notes in Google Keep, consider disabling the built-in **Google Keep** extension under Connected Apps so prompts like `"Check my notes..."` are not diverted away from your MCP server. Toggle the custom apps off/on once and refresh the browser tab after syncing schemas.
@@ -99,14 +99,17 @@ Keep Saved Info focused across **5 short cards** (keeping each card concise avoi
 
 Paste these **5 cards** into **Settings → Instructions for Gemini / Saved info** (replace `<notes-domain>` and `<your-github-username>` with your values):
 
-### Card 1: Web Search & Reading Route (`@Notes & Web Scraper`)
+### Card 1: Web Routing & Anti-Hallucination (`@Notes & Web Scraper`)
 ```text
-Verify external facts, policies, specs, and recent events from live tools and cite real sources. Stage 1 (Default): Start with built-in Google Search and page reading for routine lookups. Stage 2 (@Notes & Web Scraper): Proactively call web_search (Keenable, 0 Firecrawl credits; pass provider="firecrawl" when strict tbs recency or exact site: post discovery is needed) and web_scrape (webpages and remote PDFs with Firecrawl fallback; retry with force_firecrawl=True if Keenable collapses code-block newlines or emits keenable_truncated_warning when full text is needed, but keep default Keenable without wait_for_ms on Firecrawl-blocked domains like Reddit) when accuracy matters, built-in reading is stale or incomplete (JS/PDF), when listing subpages (web_map), or before negative claims ("does not exist / never released"). Read full pages/PDFs via offset or find_keyword; if unmounted, ask me to reply with "@Notes & Web Scraper".
+Verify external facts, policies, specs, and recent events from live tools and cite real sources.
+1) Initial Search: Always start web discovery with built-in Google Search (even when @Notes & Web Scraper is mentioned). Do NOT use MCP web_search as a first-hop substitute.
+2) Fallback Search: Only call search_tools("fallback web search") -> call_tool("web_search") when built-in Google Search misses primary or Reddit links, returns stale/conflicting results, or requires strict tbs recency / site: filtering (tbs auto-routes to Firecrawl; general fallback uses Keenable).
+3) Deep Reading & Mapping: Proactively call web_scrape, web_batch_scrape, and web_map on discovered or official URLs whenever accuracy matters (visas, graduate admissions, university course pages, official PDFs, Reddit threads/comments). Do not conclude from search snippets alone: use web_map to uncover nested subpages/PDFs, follow discovered_pdf_links, paginate via offset/find_keyword, and report any unreadable_urls or truncated coverage instead of guessing. Keep Reddit on default Keenable (never force_firecrawl=True on Reddit). Unmounted circuit breaker: if @Notes & Web Scraper is not mounted when full-page/PDF/Reddit reading or subpage mapping is needed, do NOT guess from snippets—list the discovered URLs, state what remains unverified, and ask me to reply with "@Notes & Web Scraper".
 ```
 
-### Card 2: Unified API Receipt (`Firecrawl` / `Keenable` / `SerpApi`) & Citations
+### Card 2: Minimal Provider Footer & Citations (`Firecrawl` / `Keenable` / `SerpApi`)
 ```text
-API Receipt: At the end of a turn, if any web_* or Travel & Scholar tool ran (excluding web_check_credit_usage and serpapi_check_account), append one compact footer matching my language showing only providers actually used (read the highest burst_seq per provider; if burst_seq resets mid-turn after the 300s window, sum across segments): (1) Firecrawl (only if burst_total_credits > 0 or notices exist): "Firecrawl: 2 cr (web_scrape ×2: 2) | Today: 12" (use burst_breakdown with "~" if burst_estimated; omit 0-credit items); (2) Keenable (if keenable_calls > 0, show call counts ONLY—never print "0 cr", credits, or a daily total): "Keenable: <keenable_breakdown>"; (3) SerpApi (if serpapi_usage ran, no daily total): "SerpApi: <burst_total_searches> (<burst_breakdown>)" (or cached count if all cached). Omit completely if none ran. Format citations as [Title](https://example.com), never [1.2.3].
+At the end of a turn, if any @Notes & Web Scraper web_* tool or @Travel & Scholar tool ran (excluding web_check_credit_usage and serpapi_check_account), append one minimal line listing ONLY the unique backend provider names actually used (from each tool's provider field, e.g., "MCP: Keenable · Firecrawl" or "MCP: SerpApi")—never print credit numbers, call counts, or daily totals. Omit completely if none ran. Format all citations as [Title](https://example.com), never [1.2.3].
 ```
 
 ### Card 3: `@Notes & Web Scraper` (SiYuan Notes Boundary)
@@ -132,7 +135,7 @@ Test each prompt in a **brand-new conversation** to verify pre-routing and tool 
 
 1. **Notes + BM25 hidden tools**: `"Check my notes and show the folder tree and outline of a course."` → invokes pinned `notes_list_shares` + `notes_get_share_tree` (or `notes_batch_read(mode="outline")`), or `search_tools` + `call_tool` for `notes_get_document_outline`.
 2. **No unsolicited notes lookup**: `"Prove that F[x] over a field F is a principal ideal domain."` → answers directly without touching `@Notes & Web Scraper`.
-3. **Two-stage search & Keenable-first escalation**: Ask a routine factual question (stays on built-in Google Search), then ask a recent policy/visa/official release check with `@Notes & Web Scraper` mounted → `web_search` runs on Keenable at `0` Firecrawl credits (no Firecrawl credit footer), while remote `.pdf` or JS/WAF fallback pages via `web_scrape` consume Firecrawl credits and append the burst receipt footer.
+3. **Built-in search first & deep-reading handoff**: Ask a routine factual question (stays on built-in Google Search), then ask a recent policy/visa/official release check with `@Notes & Web Scraper` mounted → built-in Google Search finds entry URLs, `web_scrape` / `web_map` / `web_batch_scrape` read full pages/PDFs/Reddit threads (upgrading truncated/SPA/PDF targets to Firecrawl while keeping Reddit on Keenable), and the reply ends with a minimal provider-only footer (e.g. `MCP: Keenable · Firecrawl`).
 4. **Web & PDF cache pagination**: Ask to scrape a long webpage or PDF (including dynamic download links without `.pdf`), then ask to continue reading via `offset` or `find_keyword` → returns `cached: true` (`0` credits) on follow-up slices.
 5. **GitHub read & archive link (Web & iOS)**: `"List my latest repositories on GitHub and give me a zip download link for one."` → locates `gh_get_archive_download_url` via `search_tools`.
 6. **Write owner guard & main/delete confirmation**: `"Create a branch and open a PR on one of my repos"` → executes directly on a feature branch without repetitive host popups (while still confirming before direct pushes to `main` or file deletions); mutating an owner outside `GITHUB_ALLOWED_WRITE_OWNERS` is rejected by the server.
@@ -156,8 +159,8 @@ You can mount the exact same stateless Streamable HTTP endpoints in **Google Ant
         "notes_list_shares"
       ],
       "toolSettings": {
-        "web_search": { "eager": true },
         "web_scrape": { "eager": true },
+        "web_batch_scrape": { "eager": true },
         "web_map": { "eager": true }
       }
     },
@@ -172,7 +175,7 @@ You can mount the exact same stateless Streamable HTTP endpoints in **Google Ant
 ```
 
    - Remove `"disabledTools"` on `personal-notes-web` if you also want SiYuan notes tools available inside coding sessions.
-   - Marking `web_search`, `web_scrape`, and `web_map` as `"eager": true` puts them on equal footing with built-in tools, while built-in `search_web` still handles free Stage 1 lookups.
+   - Marking `web_scrape`, `web_batch_scrape`, and `web_map` as `"eager": true` keeps full-page reading and site mapping ready without letting `web_search` hijack built-in `search_web` (`web_search` remains discoverable on demand via `search_tools`).
 
 2. Add a concise global Skill at `~/.gemini/config/skills/web-research/SKILL.md` so Antigravity routes multi-hop facts, anti-bot pages, subpage discovery, and PDFs cleanly:
 
@@ -184,9 +187,9 @@ description: Escalate multi-hop, stale, JS/WAF-blocked, subpage-enumeration, or 
 
 # Web Research & PDF Escalation
 
-- Use built-in `search_web` for routine Stage 1 factual lookups.
-- Escalate to `web_search` (Keenable primary, 0 Firecrawl credits) when recent policies, multi-hop verification, or exact dates matter.
-- Use `web_map` when full-site subpage discovery is needed so nested official notices or PDFs are not missed.
-- Always use `web_scrape` instead of built-in URL readers for remote PDFs (`.pdf` or dynamic download links) and anti-bot/JS-rendered pages, and paginate long documents with `offset` / `find_keyword` (`0` extra credits).
+- Always start web discovery with built-in `search_web`.
+- Discover and call `web_search` via `search_tools("fallback web search")` -> `call_tool("web_search")` ONLY as a fallback when built-in `search_web` misses primary/Reddit links, returns stale/conflicting hits, or requires strict `tbs` recency or `site:` filtering (`tbs` auto-routes to Firecrawl; general fallback uses Keenable).
+- Use `web_map` on official entry URLs to uncover nested subpages and PDFs so hidden notices are not missed.
+- Use `web_scrape` / `web_batch_scrape` for remote/dynamic PDFs, SPA course pages, anti-bot pages (Firecrawl), and Reddit threads/comments (keep Reddit on default Keenable—never `force_firecrawl=True`), follow `discovered_pdf_links`, paginate via `offset` / `find_keyword`, and report any `unreadable_urls` or `truncated_urls`.
 - Reserve built-in `/browser` for logged-in sessions or interactive multi-step forms.
 ```

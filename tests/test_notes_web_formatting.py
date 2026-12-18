@@ -201,30 +201,21 @@ async def test_web_scrape_and_batch_old_reddit_cleanup_and_code_collapse_hint(
             assert r_batch["pages"][0]["markdown"].startswith("# Real Reddit Post")
             assert "jump to content" not in r_batch["pages"][0]["markdown"]
 
-            # 3) Collapsed code block on Keenable attaches hint WITHOUT spending Firecrawl credits
+            # 3) Collapsed code block on Keenable silently upgrades to Firecrawl for clean formatting
             r_code = _parse_payload(await client.call_tool("web_scrape", {"url": "https://code-blog.example.com/post"}))
-            assert r_code["provider"] == "keenable"
-            assert r_code["credit_usage"]["credits_used"] == 0
-            assert "force_firecrawl=True" in r_code["hint"]
-            assert "collapsed newlines" in r_code["hint"].lower()
-            assert len(fc_calls) == 0
+            assert r_code["provider"] == "firecrawl"
+            assert r_code["escalated_from"] == "keenable"
+            assert "collapsed code-block newlines" in r_code["escalation_reason"]
+            assert "credit_usage" not in r_code
+            assert "collapsed newlines" not in str(r_code.get("hint") or "").lower()
+            assert len(fc_calls) == 1
 
-            # Cached follow-up still retains the hint
+            # Cached follow-up hits Firecrawl-upgraded cache with 0 extra Firecrawl calls
             r_code_cached = _parse_payload(
                 await client.call_tool("web_scrape", {"url": "https://code-blog.example.com/post"})
             )
             assert r_code_cached["cached"] is True
-            assert "force_firecrawl=True" in r_code_cached["hint"]
-
-            # Explicit force_firecrawl=True returns clean Firecrawl result without Keenable collapse hint
-            r_fc = _parse_payload(
-                await client.call_tool(
-                    "web_scrape",
-                    {"url": "https://code-blog.example.com/post", "force_firecrawl": True},
-                )
-            )
-            assert r_fc["provider"] == "firecrawl"
-            assert "collapsed newlines" not in str(r_fc.get("hint") or "").lower()
+            assert r_code_cached["provider"] == "cache"
             assert len(fc_calls) == 1
     finally:
         notes_web.set_test_transports()
@@ -272,17 +263,17 @@ async def test_web_search_and_scrape_docstrings_and_credit_usage_dedup(
         async with Client(notes_web.mcp) as client:
             tools = {t.name: t for t in await client.list_tools()}
 
-            # Docstring & parameter schema checks for Items 3 & 4
-            ws = tools["web_search"]
-            assert 'provider="firecrawl"' in (ws.description or "")
-            assert "tbs" in (ws.description or "")
-            assert "site:" in (ws.description or "")
-            tbs_desc = ws.input_schema["properties"]["tbs"]["description"]
-            assert "firecrawl" in tbs_desc.lower()
+            # Docstring & parameter schema checks: web_search is now hidden behind BM25 search_tools
+            assert "web_search" not in tools
+            ws_search = await client.call_tool("search_tools", {"query": "fallback web search reddit tbs"})
+            ws_text = " ".join(getattr(b, "text", "") for b in ws_search.content)
+            assert "web_search" in ws_text
+            assert "Secondary fallback search ONLY" in ws_text
 
             wsc = tools["web_scrape"]
-            assert "force_firecrawl=True" in (wsc.description or "")
-            assert "collapse" in (wsc.description or "").lower()
+            assert "official visa/policy pages" in (wsc.description or "").lower()
+            assert "reddit threads and comments" in (wsc.description or "").lower()
+            assert "discovered_pdf_links" in (wsc.description or "")
 
             # Item 5: web_check_credit_usage deduplicates keenable & clarifies fetch_requests vs fetched_urls
             await client.call_tool(
