@@ -93,41 +93,34 @@ async def test_web_search_keenable_primary_cooldown_fallback_and_provider_overri
     )
     try:
         async with Client(notes_web.mcp) as client:
-            # 1) Default auto -> Keenable primary hit (0 Firecrawl credits, routing_credits_saved=2)
-            r1 = _parse_payload(
-                await client.call_tool("web_search", {"query": "visa checklist 2026", "tbs": "qdr:m", "limit": 5})
-            )
+            # 1) Default auto (no tbs) -> Keenable primary hit (0 Firecrawl credits)
+            r1 = _parse_payload(await client.call_tool("web_search", {"query": "visa checklist 2026", "limit": 5}))
             assert r1["provider"] == "keenable"
             assert r1["cached"] is False
             assert r1["results"][0]["title"] == "Visa Guide 2026"
             assert r1["results"][0]["snippet"] == "Latest 2026 requirements"
             assert r1["results"][0]["date"] == "2026-10-01T00:00:00Z"
             assert r1["results"][0]["source"] == "keenable"
-            assert r1["credit_usage"]["credits_used"] == 0
-            assert r1["credit_usage"]["precision"] == "routed_zero"
-            assert r1["credit_usage"]["provider"] == "keenable"
-            assert "routing_credits_saved" not in r1["credit_usage"]
-            assert r1["credit_usage"]["burst_summary"]["burst_total_credits"] == 0
-            assert "burst_credits_saved_by_routing" not in r1["credit_usage"]["burst_summary"]
-            assert r1["credit_usage"]["burst_summary"]["keenable_calls"] == 1
-            assert r1["credit_usage"]["burst_summary"]["keenable_breakdown"] == "web_search: 1"
-            assert "[keenable: 0]" not in r1["credit_usage"]["burst_summary"]["burst_breakdown"]
+            assert "credit_usage" not in r1
+            assert "credits_note" not in r1
             assert len(fc_calls) == 0
             assert k_calls[0][0] == "/v1/search/public"
-            assert "published_after" in k_calls[0][1]
+            assert k_calls[0][1]["disable_cards"] is True
+            assert k_calls[0][1]["snippet_max_length"] == 800
 
             # 2) Repeat query hits local cache at 0 credits & 0 network calls
             r1_cached = _parse_payload(
-                await client.call_tool("web_search", {"query": "visa checklist 2026", "tbs": "qdr:m", "limit": 5})
+                await client.call_tool("web_search", {"query": "visa checklist 2026", "limit": 5})
             )
             assert r1_cached["cached"] is True
-            assert r1_cached["credit_usage"]["precision"] == "cached_zero"
+            assert r1_cached["provider"] == "cache"
+            assert "credit_usage" not in r1_cached
             assert len(k_calls) == 1
 
             # 3) Explicit provider='firecrawl' bypasses Keenable
             r_fc = _parse_payload(await client.call_tool("web_search", {"query": "fc direct", "provider": "firecrawl"}))
             assert r_fc["provider"] == "firecrawl"
-            assert r_fc["credit_usage"]["credits_used"] == 2
+            assert "credit_usage" not in r_fc
             assert len(k_calls) == 1
             assert len(fc_calls) == 1
 
@@ -137,7 +130,7 @@ async def test_web_search_keenable_primary_cooldown_fallback_and_provider_overri
             assert r_fb["provider"] == "firecrawl"
             assert r_fb["fallback_from"] == "keenable"
             assert "429" in r_fb["fallback_reason"]
-            assert r_fb["credit_usage"]["credits_used"] == 2
+            assert "credit_usage" not in r_fb
             assert len(k_calls) == 2
 
             # 5) During cooldown, auto skips Keenable cleanly without hitting Keenable again
@@ -259,9 +252,7 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
             assert r_web["content_type"] == "webpage"
             assert r_web["truncated"] is True
             assert [h["title"] for h in r_web["outline"]] == ["University Exchange", "Deadlines"]
-            assert r_web["credit_usage"]["credits_used"] == 0
-            assert r_web["credit_usage"]["precision"] == "routed_zero"
-            assert "routing_credits_saved" not in r_web["credit_usage"]
+            assert "credit_usage" not in r_web
             assert len(fc_calls) == 0
 
             r_kw = _parse_payload(
@@ -271,7 +262,8 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
                 )
             )
             assert r_kw["cached"] is True
-            assert r_kw["provider"] == "keenable"
+            assert r_kw["provider"] == "cache"
+            assert r_kw["upstream_provider"] == "keenable"
             assert "May 1" in r_kw["markdown"]
 
             # 2) force_firecrawl=True bypasses cached Keenable entry and refreshes via Firecrawl
@@ -283,9 +275,9 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
             )
             assert r_force["provider"] == "firecrawl"
             assert "Firecrawl Rendered" in r_force["markdown"]
-            assert r_force["credit_usage"]["credits_used"] == 1
+            assert "credit_usage" not in r_force
 
-            # Anti-bot shell on Keenable escalates to Firecrawl; burst_summary cleanly splits Keenable vs Firecrawl
+            # Anti-bot shell on Keenable escalates to Firecrawl; ledger tracks credits cleanly
             k_before = len(k_calls)
             r_esc = _parse_payload(
                 await client.call_tool("web_scrape", {"url": "https://cloudflare-site.example.com/post"})
@@ -294,20 +286,16 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
             assert r_esc["provider"] == "firecrawl"
             assert r_esc["escalated_from"] == "keenable"
             assert "Firecrawl Rendered" in r_esc["markdown"]
-            assert r_esc["credit_usage"]["credits_used"] == 1
-            esc_bs = r_esc["credit_usage"]["burst_summary"]
-            assert esc_bs["burst_total_credits"] == 2
-            assert "web_scrape ×2: 2" in esc_bs["burst_breakdown"]
-            assert "[keenable: 0]" not in esc_bs["burst_breakdown"]
-            assert esc_bs["keenable_calls"] == 1
-            assert esc_bs["keenable_breakdown"] == "web_scrape: 1"
+            assert "credit_usage" not in r_esc
+            assert notes_web._firecrawl_burst_ledger.get_today_credits() == 2
 
             # Follow-up read hits verified Firecrawl cache at 0 credits
             r_esc_cached = _parse_payload(
                 await client.call_tool("web_scrape", {"url": "https://cloudflare-site.example.com/post"})
             )
             assert r_esc_cached["cached"] is True
-            assert r_esc_cached["provider"] == "firecrawl"
+            assert r_esc_cached["provider"] == "cache"
+            assert r_esc_cached["upstream_provider"] == "firecrawl"
 
             # 4) .pdf URL routes directly to Firecrawl PDF parser without Keenable or probe
             k_before = len(k_calls)
@@ -317,7 +305,8 @@ async def test_web_scrape_smart_routing_escalation_force_firecrawl_and_dynamic_p
             assert len(probe_calls) == p_before
             assert r_pdf["content_type"] == "pdf"
             assert r_pdf["provider"] == "firecrawl"
-            assert r_pdf["credit_usage"]["credits_used"] == 3
+            assert "credit_usage" not in r_pdf
+            assert notes_web._firecrawl_burst_ledger.get_today_credits() == 5
 
             # 5) Dynamic PDF URL (download.php?id=99 -> 302 -> application/pdf) probed & routed to Firecrawl PDF
             k_before = len(k_calls)
@@ -424,17 +413,15 @@ async def test_web_batch_scrape_mixed_router_and_diagnostics(monkeypatch: pytest
             )
             assert res["total_pages"] == 5
             assert res["provider_breakdown"] == {"cache": 1, "keenable": 2, "firecrawl": 2, "failed": 0}
-            assert res["credit_usage"]["credits_used"] == 6  # 1 (blocked) + 5 (PDF); normal1 & normal2 = 0
-            assert "routing_credits_saved" not in res["credit_usage"]
-            assert res["credit_usage"]["provider"] == "mixed"
-            assert res["credit_usage"]["burst_summary"]["burst_breakdown"] == "web_batch_scrape: 6"
-            assert res["credit_usage"]["burst_summary"]["keenable_calls"] == 1
-            assert res["credit_usage"]["burst_summary"]["keenable_breakdown"] == "web_batch_scrape: 1"
+            assert "credit_usage" not in res
+            assert res["provider"] == "mixed"
+            assert notes_web._firecrawl_burst_ledger.get_today_credits() == 6  # 1 (blocked) + 5 (PDF)
 
             # Follow-up web_scrape on Keenable-warmed URL hits cache at 0 credits
             r_follow = _parse_payload(await client.call_tool("web_scrape", {"url": "https://example.com/normal1"}))
             assert r_follow["cached"] is True
-            assert r_follow["credit_usage"]["credits_used"] == 0
+            assert r_follow["provider"] == "cache"
+            assert "credit_usage" not in r_follow
 
             # web_check_credit_usage includes Keenable snapshot and routing counts
             chk = _parse_payload(

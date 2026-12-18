@@ -100,7 +100,7 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
     async with Client(notes_web.mcp) as client:
         missing_res = _parse_payload(await client.call_tool("web_scrape", {"url": "https://example.com"}))
         assert missing_res["isError"] is True
-        assert missing_res["credit_usage"]["tool"] == "web_scrape"
+        assert "credit_usage" not in missing_res
 
     # 2) Mock Firecrawl for TOC outline, URL normalization, web_map clamp/cache, batch cache reuse, and extract batch_id
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-ux-test-key")
@@ -196,7 +196,8 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
             )
             assert r2["cached"] is True
             assert isinstance(r2["cache_age_sec"], int)
-            assert r2["credit_usage"]["credits_used"] == 0
+            assert "credit_usage" not in r2
+            assert r2["provider"] == "cache"
             assert "outline" not in r2
             assert r2["markdown"].startswith("## Method")
 
@@ -213,7 +214,8 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
             )
             assert m2["cached"] is True
             assert isinstance(m2["cache_age_sec"], int)
-            assert m2["credit_usage"]["credits_used"] == 0
+            assert "credit_usage" not in m2
+            assert m2["provider"] == "cache"
 
             # web_batch_scrape reuses cached /a and only sends uncached /b through the router
             b1 = _parse_payload(
@@ -244,7 +246,8 @@ async def test_notes_web_fixes_and_ux_enhancements(monkeypatch: pytest.MonkeyPat
             assert len(calls) == before_count
             assert b2["cached"] is True
             assert b2["cache_hits"] == 2
-            assert b2["credit_usage"]["credits_used"] == 0
+            assert "credit_usage" not in b2
+            assert b2["provider"] == "cache"
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
 
@@ -609,20 +612,13 @@ async def test_firecrawl_burst_ledger_accuracy_dedup_and_idle_reset(monkeypatch:
             for i in range(1, 6):
                 await client.call_tool("web_search", {"query": f"q{i}"})
             empty_res = _parse_payload(await client.call_tool("web_search", {"query": "empty-query"}))
-            assert empty_res["credit_usage"]["credits_used"] == 0
+            assert "credit_usage" not in empty_res
             await client.call_tool("web_search", {"query": "q1"})  # cache hit
             last_res = _parse_payload(await client.call_tool("web_scrape", {"url": "https://blocked.example.com"}))
-
-            bs = last_res["credit_usage"]["burst_summary"]
-            assert bs["burst_seq"] == 8
-            assert bs["burst_total_credits"] == 10
-            assert bs["burst_breakdown"] == "web_search ×5: 10"
-            assert bs["burst_unbilled_calls"] == 1
-            assert bs["burst_cached_calls"] == 1
-            assert bs["burst_error_calls"] == 1
-            assert "[error/unbilled]" not in bs["burst_breakdown"]
-            assert "[cached]" not in bs["burst_breakdown"]
-            assert "[0/unbilled]" not in bs["burst_breakdown"]
+            assert "credit_usage" not in last_res
+            assert notes_web._firecrawl_burst_ledger.get_today_credits() == 10
+            assert notes_web._firecrawl_burst_ledger._seq == 8
+            assert len(notes_web._firecrawl_burst_ledger._entries) == 8
 
             # web_check_credit_usage must not attach or mutate burst_summary
             chk = _parse_payload(
@@ -859,10 +855,11 @@ async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.Mon
             r_fail = _parse_payload(
                 await client.call_tool("web_scrape", {"url": "https://example.com/trigger-failover"})
             )
-            assert r_fail["credit_usage"]["account_slot"] == 2
-            notices = r_fail["credit_usage"]["burst_summary"].get("notices", [])
-            assert any("slot 1 (exhausted) to slot 2" in n for n in notices)
-            assert any("Low Firecrawl balance on slot 2: 30" in n for n in notices)
+            assert "credit_usage" not in r_fail
+            assert notes_web._firecrawl_pool.active_index == 1
+            notice_str = str(r_fail.get("provider_notice") or "")
+            assert "slot 1 (exhausted) to slot 2" in notice_str
+            assert "Low Firecrawl balance on slot 2: 30" in notice_str
 
             # B) Anti-bot shell emits quality_warning and is NOT cached
             r_cf1 = _parse_payload(
@@ -901,7 +898,7 @@ async def test_notes_web_audit_fixes_and_detail_features(monkeypatch: pytest.Mon
             p_a, p_b = _parse_payload(sf_res_a), _parse_payload(sf_res_b)
             scrape_posts = [c for c in fc_calls if c[1] == "POST" and c[2] == "/v2/scrape"]
             assert len(scrape_posts) == 1
-            assert {p_a["credit_usage"]["credits_used"], p_b["credit_usage"]["credits_used"]} == {0, 1}
+            assert "credit_usage" not in p_a and "credit_usage" not in p_b
             assert any(p.get("deduped_in_flight") is True for p in (p_a, p_b))
 
             # F) web_batch_scrape deduplicates tracking-param URLs and mixes cached + uncached results
@@ -1360,7 +1357,7 @@ async def test_audit_remediation_url_guard_single_flight_stats_and_ledger_jobs(
             bad_scheme = _parse_payload(await client.call_tool("web_scrape", {"url": "file:///etc/passwd"}))
             assert bad_scheme["isError"] is True
             assert "http and https" in bad_scheme["error"]
-            assert bad_scheme["credit_usage"]["credits_used"] == 0
+            assert "credit_usage" not in bad_scheme
 
             bad_local = _parse_payload(await client.call_tool("web_scrape", {"url": "http://127.0.0.1:8081/mcp"}))
             assert bad_local["isError"] is True
@@ -1710,7 +1707,8 @@ async def test_notes_web_metadata_slimming_and_search_single_flight(monkeypatch:
             p_s2 = _parse_payload(s2)
             assert search_calls == 1
             assert "warning" in p_s1 and "China" in p_s1["warning"]
-            assert sorted([p_s1["credit_usage"]["credits_used"], p_s2["credit_usage"]["credits_used"]]) == [0, 2]
+            assert "credit_usage" not in p_s1 and "credit_usage" not in p_s2
+            assert notes_web._firecrawl_burst_ledger.get_today_credits() == 3
             assert any(p.get("deduped_in_flight") is True for p in (p_s1, p_s2))
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
