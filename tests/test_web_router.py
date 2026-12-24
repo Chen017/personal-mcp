@@ -1141,3 +1141,74 @@ async def test_web_scrape_find_keyword_miss_occurrence_pdf_cleanup_and_timeout(
         notes_web.set_test_transports()
         notes_web.reset_firecrawl_key_pool()
         notes_web._web_cache.clear()
+
+
+def test_parse_and_inspect_quoted_phrase_or_groups() -> None:
+    from common.web_router import (
+        inspect_keenable_search_results,
+        parse_search_query_constraints,
+        parse_search_query_phrase_groups,
+    )
+
+    # 1) Pure OR group: >=1 match passes without Firecrawl fallback; 0 matches falls back
+    q_or = '"not working" OR "blank" OR "white screen"'
+    assert parse_search_query_phrase_groups(q_or) == ([], [["not working", "blank", "white screen"]])
+    assert parse_search_query_constraints(q_or) == ([], ["not working", "blank", "white screen"])
+    assert inspect_keenable_search_results(
+        q_or,
+        [{"title": "Fix white screen bug", "url": _u("forum.example.org", "/1"), "snippet": "Steps"}],
+    ) == (None, None)
+    reason_none, warn_none = inspect_keenable_search_results(
+        q_or,
+        [{"title": "Unrelated topic", "url": _u("forum.example.org", "/2"), "snippet": "Nothing here"}],
+    )
+    assert reason_none is not None and "ignored quoted phrase" in reason_none
+    assert warn_none is None
+
+    # 2) Mixed AND + OR groups (both orderings) + nested OR after '('
+    for q_mix in ('("foo" OR "bar") "required"', '"required" ("foo" OR "bar")'):
+        assert inspect_keenable_search_results(
+            q_mix,
+            [{"title": "bar and required", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        ) == (None, None)
+        reason_missing_or, _ = inspect_keenable_search_results(
+            q_mix,
+            [{"title": "required only", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        )
+        assert reason_missing_or is not None and '("foo" OR "bar")' in reason_missing_or
+        reason_missing_and, _ = inspect_keenable_search_results(
+            q_mix,
+            [{"title": "foo only", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        )
+        assert reason_missing_and is not None and '"required"' in reason_missing_and
+
+    assert parse_search_query_phrase_groups('"a" OR ("b" OR "c")') == ([], [["a", "b", "c"]])
+
+    # 3) Negated quotes next to OR queries do not fuse groups
+    assert parse_search_query_phrase_groups('"required" -"excluded" OR "alt"') == ([], [["required"], ["alt"]])
+
+    # 4) Smart quotes and pipe operator
+    q_smart = "“alpha” | “beta” “gamma”"
+    assert parse_search_query_phrase_groups(q_smart) == ([], [["alpha", "beta"], ["gamma"]])
+    assert inspect_keenable_search_results(
+        q_smart,
+        [{"title": "alpha gamma", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+    ) == (None, None)
+
+    # 5) Long-only OR group warns only (no fallback) when another group matched
+    long_a = "first very long quoted sentence clipped in snippets"
+    long_b = "second very long quoted sentence clipped in snippets"
+    reason_long_or, warn_long_or = inspect_keenable_search_results(
+        f'"TargetOrg" ("{long_a}" OR "{long_b}")',
+        [{"title": "TargetOrg page", "url": _u("target.example.org", "/1"), "snippet": "Overview"}],
+    )
+    assert reason_long_or is None
+    assert warn_long_or is not None and long_a in warn_long_or and long_b in warn_long_or
+
+    # 6) Mixed short+long OR group triggers fallback when none match
+    reason_mixed_or, warn_mixed_or = inspect_keenable_search_results(
+        f'"TargetOrg" ("blank" OR "{long_a}")',
+        [{"title": "TargetOrg page", "url": _u("target.example.org", "/1"), "snippet": "Overview"}],
+    )
+    assert reason_mixed_or is not None and '"blank"' in reason_mixed_or
+    assert warn_mixed_or is None
