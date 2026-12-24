@@ -1004,3 +1004,140 @@ async def test_keenable_search_false_hit_detection_and_auto_fallback(monkeypatch
         notes_web.reset_firecrawl_key_pool()
         notes_web.keenable_state.reset()
         notes_web._web_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_web_scrape_find_keyword_miss_occurrence_pdf_cleanup_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEENABLE_ENABLED", "false")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-kw-test")
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    notes_web.reset_firecrawl_key_pool()
+    notes_web._web_cache.clear()
+
+    # 1) PDF placeholder cleaner preserves real Markdown images/links & tables while stripping [Image: ImageN]
+    raw_pdf_md = (
+        "Intro text.\n\n"
+        "[Image: Image1]\n\n"
+        "[Image: Image2]   [image: image3]\n\n\n"
+        "![Real Fig](https://cdn.example.org/fig.png)\n"
+        "![Image: Image4](https://cdn.example.org/keep.png)\n"
+        "[Image: Image5](https://cdn.example.org/link)\n"
+        "| Col A | Col B |\n"
+        "| --- | --- |\n"
+        "| [Image: Image6] | value |\n"
+    )
+    cleaned_pdf = notes_web._clean_firecrawl_pdf_markdown(raw_pdf_md)
+    assert "[Image: Image1]" not in cleaned_pdf
+    assert "[Image: Image2]" not in cleaned_pdf
+    assert "[image: image3]" not in cleaned_pdf
+    assert "[Image: Image6]" not in cleaned_pdf
+    assert "![Real Fig](https://cdn.example.org/fig.png)" in cleaned_pdf
+    assert "![Image: Image4](https://cdn.example.org/keep.png)" in cleaned_pdf
+    assert "[Image: Image5](https://cdn.example.org/link)" in cleaned_pdf
+    assert "|  | value |" in cleaned_pdf
+    assert "\n\n\n" not in cleaned_pdf
+    assert notes_web._clean_firecrawl_pdf_markdown("[Image: Image1]\n\n[Image: Image2]") == ""
+
+    # 2) find_keyword miss returns empty markdown (no metadata/discovered_pdf_links dump) + occurrence jumps
+    doc_md = (
+        "Intro [Guide PDF](https://docs.example.org/guide.pdf). "
+        + ("Filler text. " * 200)
+        + "First TARGET_TOKEN section alpha. "
+        + ("Middle text. " * 200)
+        + "Second TARGET_TOKEN section beta."
+    )
+
+    def fc_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["url"].endswith(".pdf"):
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"markdown": "[Image: Image1]\n\n[Image: Image2]", "metadata": {}}},
+            )
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"markdown": doc_md, "metadata": {"title": "Doc"}}},
+        )
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # Invalid occurrence < 1 rejected before HTTP
+            r_bad_occ = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 0},
+                )
+            )
+            assert r_bad_occ["isError"] is True
+
+            # Miss at offset=0: warms cache, returns empty markdown and no metadata/discovered_pdf_links
+            r_miss = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "ABSENT_TERM"},
+                )
+            )
+            assert r_miss["markdown"] == ""
+            assert r_miss["returned_chars"] == 0
+            assert r_miss["truncated"] is False
+            assert r_miss["next_offset"] is None
+            assert r_miss["keyword_search"]["matched"] is False
+            assert r_miss["keyword_search"]["total_matches"] == 0
+            assert "metadata" not in r_miss
+            assert "discovered_pdf_links" not in r_miss
+
+            # occurrence=2 jumps to second match and includes match_offsets + match_previews
+            r_occ2 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 2},
+                )
+            )
+            assert r_occ2["cached"] is True
+            assert r_occ2["keyword_search"]["matched"] is True
+            assert r_occ2["keyword_search"]["matched_occurrence"] == 2
+            assert r_occ2["keyword_search"]["total_matches"] == 2
+            assert len(r_occ2["keyword_search"]["match_offsets"]) == 2
+            assert len(r_occ2["keyword_search"]["match_previews"]) == 2
+            assert "Second TARGET_TOKEN section beta" in r_occ2["markdown"]
+
+            # occurrence > total_matches clamps to last match with note
+            r_occ9 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 9},
+                )
+            )
+            assert r_occ9["keyword_search"]["matched"] is True
+            assert r_occ9["keyword_search"]["matched_occurrence"] == 2
+            assert "exceeds" in r_occ9["keyword_search"]["note"]
+
+            # Placeholder-only PDF triggers empty PDF quality_warning after stripping
+            r_pdf = _parse_payload(
+                await client.call_tool("web_scrape", {"url": _u("docs.example.org", "/empty.pdf")})
+            )
+            assert r_pdf["markdown"] == ""
+            assert r_pdf.get("quality_warning") and "pdf_mode='ocr'" in r_pdf["quality_warning"]
+
+        # 3) Single web_scrape soft timeout guard
+        monkeypatch.setattr(notes_web, "_SCRAPE_SINGLE_BUDGET_SECONDS", 0.12)
+
+        async def slow_single(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], int | None]:
+            await asyncio.sleep(1.5)
+            return {"markdown": "too late"}, 0
+
+        monkeypatch.setattr(notes_web, "_fetch_or_scrape_single", slow_single)
+        async with Client(notes_web.mcp) as client:
+            r_timeout = _parse_payload(
+                await client.call_tool("web_scrape", {"url": _u("slow.example.org", "/big.pdf")})
+            )
+            assert r_timeout["isError"] is True
+            assert "soft time budget" in r_timeout["error"]
+            assert "pdf_mode='fast'" in r_timeout["error"]
+    finally:
+        notes_web.set_test_transports()
+        notes_web.reset_firecrawl_key_pool()
+        notes_web._web_cache.clear()

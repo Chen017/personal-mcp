@@ -153,6 +153,7 @@ _fc_quota_cache: tuple[float, dict[str, Any]] | None = None
 _FIRECRAWL_UNSUPPORTED_TTL_SECONDS = 3600.0
 _FIRECRAWL_UNSUPPORTED_MAX_ENTRIES = 512
 _BATCH_TOTAL_BUDGET_SECONDS = 48.0
+_SCRAPE_SINGLE_BUDGET_SECONDS = 48.0
 _firecrawl_unsupported_domains_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
@@ -377,6 +378,8 @@ async def _fc_single_flight(
     def _cleanup(done_task: asyncio.Task[tuple[dict[str, Any], int | None]]) -> None:
         if _in_flight_requests.get(flight_key) is done_task:
             _in_flight_requests.pop(flight_key, None)
+        if not done_task.cancelled():
+            done_task.exception()
 
     task.add_done_callback(_cleanup)
     res, slot_idx = await asyncio.shield(task)
@@ -459,6 +462,7 @@ def _slice_cached_markdown(
     offset: int = 0,
     max_chars: int | None = None,
     find_keyword: str = "",
+    occurrence: int = 1,
 ) -> dict[str, Any]:
     total = len(full_md)
     window = _clamp_single_read_chars(max_chars)
@@ -469,24 +473,80 @@ def _slice_cached_markdown(
     if keyword:
         lower_md = full_md.lower()
         lower_kw = keyword.lower()
-        total_matches = lower_md.count(lower_kw)
-        match_idx = lower_md.find(lower_kw, start)
-        if match_idx == -1:
+        all_offsets: list[int] = []
+        pos = 0
+        kw_len = len(lower_kw)
+        while True:
+            found = lower_md.find(lower_kw, pos)
+            if found == -1:
+                break
+            all_offsets.append(found)
+            pos = found + kw_len
+
+        eligible_offsets = [idx for idx in all_offsets if idx >= start]
+        total_eligible = len(eligible_offsets)
+        max_offsets = 50
+        max_previews = 15
+
+        def _build_preview(match_pos: int) -> str:
+            p_start = max(0, match_pos - 40)
+            p_end = min(total, match_pos + kw_len + 40)
+            snippet = " ".join(full_md[p_start:p_end].split())
+            prefix = "..." if p_start > 0 else ""
+            suffix = "..." if p_end < total else ""
+            return f"{match_pos}: {prefix}{snippet}{suffix}"
+
+        if total_eligible == 0:
+            earlier_count = len(all_offsets)
+            if earlier_count > 0:
+                note = (
+                    f"Keyword '{keyword}' not found at or after offset {start} "
+                    f"({earlier_count} match(es) exist earlier in document; retry with offset=0)."
+                )
+            else:
+                note = f"Keyword '{keyword}' not found in document."
             keyword_info = {
                 "keyword": keyword,
                 "matched": False,
                 "match_offset": None,
-                "total_matches": total_matches,
-                "note": f"Keyword '{keyword}' not found at or after offset {start}.",
+                "matched_occurrence": 0,
+                "total_matches": 0,
+                "match_offsets": [],
+                "match_previews": [],
+                "matches_truncated": False,
+                "note": note,
             }
-        else:
-            start = max(0, match_idx - 300)
-            keyword_info = {
-                "keyword": keyword,
-                "matched": True,
-                "match_offset": match_idx,
-                "total_matches": total_matches,
+            if earlier_count > 0:
+                keyword_info["total_matches_in_document"] = earlier_count
+            return {
+                "total_chars": total,
+                "offset": start,
+                "returned_chars": 0,
+                "next_offset": None,
+                "truncated": False,
+                "hint": f"{note} Full text is cached locally (0 extra Firecrawl credits to retry).",
+                "markdown": "",
+                "keyword_search": keyword_info,
             }
+
+        eff_occurrence = min(max(1, occurrence), total_eligible)
+        match_idx = eligible_offsets[eff_occurrence - 1]
+        start = max(0, match_idx - 300)
+        keyword_info = {
+            "keyword": keyword,
+            "matched": True,
+            "match_offset": match_idx,
+            "matched_occurrence": eff_occurrence,
+            "total_matches": total_eligible,
+            "match_offsets": eligible_offsets[:max_offsets],
+            "match_previews": [_build_preview(i) for i in eligible_offsets[:max_previews]],
+            "matches_truncated": total_eligible > max_offsets,
+        }
+        if occurrence > total_eligible:
+            keyword_info["note"] = (
+                f"Requested occurrence {occurrence} exceeds {total_eligible} match(es); "
+                f"showing occurrence {eff_occurrence} (offset {match_idx})."
+            )
 
     end = min(total, start + window)
     chunk = full_md[start:end]
@@ -1730,6 +1790,20 @@ async def web_search(
     )
 
 
+_FIRECRAWL_PDF_IMAGE_PLACEHOLDER_RE = re.compile(r"(?<!\!)\[Image:\s*Image\d+\](?!\()", re.IGNORECASE)
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+def _clean_firecrawl_pdf_markdown(markdown: str) -> str:
+    """Strip Firecrawl PDF '[Image: ImageN]' placeholder noise while preserving Markdown images and tables."""
+    if not markdown or "[image:" not in markdown.lower():
+        return markdown
+    cleaned = _FIRECRAWL_PDF_IMAGE_PLACEHOLDER_RE.sub("", markdown)
+    cleaned = re.sub(r"[ \t]+(?=\n|$)", "", cleaned)
+    cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
+
+
 async def _run_firecrawl_pdf_scrape(
     clean_url: str,
     *,
@@ -1753,7 +1827,7 @@ async def _run_firecrawl_pdf_scrape(
         return err_out, slot_idx
 
     data = res.get("data") or {}
-    full_md = data.get("markdown") or ""
+    full_md = _clean_firecrawl_pdf_markdown(data.get("markdown") or "")
     metadata = _slim_metadata(data.get("metadata"))
     quality_warning = (
         "Empty PDF content returned; try pdf_mode='ocr' for scanned PDFs." if not full_md.strip() else None
@@ -2214,8 +2288,11 @@ async def web_scrape(
         ),
     ] = None,
     find_keyword: Annotated[
-        str, Field(description="Case-insensitive keyword to jump directly to the first matching excerpt.")
+        str, Field(description="Case-insensitive keyword to jump directly to a matching excerpt.")
     ] = "",
+    occurrence: Annotated[
+        int, Field(description="1-based match index to jump to when find_keyword is provided (default 1).")
+    ] = 1,
     wait_for_ms: Annotated[
         int, Field(description="Extra milliseconds to wait for client-side JS rendering before scraping (0 = no wait).")
     ] = 0,
@@ -2246,6 +2323,16 @@ async def web_scrape(
     Keywords: scrape webpage pdf document url read article markdown js render ocr offset cache visa admissions course reddit.
     """
     started_at = time.monotonic()
+    if occurrence < 1:
+        return await _attach_credit_usage(
+            {"isError": True, "error": "occurrence must be >= 1."},
+            tool="web_scrape",
+            credits_used=0,
+            scope="none",
+            precision="exact",
+            detail="Validation error (not billed).",
+            started_at=started_at,
+        )
     clean_url, url_err = validate_http_url(url, allow_private=_firecrawl_allow_private_urls())
     if url_err:
         return await _attach_credit_usage(
@@ -2286,6 +2373,7 @@ async def web_scrape(
             offset=offset,
             max_chars=max_chars,
             find_keyword=find_keyword,
+            occurrence=occurrence,
         )
         cached_payload: dict[str, Any] = {
             "url": clean_url,
@@ -2305,7 +2393,7 @@ async def web_scrape(
         ):
             cached_payload["keenable_truncated_warning"] = True
             cached_payload["hint"] = _append_hint(str(cached_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
-        if sliced.get("offset", 0) == 0:
+        if sliced.get("offset", 0) == 0 and not find_keyword.strip():
             cached_payload["metadata"] = _slim_metadata(cached_entry.get("metadata"))
             cached_pdf_links = _extract_discovered_pdf_links(cached_entry["markdown"], page_url=clean_url)
             if cached_pdf_links:
@@ -2323,30 +2411,61 @@ async def web_scrape(
         )
 
     bypass_flight = refresh or force_firecrawl
-    if bypass_flight:
-        res, slot_idx = await _fetch_or_scrape_single(
-            clean_url,
-            only_main_content=only_main_content,
-            wait_for_ms=wait_for_ms,
-            pdf_mode=pdf_mode,
-            force_firecrawl=force_firecrawl,
-            exclude_tags=cleaned_exclude,
-            include_tags=cleaned_include,
+    try:
+        if bypass_flight:
+            res, slot_idx = await asyncio.wait_for(
+                _fetch_or_scrape_single(
+                    clean_url,
+                    only_main_content=only_main_content,
+                    wait_for_ms=wait_for_ms,
+                    pdf_mode=pdf_mode,
+                    force_firecrawl=force_firecrawl,
+                    exclude_tags=cleaned_exclude,
+                    include_tags=cleaned_include,
+                ),
+                timeout=_SCRAPE_SINGLE_BUDGET_SECONDS,
+            )
+            joined_in_flight = False
+        else:
+            flight_key = _web_cache_key("scrape", clean_url, variant)
+            res, slot_idx, joined_in_flight = await asyncio.wait_for(
+                _fc_single_flight(
+                    flight_key,
+                    lambda: _fetch_or_scrape_single(
+                        clean_url,
+                        only_main_content=only_main_content,
+                        wait_for_ms=wait_for_ms,
+                        pdf_mode=pdf_mode,
+                        force_firecrawl=force_firecrawl,
+                        exclude_tags=cleaned_exclude,
+                        include_tags=cleaned_include,
+                    ),
+                ),
+                timeout=_SCRAPE_SINGLE_BUDGET_SECONDS,
+            )
+    except TimeoutError:
+        timeout_hint = (
+            "Try pdf_mode='fast' for large or complex PDFs, or retry shortly."
+            if is_explicit_pdf
+            else "Retry shortly, or pass pdf_mode='fast' if this URL serves a large PDF."
         )
-        joined_in_flight = False
-    else:
-        flight_key = _web_cache_key("scrape", clean_url, variant)
-        res, slot_idx, joined_in_flight = await _fc_single_flight(
-            flight_key,
-            lambda: _fetch_or_scrape_single(
-                clean_url,
-                only_main_content=only_main_content,
-                wait_for_ms=wait_for_ms,
-                pdf_mode=pdf_mode,
-                force_firecrawl=force_firecrawl,
-                exclude_tags=cleaned_exclude,
-                include_tags=cleaned_include,
-            ),
+        return await _attach_credit_usage(
+            {
+                "isError": True,
+                "error": (
+                    f"web_scrape exceeded the {_SCRAPE_SINGLE_BUDGET_SECONDS:g}s soft time budget "
+                    f"for {clean_url}. {timeout_hint}"
+                ),
+                "url": clean_url,
+                "timeout_seconds": _SCRAPE_SINGLE_BUDGET_SECONDS,
+                "content_type": "pdf" if is_explicit_pdf else "webpage",
+            },
+            tool="web_scrape",
+            credits_used=0,
+            scope="none",
+            precision="unknown",
+            detail="Soft timeout reached before completion.",
+            started_at=started_at,
         )
     if not joined_in_flight:
         _record_cache_miss()
@@ -2384,7 +2503,13 @@ async def web_scrape(
             keenable_truncated_warning=is_keenable_trunc,
         )
 
-    sliced = _slice_cached_markdown(full_md, offset=offset, max_chars=max_chars, find_keyword=find_keyword)
+    sliced = _slice_cached_markdown(
+        full_md,
+        offset=offset,
+        max_chars=max_chars,
+        find_keyword=find_keyword,
+        occurrence=occurrence,
+    )
     out_payload: dict[str, Any] = {
         "url": clean_url,
         "cached": joined_in_flight,
@@ -2398,7 +2523,7 @@ async def web_scrape(
     if is_keenable_trunc:
         out_payload["keenable_truncated_warning"] = True
         out_payload["hint"] = _append_hint(str(out_payload.get("hint") or ""), _KEENABLE_TRUNCATED_HINT)
-    if sliced.get("offset", 0) == 0:
+    if sliced.get("offset", 0) == 0 and not find_keyword.strip():
         out_payload["metadata"] = metadata
         pdf_links = _extract_discovered_pdf_links(full_md, page_url=clean_url)
         if pdf_links:
