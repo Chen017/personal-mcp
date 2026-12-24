@@ -247,7 +247,16 @@ async def probe_remote_pdf(
 
 
 _SITE_CONSTRAINT_RE = re.compile(r'(?<![\w\-./])site:([^\s"\')]+)', re.IGNORECASE)
-_QUOTED_PHRASE_RE = re.compile(r'(-)?(?:"([^"]+)"|“([^”]+)”)')
+_QUERY_TOKEN_RE = re.compile(
+    r"""
+    (?P<neg_paren>-\()
+    | (?P<neg>-)?(?:"(?P<dq>[^"]*)"|“(?P<sq>[^”]*)”)
+    | (?P<or>\|\|?|\bOR\b)
+    | (?P<paren>[()])
+    | (?P<word>[^\s()"“”|]+)
+    """,
+    re.VERBOSE,
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 _LONG_QUOTE_FALLBACK_MAX_CHARS = 24
 
@@ -256,8 +265,18 @@ def _normalize_match_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip().casefold()
 
 
-def parse_search_query_constraints(query: str) -> tuple[list[str], list[str]]:
-    """Extract positive site: constraints and exact quoted phrases from a web search query."""
+def _format_phrase_group(group: list[str]) -> str:
+    if len(group) == 1:
+        return f'"{group[0]}"'
+    return "(" + " OR ".join(f'"{p}"' for p in group) + ")"
+
+
+def parse_search_query_phrase_groups(query: str) -> tuple[list[str], list[list[str]]]:
+    """Extract positive site: constraints and quoted phrase AND/OR groups from a search query.
+
+    Returns (site_constraints, quoted_phrase_groups) where the outer list is conjunctive (AND)
+    and each inner list is disjunctive (OR).
+    """
     site_constraints: list[str] = []
     seen_sites: set[str] = set()
     for match in _SITE_CONSTRAINT_RE.finditer(query):
@@ -267,17 +286,78 @@ def parse_search_query_constraints(query: str) -> tuple[list[str], list[str]]:
             seen_sites.add(norm_site)
             site_constraints.append(raw_site)
 
+    groups: list[list[str]] = []
+    pending_or = False
+    last_was_quote = False
+    neg_paren_depth = 0
+
+    for match in _QUERY_TOKEN_RE.finditer(query):
+        if match.group("neg_paren") is not None:
+            neg_paren_depth += 1
+            pending_or = False
+            last_was_quote = False
+        elif neg_paren_depth > 0:
+            if match.group("paren") == "(":
+                neg_paren_depth += 1
+            elif match.group("paren") == ")":
+                neg_paren_depth -= 1
+            pending_or = False
+            last_was_quote = False
+        elif match.group("dq") is not None or match.group("sq") is not None:
+            if match.group("neg"):
+                pending_or = False
+                last_was_quote = False
+                continue
+            raw_quote = (match.group("dq") or match.group("sq") or "").strip()
+            norm_quote = _normalize_match_text(raw_quote)
+            if not norm_quote:
+                pending_or = False
+                last_was_quote = False
+                continue
+            if pending_or and groups:
+                existing_norms = {_normalize_match_text(p) for p in groups[-1]}
+                if norm_quote not in existing_norms:
+                    groups[-1].append(raw_quote)
+            else:
+                groups.append([raw_quote])
+            pending_or = False
+            last_was_quote = True
+        elif match.group("or") is not None:
+            pending_or = last_was_quote
+            last_was_quote = False
+        elif match.group("paren") is not None:
+            if match.group("paren") == "(":
+                # Keep pending_or intact so `"a" OR ("b" OR "c")` merges; reset last_was_quote.
+                last_was_quote = False
+            else:
+                # Preserve last_was_quote so `("a" OR "b") OR "c"` merges while `("a" OR "b") "c"` does not.
+                pending_or = False
+        else:
+            pending_or = False
+            last_was_quote = False
+
+    deduped_groups: list[list[str]] = []
+    seen_groups: set[frozenset[str]] = set()
+    for grp in groups:
+        key = frozenset(_normalize_match_text(p) for p in grp)
+        if key not in seen_groups:
+            seen_groups.add(key)
+            deduped_groups.append(grp)
+
+    return site_constraints, deduped_groups
+
+
+def parse_search_query_constraints(query: str) -> tuple[list[str], list[str]]:
+    """Extract positive site: constraints and flattened exact quoted phrases from a web search query."""
+    site_constraints, phrase_groups = parse_search_query_phrase_groups(query)
     quoted_phrases: list[str] = []
     seen_quotes: set[str] = set()
-    for match in _QUOTED_PHRASE_RE.finditer(query):
-        if match.group(1):
-            continue
-        raw_quote = (match.group(2) or match.group(3) or "").strip()
-        norm_quote = _normalize_match_text(raw_quote)
-        if norm_quote and norm_quote not in seen_quotes:
-            seen_quotes.add(norm_quote)
-            quoted_phrases.append(raw_quote)
-
+    for group in phrase_groups:
+        for raw_quote in group:
+            norm_quote = _normalize_match_text(raw_quote)
+            if norm_quote and norm_quote not in seen_quotes:
+                seen_quotes.add(norm_quote)
+                quoted_phrases.append(raw_quote)
     return site_constraints, quoted_phrases
 
 
@@ -320,7 +400,7 @@ def inspect_keenable_search_results(
     if not results:
         return "Keenable search returned 0 results.", None
 
-    site_constraints, quoted_phrases = parse_search_query_constraints(query)
+    site_constraints, phrase_groups = parse_search_query_phrase_groups(query)
 
     if site_constraints:
         site_matched = sum(
@@ -336,37 +416,49 @@ def inspect_keenable_search_results(
                 None,
             )
 
-    if quoted_phrases:
+    if phrase_groups:
         haystacks = [
             _normalize_match_text(f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}")
             for item in results
             if isinstance(item, dict)
         ]
         matched_by_phrase: dict[str, bool] = {}
-        for phrase in quoted_phrases:
-            norm_phrase = _normalize_match_text(phrase)
-            matched_by_phrase[phrase] = any(norm_phrase in hay for hay in haystacks)
+        for group in phrase_groups:
+            for phrase in group:
+                norm_phrase = _normalize_match_text(phrase)
+                if norm_phrase not in matched_by_phrase:
+                    matched_by_phrase[norm_phrase] = any(norm_phrase in hay for hay in haystacks)
 
         if not any(matched_by_phrase.values()):
-            quotes_label = ", ".join(f'"{p}"' for p in quoted_phrases)
+            flat_quotes: list[str] = []
+            seen_flat: set[str] = set()
+            for group in phrase_groups:
+                for p in group:
+                    np = _normalize_match_text(p)
+                    if np not in seen_flat:
+                        seen_flat.add(np)
+                        flat_quotes.append(p)
+            quotes_label = ", ".join(f'"{p}"' for p in flat_quotes)
             return (
                 f"Keenable search ignored quoted phrase constraint ({quotes_label}); 0/{len(results)} results matched.",
                 None,
             )
 
-        missing_short = [
-            p for p in quoted_phrases if not matched_by_phrase[p] and len(p) <= _LONG_QUOTE_FALLBACK_MAX_CHARS
+        missing_groups = [
+            group for group in phrase_groups if not any(matched_by_phrase[_normalize_match_text(p)] for p in group)
         ]
-        if missing_short:
-            missing_label = ", ".join(f'"{p}"' for p in missing_short)
+        missing_short_groups = [
+            group for group in missing_groups if any(len(p) <= _LONG_QUOTE_FALLBACK_MAX_CHARS for p in group)
+        ]
+        if missing_short_groups:
+            missing_label = ", ".join(_format_phrase_group(g) for g in missing_short_groups)
             return (
                 f"Keenable search missed required quoted phrase ({missing_label}); 0/{len(results)} results matched.",
                 None,
             )
 
-        missing_long = [p for p in quoted_phrases if not matched_by_phrase[p]]
-        if missing_long:
-            missing_label = ", ".join(f'"{p}"' for p in missing_long)
+        if missing_groups:
+            missing_label = ", ".join(_format_phrase_group(g) for g in missing_groups)
             return (
                 None,
                 f"Keenable snippets did not visibly include long quoted phrase ({missing_label}); "

@@ -1004,3 +1004,217 @@ async def test_keenable_search_false_hit_detection_and_auto_fallback(monkeypatch
         notes_web.reset_firecrawl_key_pool()
         notes_web.keenable_state.reset()
         notes_web._web_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_web_scrape_find_keyword_miss_occurrence_pdf_cleanup_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KEENABLE_ENABLED", "false")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-kw-test")
+    monkeypatch.delenv("FIRECRAWL_API_KEYS", raising=False)
+    notes_web.reset_firecrawl_key_pool()
+    notes_web._web_cache.clear()
+
+    # 1) PDF placeholder cleaner preserves real Markdown images/links & tables while stripping [Image: ImageN]
+    raw_pdf_md = (
+        "Intro text.\n\n"
+        "[Image: Image1]\n\n"
+        "[Image: Image2]   [image: image3]\n\n\n"
+        "![Real Fig](https://cdn.example.org/fig.png)\n"
+        "![Image: Image4](https://cdn.example.org/keep.png)\n"
+        "[Image: Image5](https://cdn.example.org/link)\n"
+        "| Col A | Col B |\n"
+        "| --- | --- |\n"
+        "| [Image: Image6] | value |\n"
+    )
+    cleaned_pdf = notes_web._clean_firecrawl_pdf_markdown(raw_pdf_md)
+    assert "[Image: Image1]" not in cleaned_pdf
+    assert "[Image: Image2]" not in cleaned_pdf
+    assert "[image: image3]" not in cleaned_pdf
+    assert "[Image: Image6]" not in cleaned_pdf
+    assert "![Real Fig](https://cdn.example.org/fig.png)" in cleaned_pdf
+    assert "![Image: Image4](https://cdn.example.org/keep.png)" in cleaned_pdf
+    assert "[Image: Image5](https://cdn.example.org/link)" in cleaned_pdf
+    assert "|  | value |" in cleaned_pdf
+    assert "\n\n\n" not in cleaned_pdf
+    assert notes_web._clean_firecrawl_pdf_markdown("[Image: Image1]\n\n[Image: Image2]") == ""
+
+    # 2) find_keyword miss returns empty markdown (no metadata/discovered_pdf_links dump) + occurrence jumps
+    doc_md = (
+        "Intro [Guide PDF](https://docs.example.org/guide.pdf). "
+        + ("Filler text. " * 200)
+        + "First TARGET_TOKEN section alpha. "
+        + ("Middle text. " * 200)
+        + "Second TARGET_TOKEN section beta."
+    )
+
+    def fc_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["url"].endswith(".pdf"):
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"markdown": "[Image: Image1]\n\n[Image: Image2]", "metadata": {}}},
+            )
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"markdown": doc_md, "metadata": {"title": "Doc"}}},
+        )
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(fc_handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # Invalid occurrence < 1 rejected before HTTP
+            r_bad_occ = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 0},
+                )
+            )
+            assert r_bad_occ["isError"] is True
+
+            # Miss at offset=0: warms cache, returns empty markdown and no metadata/discovered_pdf_links
+            r_miss = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "ABSENT_TERM"},
+                )
+            )
+            assert r_miss["markdown"] == ""
+            assert r_miss["returned_chars"] == 0
+            assert r_miss["truncated"] is False
+            assert r_miss["next_offset"] is None
+            assert r_miss["keyword_search"]["matched"] is False
+            assert r_miss["keyword_search"]["total_matches"] == 0
+            assert "metadata" not in r_miss
+            assert "discovered_pdf_links" not in r_miss
+
+            # occurrence=2 jumps to second match and includes match_offsets + match_previews
+            r_occ2 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 2},
+                )
+            )
+            assert r_occ2["cached"] is True
+            assert r_occ2["keyword_search"]["matched"] is True
+            assert r_occ2["keyword_search"]["matched_occurrence"] == 2
+            assert r_occ2["keyword_search"]["total_matches"] == 2
+            assert len(r_occ2["keyword_search"]["match_offsets"]) == 2
+            assert len(r_occ2["keyword_search"]["match_previews"]) == 2
+            assert "Second TARGET_TOKEN section beta" in r_occ2["markdown"]
+
+            # occurrence > total_matches clamps to last match with note
+            r_occ9 = _parse_payload(
+                await client.call_tool(
+                    "web_scrape",
+                    {"url": _u("docs.example.org", "/page"), "find_keyword": "TARGET_TOKEN", "occurrence": 9},
+                )
+            )
+            assert r_occ9["keyword_search"]["matched"] is True
+            assert r_occ9["keyword_search"]["matched_occurrence"] == 2
+            assert "exceeds" in r_occ9["keyword_search"]["note"]
+
+            # Placeholder-only PDF triggers empty PDF quality_warning after stripping
+            r_pdf = _parse_payload(await client.call_tool("web_scrape", {"url": _u("docs.example.org", "/empty.pdf")}))
+            assert r_pdf["markdown"] == ""
+            assert r_pdf.get("quality_warning") and "pdf_mode='ocr'" in r_pdf["quality_warning"]
+
+        # 3) Single web_scrape soft timeout guard
+        monkeypatch.setattr(notes_web, "_SCRAPE_SINGLE_BUDGET_SECONDS", 0.12)
+
+        async def slow_single(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], int | None]:
+            await asyncio.sleep(1.5)
+            return {"markdown": "too late"}, 0
+
+        monkeypatch.setattr(notes_web, "_fetch_or_scrape_single", slow_single)
+        async with Client(notes_web.mcp) as client:
+            r_timeout = _parse_payload(
+                await client.call_tool("web_scrape", {"url": _u("slow.example.org", "/big.pdf")})
+            )
+            assert r_timeout["isError"] is True
+            assert "soft time budget" in r_timeout["error"]
+            assert "pdf_mode='fast'" in r_timeout["error"]
+    finally:
+        notes_web.set_test_transports()
+        notes_web.reset_firecrawl_key_pool()
+        notes_web._web_cache.clear()
+
+
+def test_parse_and_inspect_quoted_phrase_or_groups() -> None:
+    from common.web_router import (
+        inspect_keenable_search_results,
+        parse_search_query_constraints,
+        parse_search_query_phrase_groups,
+    )
+
+    # 1) Pure OR group: >=1 match passes without Firecrawl fallback; 0 matches falls back
+    q_or = '"not working" OR "blank" OR "white screen"'
+    assert parse_search_query_phrase_groups(q_or) == ([], [["not working", "blank", "white screen"]])
+    assert parse_search_query_constraints(q_or) == ([], ["not working", "blank", "white screen"])
+    assert inspect_keenable_search_results(
+        q_or,
+        [{"title": "Fix white screen bug", "url": _u("forum.example.org", "/1"), "snippet": "Steps"}],
+    ) == (None, None)
+    reason_none, warn_none = inspect_keenable_search_results(
+        q_or,
+        [{"title": "Unrelated topic", "url": _u("forum.example.org", "/2"), "snippet": "Nothing here"}],
+    )
+    assert reason_none is not None and "ignored quoted phrase" in reason_none
+    assert warn_none is None
+
+    # 2) Mixed AND + OR groups (both orderings) + nested OR after '('
+    for q_mix in ('("foo" OR "bar") "required"', '"required" ("foo" OR "bar")'):
+        assert inspect_keenable_search_results(
+            q_mix,
+            [{"title": "bar and required", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        ) == (None, None)
+        reason_missing_or, _ = inspect_keenable_search_results(
+            q_mix,
+            [{"title": "required only", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        )
+        assert reason_missing_or is not None and '("foo" OR "bar")' in reason_missing_or
+        reason_missing_and, _ = inspect_keenable_search_results(
+            q_mix,
+            [{"title": "foo only", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+        )
+        assert reason_missing_and is not None and '"required"' in reason_missing_and
+
+    assert parse_search_query_phrase_groups('"a" OR ("b" OR "c")') == ([], [["a", "b", "c"]])
+
+    # 3) Negated quotes next to OR queries do not fuse groups
+    assert parse_search_query_phrase_groups('"required" -"excluded" OR "alt"') == ([], [["required"], ["alt"]])
+
+    # 4) Smart quotes and pipe operator
+    q_smart = "“alpha” | “beta” “gamma”"
+    assert parse_search_query_phrase_groups(q_smart) == ([], [["alpha", "beta"], ["gamma"]])
+    assert inspect_keenable_search_results(
+        q_smart,
+        [{"title": "alpha gamma", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+    ) == (None, None)
+
+    # 5) Long-only OR group warns only (no fallback) when another group matched
+    long_a = "first very long quoted sentence clipped in snippets"
+    long_b = "second very long quoted sentence clipped in snippets"
+    reason_long_or, warn_long_or = inspect_keenable_search_results(
+        f'"TargetOrg" ("{long_a}" OR "{long_b}")',
+        [{"title": "TargetOrg page", "url": _u("target.example.org", "/1"), "snippet": "Overview"}],
+    )
+    assert reason_long_or is None
+    assert warn_long_or is not None and long_a in warn_long_or and long_b in warn_long_or
+
+    # 6) Mixed short+long OR group triggers fallback when none match
+    reason_mixed_or, warn_mixed_or = inspect_keenable_search_results(
+        f'"TargetOrg" ("blank" OR "{long_a}")',
+        [{"title": "TargetOrg page", "url": _u("target.example.org", "/1"), "snippet": "Overview"}],
+    )
+    assert reason_mixed_or is not None and '"blank"' in reason_mixed_or
+    assert warn_mixed_or is None
+
+    # 7) Empty quotes do not desync pairing, and negated parenthesized groups are ignored
+    assert parse_search_query_phrase_groups('"a" OR "" OR "b"') == ([], [["a"], ["b"]])
+    assert parse_search_query_phrase_groups('"alpha" -("beta" OR "gamma")') == ([], [["alpha"]])
+    assert inspect_keenable_search_results(
+        '"alpha" -("beta" OR "gamma")',
+        [{"title": "only alpha", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+    ) == (None, None)
