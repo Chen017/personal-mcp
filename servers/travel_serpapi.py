@@ -879,15 +879,18 @@ def _slim_price_insights(raw: Any) -> dict[str, Any] | None:
             out[key] = raw[key]
     raw_hist = raw.get("price_history")
     if isinstance(raw_hist, list) and raw_hist:
-        prices = [
-            entry[1]
+        pairs = [
+            (entry[0], entry[1])
             for entry in raw_hist
             if isinstance(entry, (list, tuple))
             and len(entry) >= 2
             and isinstance(entry[1], (int, float))
             and not isinstance(entry[1], bool)
         ]
-        if prices:
+        if pairs:
+            if all(isinstance(ts, (int, float)) and not isinstance(ts, bool) for ts, _ in pairs):
+                pairs.sort(key=lambda item: float(item[0]))
+            prices = [p for _, p in pairs]
             out["price_history_summary"] = {
                 "history_days": len(prices),
                 "history_min": min(prices),
@@ -1629,6 +1632,11 @@ async def flights_get_booking_options(
     if out_err or out_d is None:
         return {"isError": True, "error": out_err or "Invalid outbound_date."}
 
+    if has_ret_sel and not raw_ret:
+        return {
+            "isError": True,
+            "error": "return_selected_flights requires a valid 'date' on the first return leg (or an explicit return_date).",
+        }
     if has_sel and raw_ret and not has_ret_sel:
         return {
             "isError": True,
@@ -2269,10 +2277,10 @@ async def flights_price_calendar(
             if not isinstance(item, dict):
                 continue
             price_val = item.get("price")
-            has_num_price = isinstance(price_val, (int, float)) and not isinstance(price_val, bool)
+            is_num_price = isinstance(price_val, (int, float)) and not isinstance(price_val, bool)
             entry: dict[str, Any] = {
                 "outbound_date": str(item.get("outbound_date") or ""),
-                "price": price_val if has_num_price else None,
+                "price": price_val if is_num_price else None,
             }
             ret_date = item.get("return_date")
             if isinstance(ret_date, str) and ret_date.strip():
@@ -2280,7 +2288,7 @@ async def flights_price_calendar(
             if item.get("low_price") is True:
                 entry["low_price"] = True
             entries.append(entry)
-            if has_num_price:
+            if isinstance(price_val, (int, float)) and not isinstance(price_val, bool):
                 priced_entries.append((float(price_val), entry))
 
     priced_entries.sort(

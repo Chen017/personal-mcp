@@ -1796,7 +1796,7 @@ _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 def _clean_firecrawl_pdf_markdown(markdown: str) -> str:
     """Strip Firecrawl PDF '[Image: ImageN]' placeholder noise while preserving Markdown images and tables."""
-    if not markdown or "[image:" not in markdown.lower():
+    if not markdown or not _FIRECRAWL_PDF_IMAGE_PLACEHOLDER_RE.search(markdown):
         return markdown
     cleaned = _FIRECRAWL_PDF_IMAGE_PLACEHOLDER_RE.sub("", markdown)
     cleaned = re.sub(r"[ \t]+(?=\n|$)", "", cleaned)
@@ -2411,6 +2411,7 @@ async def web_scrape(
         )
 
     bypass_flight = refresh or force_firecrawl
+    flight_key = _web_cache_key("scrape", clean_url, variant)
     try:
         if bypass_flight:
             res, slot_idx = await asyncio.wait_for(
@@ -2427,7 +2428,6 @@ async def web_scrape(
             )
             joined_in_flight = False
         else:
-            flight_key = _web_cache_key("scrape", clean_url, variant)
             res, slot_idx, joined_in_flight = await asyncio.wait_for(
                 _fc_single_flight(
                     flight_key,
@@ -2444,6 +2444,8 @@ async def web_scrape(
                 timeout=_SCRAPE_SINGLE_BUDGET_SECONDS,
             )
     except TimeoutError:
+        if not bypass_flight:
+            _in_flight_requests.pop(flight_key, None)
         timeout_hint = (
             "Try pdf_mode='fast' for large or complex PDFs, or retry shortly."
             if is_explicit_pdf

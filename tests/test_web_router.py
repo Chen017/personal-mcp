@@ -1210,3 +1210,11 @@ def test_parse_and_inspect_quoted_phrase_or_groups() -> None:
     )
     assert reason_mixed_or is not None and '"blank"' in reason_mixed_or
     assert warn_mixed_or is None
+
+    # 7) Empty quotes do not desync pairing, and negated parenthesized groups are ignored
+    assert parse_search_query_phrase_groups('"a" OR "" OR "b"') == ([], [["a"], ["b"]])
+    assert parse_search_query_phrase_groups('"alpha" -("beta" OR "gamma")') == ([], [["alpha"]])
+    assert inspect_keenable_search_results(
+        '"alpha" -("beta" OR "gamma")',
+        [{"title": "only alpha", "url": _u("docs.example.org", "/1"), "snippet": ""}],
+    ) == (None, None)

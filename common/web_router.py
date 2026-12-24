@@ -249,7 +249,8 @@ async def probe_remote_pdf(
 _SITE_CONSTRAINT_RE = re.compile(r'(?<![\w\-./])site:([^\s"\')]+)', re.IGNORECASE)
 _QUERY_TOKEN_RE = re.compile(
     r"""
-    (?P<neg>-)?(?:"(?P<dq>[^"]+)"|“(?P<sq>[^”]+)”)
+    (?P<neg_paren>-\()
+    | (?P<neg>-)?(?:"(?P<dq>[^"]*)"|“(?P<sq>[^”]*)”)
     | (?P<or>\|\|?|\bOR\b)
     | (?P<paren>[()])
     | (?P<word>[^\s()"“”|]+)
@@ -288,9 +289,21 @@ def parse_search_query_phrase_groups(query: str) -> tuple[list[str], list[list[s
     groups: list[list[str]] = []
     pending_or = False
     last_was_quote = False
+    neg_paren_depth = 0
 
     for match in _QUERY_TOKEN_RE.finditer(query):
-        if match.group("dq") is not None or match.group("sq") is not None:
+        if match.group("neg_paren") is not None:
+            neg_paren_depth += 1
+            pending_or = False
+            last_was_quote = False
+        elif neg_paren_depth > 0:
+            if match.group("paren") == "(":
+                neg_paren_depth += 1
+            elif match.group("paren") == ")":
+                neg_paren_depth -= 1
+            pending_or = False
+            last_was_quote = False
+        elif match.group("dq") is not None or match.group("sq") is not None:
             if match.group("neg"):
                 pending_or = False
                 last_was_quote = False
@@ -324,9 +337,9 @@ def parse_search_query_phrase_groups(query: str) -> tuple[list[str], list[list[s
             last_was_quote = False
 
     deduped_groups: list[list[str]] = []
-    seen_groups: set[tuple[str, ...]] = set()
+    seen_groups: set[frozenset[str]] = set()
     for grp in groups:
-        key = tuple(_normalize_match_text(p) for p in grp)
+        key = frozenset(_normalize_match_text(p) for p in grp)
         if key not in seen_groups:
             seen_groups.add(key)
             deduped_groups.append(grp)

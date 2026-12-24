@@ -1931,13 +1931,13 @@ async def test_selected_flights_normalization_token_strip_and_md_pagination() ->
 async def test_flights_price_calendar_round_trip_selected_flights_and_price_history_summary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1) _slim_price_insights emits compact price_history_summary without raw price_history
+    # 1) _slim_price_insights emits compact price_history_summary without raw price_history (handles unsorted timestamps)
     slim = travel_serpapi._slim_price_insights(
         {
             "lowest_price": 4980,
             "price_level": "typical",
             "typical_price_range": [4500, 6200],
-            "price_history": [[1700000000, 5200], [1700086400, 4980], [1700172800, 5100]],
+            "price_history": [[1700172800, 5100], [1700000000, 5200], [1700086400, 4980]],
         }
     )
     assert slim is not None
