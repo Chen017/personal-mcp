@@ -2130,7 +2130,9 @@ async def flights_price_calendar(
     ] = None,
     date_range_end: Annotated[
         str | None,
-        Field(description="Optional range end date in YYYY-MM-DD format (>= date_range_start; defaults to end of next month)."),
+        Field(
+            description="Optional range end date in YYYY-MM-DD format (>= date_range_start; defaults to end of next month)."
+        ),
     ] = None,
     trip_type: Annotated[
         Literal["round_trip", "one_way"],

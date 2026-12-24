@@ -1116,9 +1116,7 @@ async def test_web_scrape_find_keyword_miss_occurrence_pdf_cleanup_and_timeout(
             assert "exceeds" in r_occ9["keyword_search"]["note"]
 
             # Placeholder-only PDF triggers empty PDF quality_warning after stripping
-            r_pdf = _parse_payload(
-                await client.call_tool("web_scrape", {"url": _u("docs.example.org", "/empty.pdf")})
-            )
+            r_pdf = _parse_payload(await client.call_tool("web_scrape", {"url": _u("docs.example.org", "/empty.pdf")}))
             assert r_pdf["markdown"] == ""
             assert r_pdf.get("quality_warning") and "pdf_mode='ocr'" in r_pdf["quality_warning"]
 

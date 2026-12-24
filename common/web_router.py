@@ -432,14 +432,10 @@ def inspect_keenable_search_results(
             )
 
         missing_groups = [
-            group
-            for group in phrase_groups
-            if not any(matched_by_phrase[_normalize_match_text(p)] for p in group)
+            group for group in phrase_groups if not any(matched_by_phrase[_normalize_match_text(p)] for p in group)
         ]
         missing_short_groups = [
-            group
-            for group in missing_groups
-            if any(len(p) <= _LONG_QUOTE_FALLBACK_MAX_CHARS for p in group)
+            group for group in missing_groups if any(len(p) <= _LONG_QUOTE_FALLBACK_MAX_CHARS for p in group)
         ]
         if missing_short_groups:
             missing_label = ", ".join(_format_phrase_group(g) for g in missing_short_groups)
