@@ -1925,3 +1925,257 @@ async def test_selected_flights_normalization_token_strip_and_md_pagination() ->
             )
         )
         assert "serpapi_pagination" not in res_json["data"]
+
+
+@pytest.mark.asyncio
+async def test_flights_price_calendar_round_trip_selected_flights_and_price_history_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) _slim_price_insights emits compact price_history_summary without raw price_history
+    slim = travel_serpapi._slim_price_insights(
+        {
+            "lowest_price": 4980,
+            "price_level": "typical",
+            "typical_price_range": [4500, 6200],
+            "price_history": [[1700000000, 5200], [1700086400, 4980], [1700172800, 5100]],
+        }
+    )
+    assert slim is not None
+    assert "price_history" not in slim
+    assert slim["price_history_summary"] == {
+        "history_days": 3,
+        "history_min": 4980,
+        "history_max": 5200,
+        "first_vs_latest": -100,
+    }
+
+    # 2) TRAVEL_TOKEN_TTL_SECONDS env var overrides token TTL
+    monkeypatch.setenv("TRAVEL_TOKEN_TTL_SECONDS", "7200")
+    assert travel_serpapi._token_ttl_seconds() == 7200
+
+    captured_queries: list[dict[str, str]] = []
+
+    class _MockCalAndRtTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+            captured_queries.append(qs)
+            eng = qs.get("engine")
+            if eng == "google_flights_calendar":
+                if qs.get("departure_id") == "ZZZ":
+                    return httpx.Response(200, json={"error": "Google Flights hasn't returned any results."})
+                if qs.get("fixed_outbound_date") == "true":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "prices": [
+                                {"outbound_date": "2027-02-15", "return_date": "2027-06-22", "price": 6100},
+                                {
+                                    "outbound_date": "2027-02-15",
+                                    "return_date": "2027-06-20",
+                                    "price": 5400,
+                                    "low_price": True,
+                                },
+                                {"outbound_date": "2027-02-15", "return_date": "2027-06-21", "price": 5400},
+                            ]
+                        },
+                    )
+                if qs.get("type") == "2":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "prices": [
+                                {"outbound_date": "2027-02-15", "price": 3200, "low_price": True},
+                                {"outbound_date": "2027-02-16", "price": 3500},
+                            ]
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {"outbound_date": "2027-02-15", "return_date": "2027-02-22", "price": 5800},
+                            {
+                                "outbound_date": "2027-02-16",
+                                "return_date": "2027-02-23",
+                                "price": 4900,
+                                "low_price": True,
+                            },
+                            {"outbound_date": "2027-02-17", "return_date": "2027-02-24", "price": None},
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "selected_flights": [],
+                    "booking_options": [
+                        {
+                            "together": {
+                                "book_with": "Aegean",
+                                "airline": True,
+                                "option_title": "Flex",
+                                "price": 9700,
+                            }
+                        }
+                    ],
+                },
+            )
+
+    travel_serpapi.set_test_transport(_MockCalAndRtTransport())
+    async with Client(travel_serpapi.mcp) as client:
+        # 3) flights_price_calendar round-trip via BM25 call_tool
+        cal_rt = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "flights_price_calendar",
+                    "arguments": {
+                        "origin": "pvg",
+                        "destination": "tlv",
+                        "date_range_start": "2027-02-15",
+                        "date_range_end": "2027-02-28",
+                        "round_trip_days": 7,
+                        "currency": "CNY",
+                        "gl": "cn",
+                    },
+                },
+            )
+        )
+        assert cal_rt["summary"]["total_days"] == 3
+        assert cal_rt["summary"]["priced_days"] == 2
+        assert cal_rt["summary"]["min_price"] == 4900.0
+        assert cal_rt["summary"]["max_price"] == 5800.0
+        assert cal_rt["summary"]["cheapest_5_dates"][0]["outbound_date"] == "2027-02-16"
+        assert cal_rt["summary"]["cheapest_5_dates"][0]["low_price"] is True
+        assert captured_queries[0]["engine"] == "google_flights_calendar"
+        assert captured_queries[0]["departure_id"] == "PVG"
+        assert captured_queries[0]["arrival_id"] == "TLV"
+        assert captured_queries[0]["round_trip_days"] == "7"
+
+        # 4) flights_price_calendar fixed_outbound_date=True tie-breaks by return_date
+        cal_fix = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "flights_price_calendar",
+                    "arguments": {
+                        "origin": "PVG",
+                        "destination": "TLV",
+                        "date_range_start": "2027-02-15",
+                        "date_range_end": "2027-06-25",
+                        "fixed_outbound_date": True,
+                    },
+                },
+            )
+        )
+        assert cal_fix["summary"]["cheapest_5_dates"][0]["return_date"] == "2027-06-20"
+        assert cal_fix["summary"]["cheapest_5_dates"][1]["return_date"] == "2027-06-21"
+
+        # 5) flights_price_calendar one_way + validation errors + no_results
+        cal_ow = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "flights_price_calendar",
+                    "arguments": {"origin": "PVG", "destination": "TLV", "trip_type": "one_way"},
+                },
+            )
+        )
+        assert cal_ow["summary"]["min_price"] == 3200.0
+        assert "return_date" not in cal_ow["prices"][0]
+
+        cal_bad_combo = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "flights_price_calendar",
+                    "arguments": {
+                        "origin": "PVG",
+                        "destination": "TLV",
+                        "round_trip_days": 7,
+                        "fixed_outbound_date": True,
+                    },
+                },
+            )
+        )
+        assert cal_bad_combo["isError"] is True
+
+        cal_bad_ow = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {
+                    "name": "flights_price_calendar",
+                    "arguments": {
+                        "origin": "PVG",
+                        "destination": "TLV",
+                        "trip_type": "one_way",
+                        "round_trip_days": 7,
+                    },
+                },
+            )
+        )
+        assert cal_bad_ow["isError"] is True
+
+        cal_empty = _parse_payload(
+            await client.call_tool(
+                "call_tool",
+                {"name": "flights_price_calendar", "arguments": {"origin": "ZZZ", "destination": "TLV"}},
+            )
+        )
+        assert cal_empty["no_results"] is True
+        assert cal_empty["summary"]["total_days"] == 0
+
+        # 6) Round-trip flights_get_booking_options with selected_flights + return_selected_flights
+        rt_book = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "selected_flights": [
+                        {"departure_id": "PVG", "arrival_id": "ATH", "date": "2027-02-15", "flight_number": "ho 1657"},
+                        {"departure_id": "ATH", "arrival_id": "TLV", "date": "2027-02-16", "flight_number": "a3 926"},
+                    ],
+                    "return_selected_flights": [
+                        {"departure_id": "TLV", "arrival_id": "ATH", "date": "2027-06-20", "flight_number": "a3 927"},
+                        {"departure_id": "ATH", "arrival_id": "PVG", "date": "2027-06-20", "flight_number": "ho 1658"},
+                    ],
+                },
+            )
+        )
+        assert "isError" not in rt_book
+        q_rt = captured_queries[-1]
+        assert q_rt["departure_id"] == "PVG"
+        assert q_rt["arrival_id"] == "TLV"
+        assert q_rt["outbound_date"] == "2027-02-15"
+        assert q_rt["return_date"] == "2027-06-20"
+        assert q_rt["type"] == "1"
+        sel_json = json.loads(q_rt["selected_flights_json"])
+        assert len(sel_json["outbound"]) == 2
+        assert len(sel_json["return"]) == 2
+        assert sel_json["outbound"][0]["flight_number"] == "HO1657"
+        assert sel_json["return"][0]["flight_number"] == "A3927"
+
+        # 7) Validation errors for return_selected_flights
+        bad_ret_only = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "return_selected_flights": [
+                        {"departure_id": "TLV", "arrival_id": "PVG", "date": "2027-06-20", "flight_number": "LY75"}
+                    ]
+                },
+            )
+        )
+        assert bad_ret_only["isError"] is True
+
+        bad_ret_date_no_legs = _parse_payload(
+            await client.call_tool(
+                "flights_get_booking_options",
+                {
+                    "selected_flights": [
+                        {"departure_id": "PVG", "arrival_id": "TLV", "date": "2027-02-15", "flight_number": "LY76"}
+                    ],
+                    "return_date": "2027-06-20",
+                },
+            )
+        )
+        assert bad_ret_date_no_legs["isError"] is True

@@ -229,6 +229,7 @@ async def test_bm25_english_recall_top3() -> None:
             )
 
     server3_queries = [
+        ("flight airfare price calendar cheapest dates to fly", {"flights_price_calendar"}),
         ("hotel price calendar cheapest dates daily rates", {"hotels_price_calendar"}),
         ("hotel guest reviews feedback comments ratings", {"hotels_get_reviews"}),
         ("serpapi raw search generic engine google maps", {"serpapi_raw_search"}),

@@ -201,6 +201,13 @@ def _cache_max_entries() -> int:
         return 64
 
 
+def _token_ttl_seconds() -> int:
+    try:
+        return max(60, int(os.getenv("TRAVEL_TOKEN_TTL_SECONDS", "14400")))
+    except ValueError:
+        return 14400
+
+
 def _resolve_currency(currency: str | None) -> str:
     cleaned = (currency or "").strip().upper()
     return cleaned or _default_currency()
@@ -226,6 +233,7 @@ Key notes:
 - Cross-city multi-airport queries (e.g. `CAN,SZX,HKG`) may crowd out pricier hubs and return `price_insights: null`; same-city codes (`PVG,SHA`) preserve `price_insights`.
 
 Hidden tools (pass ENGLISH keywords to `search_tools`, then `call_tool`):
+- Flights: flexible date-range airfare price calendar (`flights_price_calendar`).
 - Hotels: flexible daily price calendar (`hotels_price_calendar`), paginated guest reviews (`hotels_get_reviews`).
 - Specialized SerpApi engines: `google_scholar` / `google_scholar_author` / `google_scholar_cite`, `google_travel_explore`, `google_maps`, `google_events` (`serpapi_raw_search`; pass `json_restrictor` in `params` to slim payloads).
 - Quota & cache diagnostics: `serpapi_check_account`.
@@ -321,10 +329,13 @@ class _TravelLRUCache:
 class _TokenContextStore:
     """In-memory LRU + TTL registry mapping compact handles (bt_.../dt_...) to raw SerpApi tokens + query context."""
 
-    def __init__(self, max_entries: int = 512, ttl_seconds: int = 3600) -> None:
+    def __init__(self, max_entries: int = 512, ttl_seconds: int | None = None) -> None:
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
         self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _effective_ttl(self) -> int:
+        return self._ttl_seconds if self._ttl_seconds is not None else _token_ttl_seconds()
 
     def clear(self) -> None:
         self._entries.clear()
@@ -341,7 +352,7 @@ class _TokenContextStore:
             f"{prefix}:{raw_token}:{context.get('departure_id', '')}:{context.get('arrival_id', '')}:{context.get('outbound_date', '')}:{context.get('return_date', '')}:{context.get('currency', '')}:{context.get('gl', '')}:{context.get('hl', '')}".encode()
         ).hexdigest()[:8]
         handle = f"{prefix}_{digest}"
-        self._entries[handle] = (now + self._ttl_seconds, {"token": raw_token, **context})
+        self._entries[handle] = (now + self._effective_ttl(), {"token": raw_token, **context})
         self._entries.move_to_end(handle)
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
@@ -866,6 +877,23 @@ def _slim_price_insights(raw: Any) -> dict[str, Any] | None:
     for key in ("lowest_price", "price_level", "typical_price_range"):
         if key in raw:
             out[key] = raw[key]
+    raw_hist = raw.get("price_history")
+    if isinstance(raw_hist, list) and raw_hist:
+        prices = [
+            entry[1]
+            for entry in raw_hist
+            if isinstance(entry, (list, tuple))
+            and len(entry) >= 2
+            and isinstance(entry[1], (int, float))
+            and not isinstance(entry[1], bool)
+        ]
+        if prices:
+            out["price_history_summary"] = {
+                "history_days": len(prices),
+                "history_min": min(prices),
+                "history_max": max(prices),
+                "first_vs_latest": prices[-1] - prices[0],
+            }
     return out or None
 
 
@@ -1486,7 +1514,13 @@ async def flights_get_booking_options(
     selected_flights: Annotated[
         list[dict[str, Any]] | None,
         Field(
-            description="Alternative to booking_token: list of flight leg dicts with keys {'departure_id': 'HKG', 'arrival_id': 'TLV', 'date': '2027-02-15', 'flight_number': 'LY76'} (spaces in flight_number are auto-stripped). Mutually exclusive with booking_token."
+            description="Alternative to booking_token: list of outbound flight leg dicts with keys {'departure_id': 'HKG', 'arrival_id': 'TLV', 'date': '2027-02-15', 'flight_number': 'LY76'} (spaces in flight_number are auto-stripped). Mutually exclusive with booking_token."
+        ),
+    ] = None,
+    return_selected_flights: Annotated[
+        list[dict[str, Any]] | None,
+        Field(
+            description="Optional list of return flight leg dicts for round-trip selected_flights lookups (same leg schema as selected_flights; requires selected_flights and is mutually exclusive with booking_token)."
         ),
     ] = None,
     origin: Annotated[
@@ -1531,12 +1565,18 @@ async def flights_get_booking_options(
     ] = None,
     deep_search: Annotated[bool, Field(description="Set true for deeper Google Flights booking results.")] = False,
 ) -> dict[str, Any]:
-    """Compare live airline & OTA booking options, fare classes, checked/carry-on baggage fees, and refund/change rules for a chosen flight itinerary using booking_token (bt_...) OR selected_flights, with independent gl (e.g. hk/us/il/cn) and currency switching.
+    """Compare live airline & OTA booking options, fare classes, checked/carry-on baggage fees, and refund/change rules (when provided by Google Flights) for a chosen flight itinerary using booking_token (bt_...) OR selected_flights (+ optional return_selected_flights for round trips), with independent gl (e.g. hk/us/il/cn) and currency switching.
     Keywords: flight booking options airline direct ota fare prices baggage rules cross region gl currency.
     """
     tok = (booking_token or "").strip()
     has_tok = bool(tok)
     has_sel = bool(selected_flights)
+    has_ret_sel = bool(return_selected_flights)
+    if has_ret_sel and not has_sel:
+        return {
+            "isError": True,
+            "error": "return_selected_flights requires selected_flights (and cannot be used with booking_token).",
+        }
     if has_tok == has_sel:
         return {
             "isError": True,
@@ -1566,6 +1606,10 @@ async def flights_get_booking_options(
             "outbound_date": str(first_leg.get("date") or "").strip(),
             "trip_type": 2,
         }
+        if return_selected_flights:
+            first_ret = return_selected_flights[0] if isinstance(return_selected_flights[0], dict) else {}
+            ctx["return_date"] = str(first_ret.get("date") or "").strip()
+            ctx["trip_type"] = 1
 
     raw_origin = (origin or ctx.get("departure_id") or "").strip()
     raw_dest = (destination or ctx.get("arrival_id") or "").strip()
@@ -1584,6 +1628,12 @@ async def flights_get_booking_options(
     out_d, out_err = _parse_iso_date(raw_out, "outbound_date")
     if out_err or out_d is None:
         return {"isError": True, "error": out_err or "Invalid outbound_date."}
+
+    if has_sel and raw_ret and not has_ret_sel:
+        return {
+            "isError": True,
+            "error": "Round-trip selected_flights lookup requires return_selected_flights when return_date is set.",
+        }
 
     trip_type = int(ctx.get("trip_type") or (1 if raw_ret else 2))
     if raw_ret:
@@ -1621,10 +1671,9 @@ async def flights_get_booking_options(
     if has_tok:
         params["booking_token"] = real_tok
     else:
-        if isinstance(selected_flights, dict):
-            sel_payload: dict[str, Any] = {k: _normalize_selected_flight_legs(v) for k, v in selected_flights.items()}
-        else:
-            sel_payload = {"outbound": _normalize_selected_flight_legs(selected_flights)}
+        sel_payload: dict[str, Any] = {"outbound": _normalize_selected_flight_legs(selected_flights)}
+        if return_selected_flights:
+            sel_payload["return"] = _normalize_selected_flight_legs(return_selected_flights)
         params["selected_flights_json"] = json.dumps(sel_payload, ensure_ascii=False, separators=(",", ":"))
 
     started_at = time.monotonic()
@@ -2059,8 +2108,214 @@ async def hotels_get_property_details(
 
 
 # ---------------------------------------------------------------------------
-# BM25 Hidden Tools (4)
+# BM25 Hidden Tools (5)
 # ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations={"title": "Flight Price Calendar (Cheapest Dates Grid)", **READ_ANNOTATIONS})
+async def flights_price_calendar(
+    origin: Annotated[
+        str,
+        Field(description="Departure airport IATA code or kgmid (e.g. 'PVG', 'HKG', '/m/06wjf')."),
+    ],
+    destination: Annotated[
+        str,
+        Field(description="Arrival airport IATA code or kgmid (e.g. 'TLV', 'ATH', 'NRT')."),
+    ],
+    date_range_start: Annotated[
+        str | None,
+        Field(
+            description="Optional range start date in YYYY-MM-DD format (defaults to today; also used as outbound date when fixed_outbound_date=True)."
+        ),
+    ] = None,
+    date_range_end: Annotated[
+        str | None,
+        Field(description="Optional range end date in YYYY-MM-DD format (>= date_range_start; defaults to end of next month)."),
+    ] = None,
+    trip_type: Annotated[
+        Literal["round_trip", "one_way"],
+        Field(description="Trip type: 'round_trip' (default) or 'one_way'."),
+    ] = "round_trip",
+    round_trip_days: Annotated[
+        int | None,
+        Field(
+            description="Optional round-trip stay length in days (>= 1; SerpApi default 7). Only valid for round_trip and mutually exclusive with fixed_outbound_date=True."
+        ),
+    ] = None,
+    fixed_outbound_date: Annotated[
+        bool,
+        Field(
+            description="When True (round_trip only), fixes departure on date_range_start and prices each return date in the range. Mutually exclusive with round_trip_days."
+        ),
+    ] = False,
+    cabin: Annotated[
+        Literal["economy", "premium_economy", "business", "first"],
+        Field(description="Cabin class (default 'economy')."),
+    ] = "economy",
+    stops: Annotated[
+        Literal["any", "nonstop", "one_stop", "two_stops"],
+        Field(description="Stops filter (default 'any')."),
+    ] = "any",
+    currency: Annotated[
+        str | None, Field(description="3-letter ISO currency code (e.g. 'CNY', 'HKD', 'USD', 'ILS'). Defaults to CNY.")
+    ] = None,
+    gl: Annotated[
+        str | None, Field(description="2-letter country code for regional pricing (e.g. 'cn', 'hk', 'us', 'il').")
+    ] = None,
+    hl: Annotated[
+        str | None, Field(description="Interface language code (e.g. 'zh-cn', 'en'). Defaults to zh-cn.")
+    ] = None,
+) -> dict[str, Any]:
+    """Fetch a flexible date-range airfare price calendar across outbound or return dates in a single SerpApi call (google_flights_calendar), with server-computed min/max price and top 5 cheapest dates to fly.
+    Keywords: flight airfare price calendar cheapest dates to fly outbound return round trip one way flexible dates google flights calendar.
+    """
+    raw_origin = (origin or "").strip()
+    raw_dest = (destination or "").strip()
+    dep_id = raw_origin.upper() if not raw_origin.startswith("/m/") else raw_origin
+    arr_id = raw_dest.upper() if not raw_dest.startswith("/m/") else raw_dest
+    if not dep_id or not arr_id:
+        return {"isError": True, "error": "origin and destination must be non-empty."}
+
+    start_d: date | None = None
+    end_d: date | None = None
+    clean_start = (date_range_start or "").strip() or None
+    clean_end = (date_range_end or "").strip() or None
+    if clean_start:
+        start_d, s_err = _parse_iso_date(clean_start, "date_range_start")
+        if s_err or start_d is None:
+            return {"isError": True, "error": s_err or "Invalid date_range_start."}
+    if clean_end:
+        end_d, e_err = _parse_iso_date(clean_end, "date_range_end")
+        if e_err or end_d is None:
+            return {"isError": True, "error": e_err or "Invalid date_range_end."}
+    if start_d is not None and end_d is not None and end_d < start_d:
+        return {"isError": True, "error": "date_range_end must be on or after date_range_start."}
+
+    if trip_type == "one_way":
+        if round_trip_days is not None or fixed_outbound_date:
+            return {
+                "isError": True,
+                "error": "round_trip_days and fixed_outbound_date are only valid when trip_type='round_trip'.",
+            }
+    else:
+        if fixed_outbound_date and round_trip_days is not None:
+            return {
+                "isError": True,
+                "error": "round_trip_days cannot be combined with fixed_outbound_date=True.",
+            }
+        if round_trip_days is not None and round_trip_days < 1:
+            return {"isError": True, "error": "round_trip_days must be >= 1."}
+
+    eff_currency = _resolve_currency(currency)
+    eff_gl = _resolve_gl(gl)
+    eff_hl = _resolve_hl(hl)
+    serp_type = 1 if trip_type == "round_trip" else 2
+
+    params: dict[str, Any] = {
+        "departure_id": dep_id,
+        "arrival_id": arr_id,
+        "type": serp_type,
+        "date_range_start": clean_start,
+        "date_range_end": clean_end,
+        "round_trip_days": round_trip_days,
+        "fixed_outbound_date": fixed_outbound_date,
+        "travel_class": _CABIN_MAP[cabin],
+        "stops": _STOPS_MAP[stops] if stops != "any" else None,
+        "currency": eff_currency,
+        "gl": eff_gl,
+        "hl": eff_hl,
+    }
+
+    started_at = time.monotonic()
+    raw, cached, req_err = await _serpapi_search("google_flights_calendar", params)
+    if req_err or raw is None:
+        return {"isError": True, "error": req_err or "SerpApi flight price calendar lookup failed."}
+
+    if raw.get("_no_results"):
+        return _attach_serpapi_usage(
+            {
+                "cached": cached,
+                "origin": dep_id,
+                "destination": arr_id,
+                "trip_type": trip_type,
+                "date_range_start": clean_start,
+                "date_range_end": clean_end,
+                "currency": eff_currency,
+                "gl": eff_gl,
+                "hl": eff_hl,
+                "no_results": True,
+                "message": str(raw.get("_message") or "No flight price calendar data available."),
+                "summary": {
+                    "total_days": 0,
+                    "priced_days": 0,
+                    "min_price": None,
+                    "max_price": None,
+                    "cheapest_5_dates": [],
+                },
+                "prices": [],
+            },
+            tool="flights_price_calendar",
+            cached=cached,
+            started_at=started_at,
+        )
+
+    raw_prices = raw.get("prices") or []
+    entries: list[dict[str, Any]] = []
+    priced_entries: list[tuple[float, dict[str, Any]]] = []
+    if isinstance(raw_prices, list):
+        for item in raw_prices:
+            if not isinstance(item, dict):
+                continue
+            price_val = item.get("price")
+            has_num_price = isinstance(price_val, (int, float)) and not isinstance(price_val, bool)
+            entry: dict[str, Any] = {
+                "outbound_date": str(item.get("outbound_date") or ""),
+                "price": price_val if has_num_price else None,
+            }
+            ret_date = item.get("return_date")
+            if isinstance(ret_date, str) and ret_date.strip():
+                entry["return_date"] = ret_date.strip()
+            if item.get("low_price") is True:
+                entry["low_price"] = True
+            entries.append(entry)
+            if has_num_price:
+                priced_entries.append((float(price_val), entry))
+
+    priced_entries.sort(
+        key=lambda pair: (
+            pair[0],
+            str(pair[1].get("outbound_date", "")),
+            str(pair[1].get("return_date", "")),
+        )
+    )
+    min_price = priced_entries[0][0] if priced_entries else None
+    max_price = priced_entries[-1][0] if priced_entries else None
+    cheapest_5 = [entry for _, entry in priced_entries[:5]]
+
+    return _attach_serpapi_usage(
+        {
+            "cached": cached,
+            "origin": dep_id,
+            "destination": arr_id,
+            "trip_type": trip_type,
+            "date_range_start": clean_start,
+            "date_range_end": clean_end,
+            "currency": eff_currency,
+            "gl": eff_gl,
+            "hl": eff_hl,
+            "summary": {
+                "total_days": len(entries),
+                "priced_days": len(priced_entries),
+                "min_price": min_price,
+                "max_price": max_price,
+                "cheapest_5_dates": cheapest_5,
+            },
+            "prices": entries,
+        },
+        tool="flights_price_calendar",
+        cached=cached,
+        started_at=started_at,
+    )
 
 
 @mcp.tool(annotations={"title": "Hotel Price Calendar (Daily Lowest Rates)", **READ_ANNOTATIONS})
