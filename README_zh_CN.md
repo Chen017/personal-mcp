@@ -85,7 +85,7 @@
 - **服务端局部补丁、变更回执与防截断护栏**：`gh_patch_files` 在服务端内存拉取完整文件并执行严格唯一匹配的局部替换或标准 `unified_diff` 补丁与单次原子提交（保留原文件 CRLF/LF 与权限位，失配或歧义时返回最相近片段与行号定位）；`gh_create_or_update_file` 与 `gh_push_multiple_files` 默认拦截大文件危险缩减/截断覆盖（除非传 `allow_large_overwrite=True`），支持 `delete_paths` 原子删除；全部 7 个写工具返回结构化 `change_receipt`，并在 GitHub 剩余配额偏低时静默附带 `rate_limit_warning`。
 - **高保真网页/PDF 路由与防幻觉增强（`web_scrape` / `web_batch_scrape` / `web_map`，`web_search` 降级为 BM25 兜底工具）**：`web_search` 移出常驻避免抢占原生搜索，带 `tbs`（`qdr:*`、`sbd:1` 或组合）时 `provider="auto"` 直连 Firecrawl `/search`（`qdr:h`/`qdr:d`/`sbd:1` 绕过缓存），常规兜底走 Keenable（`disable_cards=True`、800 字摘要、可选 `objective`）并采用分层缓存 `WEB_SEARCH_CACHE_TTL_SECONDS=300`。`web_scrape` 与 `web_batch_scrape` 将 PDF 路由至 Firecrawl、将 `reddit.com` 隔离在 Keenable，对 Keenable 截断或代码块换行折叠页面静默升级 Firecrawl（失败时无损降级回 Keenable 正文），对 SPA 空壳自动注入 `waitFor=2000`，并输出 `discovered_pdf_links`、`unreadable_urls` 与 `truncated_urls`。
 - **0 额度本地缓存分页、并发去重与质量哨兵**：`web_scrape`、`web_map` 与 `web_batch_scrape` 共享规范化 URL 的 LRU + TTL 本地缓存（默认 30 分钟）并自动合并同 URL 并发在途请求；空页面或 Cloudflare/反爬提示会附带 `quality_warning` 且拒绝污染缓存，而 `offset` 翻页、TOC `outline` 目录跳转与 `find_keyword` 均**消耗 0 额外额度**（单次上限 `MAX_SINGLE_READ_CHARS=32000`）。
-- **Firecrawl 多账号自动切号与路由器诊断**：支持 `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3`（兼容单 `FIRECRAWL_API_KEY`），遇到 `402`/`401`/`429` 自动切号；`web_check_credit_usage` 并发汇总 Keenable 主路由状态、Firecrawl 多账号余额以及缓存命中自检信息。
+- **Firecrawl 与 SerpApi 多账号自动切号与诊断**：同时支持 `FIRECRAWL_API_KEYS=fc-key1,fc-key2,fc-key3` 与 `SERPAPI_API_KEYS=key1,key2,key3`（均完全兼容单 Key 变量），遇到额度耗尽、Key 失效或限流（`402`/`401`/`403`/`429`）自动粘性切号；`web_check_credit_usage`、`serpapi_check_account` 与看板均支持多账号并发探测与余额汇总。
 - **`ContextVar` 遥测解耦与极简返回载荷**：常规 `web_*` 与 `Travel & Scholar` 工具响应去除冗长计费字段（`credit_usage`、`credits_note`、`serpapi_usage`），仅保留顶层 `provider`（用于极简 Provider 页脚）与必要时的 `provider_notice`；精确额度、路由节省与缓存命中通过请求级 `ContextVar` 写入 SQLite 供仪表盘完整展示。
 - **软上限护栏而不堵死大任务**：`web_search` 强制 `limit <= 10` 且不抓正文（主通道 Keenable 消耗 0 Firecrawl 额度，Firecrawl 回退固定 2 credits，非实时重复查询命中 300 秒本地缓存 0 消耗）；`web_batch_scrape` 超出 `BATCH_SOFT_MAX_URLS` 时先返回 `needs_confirmation=True`，确认后传 `confirm_large=True` 即可放行。
 - **隐私与防探测**：Capability URL 采用 64 位随机十六进制路径，搭配反代 `access_log off`（Nginx）/ `log_skip`（Caddy）和 `proxy_buffering off`。
@@ -108,7 +108,7 @@ curl -fsSL https://raw.githubusercontent.com/Chen017/personal-mcp/main/deploy/de
 1. 编辑 `/opt/personal-mcp/.env`（参考 [.env.example](.env.example)）：
    - 填写 `GITHUB_PAT`、`GITHUB_DEFAULT_OWNER` 与 `GITHUB_ALLOWED_WRITE_OWNERS`；
    - 可选填写 `KEENABLE_API_KEY`（默认免 Key 免费模式运行，Firecrawl 负责回退、PDF 与 `/map`），并填写 `FIRECRAWL_API_KEY`（或使用逗号分隔的 `FIRECRAWL_API_KEYS` 启用多账号自动切号）；
-   - 填写 `SERPAPI_API_KEY`（及可选默认参数 `TRAVEL_DEFAULT_CURRENCY`/`TRAVEL_DEFAULT_GL`/`TRAVEL_DEFAULT_HL`）以启用 Google Flights / Hotels 实时检索；
+   - 填写 `SERPAPI_API_KEY`（或使用逗号分隔的 `SERPAPI_API_KEYS` 启用多账号自动切号，及可选默认参数 `TRAVEL_DEFAULT_CURRENCY`/`TRAVEL_DEFAULT_GL`/`TRAVEL_DEFAULT_HL`）以启用 Google Flights / Hotels / Scholar 实时检索；
    - 如需接入思源分享后端，填写 `NOTES_RPC_URL`、`NOTES_INTERNAL_TOKEN`、`NOTES_SITE_DOMAIN` 与 `BLOG_SITE_DOMAIN`。
 2. 重启服务生效：
    ```bash

@@ -1137,11 +1137,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
         <div class="quota-card">
           <div class="quota-head">
-            <span class="quota-title"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi Monthly Searches</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="quota-title"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi Monthly Searches</span>
+              <span id="serpKeyCount" class="muted num" style="display:none;"></span>
+            </div>
             <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
           </div>
           <div class="progress-track"><div id="serpQuotaBar" class="progress-fill" style="width:0%;background:var(--chart-4);"></div></div>
           <div class="quota-sub num" id="serpQuotaMeta">Resets --</div>
+          <div id="serpSlotsList" class="fc-slot-list" style="display:none;"></div>
         </div>
       </div>
 
@@ -1610,24 +1614,39 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const serpRemEl = document.getElementById('kpiSerpRemaining');
       const serpWrapEl = document.getElementById('kpiSerpWrap');
+      const serpAccounts = Array.isArray(travelAcc.accounts) ? travelAcc.accounts : [];
+      const serpKeyCnt = typeof travelAcc.total_accounts === 'number' && travelAcc.total_accounts > 0
+        ? travelAcc.total_accounts
+        : serpAccounts.length;
       if (travelAcc.configured === false) {
         serpRemEl.textContent = 'N/A';
-        serpWrapEl.title = 'SERPAPI_API_KEY not configured';
+        serpWrapEl.title = 'SERPAPI_API_KEY / SERPAPI_API_KEYS not configured';
       } else if (serpLeft !== null) {
         serpRemEl.textContent = serpLeft.toLocaleString();
+        const serpKeyPrefix = serpKeyCnt > 1 ? `SerpApi (${fmtUnit(serpKeyCnt, 'key', 'keys')})` : 'SerpApi monthly';
         serpWrapEl.title = serpLim !== null
-          ? `SerpApi monthly remaining: ${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`
-          : `SerpApi remaining: ${fmtUnit(serpLeft, 'search', 'searches')}`;
+          ? `${serpKeyPrefix} remaining: ${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`
+          : `${serpKeyPrefix} remaining: ${fmtUnit(serpLeft, 'search', 'searches')}`;
       } else {
         serpRemEl.textContent = '--';
         serpWrapEl.title = 'SerpApi quota unavailable';
       }
 
       const serpMetaEl = document.getElementById('serpQuotaMeta');
+      const serpKeyCountEl = document.getElementById('serpKeyCount');
+      const serpSlotsEl = document.getElementById('serpSlotsList');
+      if (serpKeyCountEl) {
+        if (serpAccounts.length > 1) {
+          serpKeyCountEl.textContent = fmtUnit(serpAccounts.length, 'key', 'keys');
+          serpKeyCountEl.style.display = 'inline';
+        } else {
+          serpKeyCountEl.style.display = 'none';
+        }
+      }
       if (travelAcc.configured === false) {
         document.getElementById('serpQuotaText').textContent = 'Not configured';
         document.getElementById('serpQuotaBar').style.width = '0%';
-        serpMetaEl.innerHTML = '<span>SERPAPI_API_KEY is not configured</span>';
+        serpMetaEl.innerHTML = '<span>SERPAPI_API_KEY / SERPAPI_API_KEYS is not configured</span>';
       } else if (serpLeft !== null && serpLim !== null) {
         document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`;
         document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
@@ -1645,6 +1664,42 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('serpQuotaText').textContent = '--';
         document.getElementById('serpQuotaBar').style.width = '0%';
         serpMetaEl.innerHTML = '<span>Resets --</span>';
+      }
+      if (serpSlotsEl) {
+        if (serpAccounts.length > 1) {
+          serpSlotsEl.style.display = 'flex';
+          serpSlotsEl.innerHTML = serpAccounts.map(acc => {
+            const left = typeof acc.total_searches_left === 'number' ? acc.total_searches_left : null;
+            const lim = typeof acc.searches_per_month === 'number' && acc.searches_per_month > 0 ? acc.searches_per_month : null;
+            const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
+            const statusLbl = acc.is_active ? 'Active' : acc.status === 'active' ? 'Standby' : esc(acc.status);
+            const quotaTxt = left !== null
+              ? (lim !== null ? `${left.toLocaleString()} / ${lim.toLocaleString()} searches` : fmtUnit(left, 'search', 'searches'))
+              : esc(acc.error || '--');
+            const slotReset = fmtResetHint(acc.plan_renewal_date, 'cycle') || (acc.plan_name ? acc.plan_name : 'Billing cycle');
+            const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
+            const cdTxt = cdSec > 0 ? `Cooldown ${fmtDurationShort(cdSec)}` : '';
+            return `
+              <div class="fc-slot-item">
+                <div class="fc-slot-head">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span style="font-weight:600;">Slot #${acc.slot}</span>
+                    <span class="mono muted">${esc(acc.key_hint)}</span>
+                    <span class="badge ${badgeCls}">${statusLbl}</span>
+                  </div>
+                  <span class="num" style="font-weight:600;">${quotaTxt}</span>
+                </div>
+                <div class="quota-sub num">
+                  <span>${esc(slotReset)}</span>
+                  ${cdTxt ? `<span>${esc(cdTxt)}</span>` : ''}
+                </div>
+              </div>
+            `;
+          }).join('');
+        } else {
+          serpSlotsEl.style.display = 'none';
+          serpSlotsEl.innerHTML = '';
+        }
       }
 
       const kb = data.keenable || nd.keenable || {};

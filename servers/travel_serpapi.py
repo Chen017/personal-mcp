@@ -30,6 +30,17 @@ from common.mcp_runtime import (
     get_git_short_sha,
     is_truthy_query_param,
 )
+from common.serpapi_pool import (
+    _classify_serpapi_error_text,
+    _classify_serpapi_http_status,
+    _mask_api_key,
+    _parse_retry_after_seconds,
+    _parse_serpapi_api_keys,
+    _redact_serpapi_secrets,
+    _serpapi_exhausted_cooldown,
+    _serpapi_ratelimit_cooldown,
+    _SerpApiKeyPool,
+)
 from common.utils import AnnotatedBM25SearchTransform, format_http_error, truncate_text
 
 load_dotenv()
@@ -146,10 +157,8 @@ def _api_base_url() -> str:
 
 
 def _serpapi_api_key() -> str:
-    val = os.getenv("SERPAPI_API_KEY", "").strip()
-    if not val or val.startswith("replace_with_") or "xxxx" in val.lower():
-        return ""
-    return val
+    keys = _parse_serpapi_api_keys()
+    return keys[0] if keys else ""
 
 
 def _serpapi_reset_day() -> int | None:
@@ -428,6 +437,18 @@ class _SerpApiBurstLedger:
 _cache = _TravelLRUCache()
 _token_store = _TokenContextStore()
 _serpapi_burst_ledger = _SerpApiBurstLedger()
+_serpapi_pool = _SerpApiKeyPool()
+
+
+class _SerpApiPoolError(RuntimeError):
+    """Internal sentinel for already-formatted SerpApi key-pool failover errors."""
+
+
+def reset_serpapi_key_pool() -> None:
+    """Reset in-memory SerpApi key pool state, cooldowns, and cached account snapshot."""
+    global _account_status_cache
+    _account_status_cache = None
+    _serpapi_pool.reset()
 
 
 def _attach_serpapi_usage(
@@ -452,13 +473,13 @@ def _attach_serpapi_usage(
 
 def set_test_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     """Test helper to inject a mock httpx transport and clear caches."""
-    global _test_transport, _account_status_cache
+    global _test_transport
     _test_transport = transport
     _loop_clients.clear()
     _cache.clear()
     _token_store.clear()
     _serpapi_burst_ledger.reset()
-    _account_status_cache = None
+    reset_serpapi_key_pool()
 
 
 _get_git_short_sha = get_git_short_sha
@@ -604,10 +625,10 @@ async def _serpapi_search(
     *,
     use_cache: bool = True,
 ) -> tuple[dict[str, Any] | None, bool, str | None]:
-    """Execute a SerpApi /search.json call with LRU+TTL cache and single-flight dedup."""
-    api_key = _serpapi_api_key()
-    if not api_key:
-        return None, False, "SERPAPI_API_KEY is not configured in .env."
+    """Execute a SerpApi /search.json call with sticky multi-key failover, LRU+TTL cache, and single-flight dedup."""
+    slots = _serpapi_pool.sync()
+    if not slots:
+        return None, False, "SERPAPI_API_KEY / SERPAPI_API_KEYS is not configured in .env."
 
     req_params = _normalize_query_params({**params, "engine": engine})
     req_params.pop("api_key", None)
@@ -627,25 +648,87 @@ async def _serpapi_search(
             if use_cache:
                 _cache.hits += 1
             return data, True, None
+        except _SerpApiPoolError as exc:
+            return None, False, str(exc)
         except Exception as exc:
-            return None, False, format_http_error("SerpApi", exc)
+            return None, False, _redact_serpapi_secrets(format_http_error("SerpApi", exc), [s.api_key for s in slots])
 
     req_started_utc = time.time()
 
     async def _do_fetch() -> dict[str, Any]:
         client = _get_http_client()
-        query = {**req_params, "api_key": api_key}
-        resp = await client.get("/search.json", params=query)
-        resp.raise_for_status()
-        payload = resp.json()
-        if not isinstance(payload, dict):
-            raise ValueError("Unexpected non-object JSON response from SerpApi.")
-        if payload.get("error"):
-            err_msg = str(payload["error"])
-            if _is_no_results_error(err_msg):
-                return {"_no_results": True, "_message": err_msg}
-            raise ValueError(err_msg)
-        return payload
+        now = time.monotonic()
+        candidates = _serpapi_pool.available_indices(now)
+        if not candidates:
+            raise _SerpApiPoolError(_serpapi_pool.format_unavailable_error(now))
+
+        all_keys = [s.api_key for s in slots]
+        last_single_error: str | None = None
+
+        for idx in candidates:
+            slot_key = slots[idx].api_key
+            query = {**req_params, "api_key": slot_key}
+            resp = await client.get("/search.json", params=query)
+            code = resp.status_code
+            short_detail = resp.text[:200].strip()
+            http_failover = _classify_serpapi_http_status(code, short_detail)
+            if http_failover is not None:
+                attempt_now = time.monotonic()
+                cd = (
+                    _parse_retry_after_seconds(resp, _serpapi_ratelimit_cooldown())
+                    if http_failover == "rate_limited"
+                    else _serpapi_exhausted_cooldown()
+                )
+                _serpapi_pool.mark_status(
+                    idx,
+                    http_failover,
+                    cooldown_sec=cd,
+                    error=f"HTTP {code} {short_detail}".strip(),
+                    now=attempt_now,
+                )
+                last_single_error = _redact_serpapi_secrets(
+                    format_http_error(
+                        "SerpApi",
+                        httpx.HTTPStatusError(f"HTTP {code}", request=resp.request, response=resp),
+                    ),
+                    all_keys,
+                )
+                continue
+
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Unexpected non-object JSON response from SerpApi.")
+            if payload.get("error"):
+                err_msg = str(payload["error"])
+                if _is_no_results_error(err_msg):
+                    _serpapi_pool.note_success(idx)
+                    return {"_no_results": True, "_message": err_msg}
+                text_failover = _classify_serpapi_error_text(err_msg)
+                if text_failover is not None:
+                    attempt_now = time.monotonic()
+                    cd = (
+                        _serpapi_ratelimit_cooldown()
+                        if text_failover == "rate_limited"
+                        else _serpapi_exhausted_cooldown()
+                    )
+                    _serpapi_pool.mark_status(
+                        idx,
+                        text_failover,
+                        cooldown_sec=cd,
+                        error=err_msg[:200].strip(),
+                        now=attempt_now,
+                    )
+                    last_single_error = _redact_serpapi_secrets(err_msg, all_keys)
+                    continue
+                raise ValueError(err_msg)
+
+            _serpapi_pool.note_success(idx)
+            return payload
+
+        if len(slots) == 1 and last_single_error:
+            raise _SerpApiPoolError(last_single_error)
+        raise _SerpApiPoolError(_serpapi_pool.format_unavailable_error())
 
     task = asyncio.create_task(_do_fetch())
     _cache._in_flight[cache_key] = task
@@ -658,8 +741,10 @@ async def _serpapi_search(
 
     try:
         data = await asyncio.shield(task)
+    except _SerpApiPoolError as exc:
+        return None, False, str(exc)
     except Exception as exc:
-        return None, False, format_http_error("SerpApi", exc)
+        return None, False, _redact_serpapi_secrets(format_http_error("SerpApi", exc), [s.api_key for s in slots])
 
     if use_cache:
         _cache.misses += 1
@@ -668,50 +753,180 @@ async def _serpapi_search(
     return data, upstream_cached, None
 
 
+async def _probe_serpapi_pool_state() -> tuple[list[dict[str, Any]], bool]:
+    slots = _serpapi_pool.sync()
+    if not slots:
+        return [], False
+
+    _serpapi_pool.refresh_cooldowns(time.monotonic())
+    all_keys = [s.api_key for s in slots]
+
+    async def _probe_slot(idx: int) -> tuple[dict[str, Any], bool]:
+        slot = slots[idx]
+        now = time.monotonic()
+        try:
+            client = _get_http_client()
+            resp = await client.get("/account.json", params={"api_key": slot.api_key})
+            code = resp.status_code
+            short_detail = resp.text[:160].strip()
+            http_failover = _classify_serpapi_http_status(code, short_detail)
+            if http_failover is not None:
+                cd = (
+                    _parse_retry_after_seconds(resp, _serpapi_ratelimit_cooldown())
+                    if http_failover == "rate_limited"
+                    else _serpapi_exhausted_cooldown()
+                )
+                _serpapi_pool.mark_status(
+                    idx,
+                    http_failover,
+                    cooldown_sec=cd,
+                    error=f"HTTP {code} {short_detail}".strip(),
+                    now=now,
+                )
+            resp.raise_for_status()
+            raw = resp.json() if resp.content else {}
+            if not isinstance(raw, dict):
+                raise ValueError("Unexpected account response.")
+            if raw.get("error"):
+                err_msg = str(raw["error"])
+                text_failover = _classify_serpapi_error_text(err_msg)
+                if text_failover is not None:
+                    cd = _serpapi_ratelimit_cooldown() if text_failover == "rate_limited" else _serpapi_exhausted_cooldown()
+                    _serpapi_pool.mark_status(idx, text_failover, cooldown_sec=cd, error=err_msg[:160].strip(), now=now)
+                raise ValueError(err_msg)
+
+            total_left = raw.get("total_searches_left")
+            if isinstance(total_left, (int, float)) and not isinstance(total_left, bool):
+                if total_left > 0 and slot.status in {"exhausted", "invalid"}:
+                    _serpapi_pool.note_success(idx)
+                elif total_left <= 0 and slot.status == "active":
+                    _serpapi_pool.mark_status(
+                        idx,
+                        "exhausted",
+                        cooldown_sec=_serpapi_exhausted_cooldown(),
+                        error="total_searches_left=0",
+                        now=now,
+                    )
+
+            raw_renewal = raw.get("plan_renewal_date")
+            plan_renewal_date = raw_renewal.strip() if isinstance(raw_renewal, str) and raw_renewal.strip() else None
+            reset_source: str | None = "api" if plan_renewal_date else None
+            if not plan_renewal_date:
+                cfg_day = _serpapi_reset_day()
+                if cfg_day is not None:
+                    plan_renewal_date = _next_monthly_reset_date(cfg_day)
+                    reset_source = "configured"
+
+            rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
+            entry: dict[str, Any] = {
+                "slot": idx + 1,
+                "key_hint": _mask_api_key(slot.api_key),
+                "status": slot.status,
+                "cooldown_remaining_sec": rem_cd,
+                "account_status": raw.get("account_status", ""),
+                "plan_name": raw.get("plan_name", ""),
+                "plan_renewal_date": plan_renewal_date,
+                "reset_source": reset_source,
+                "searches_per_month": raw.get("searches_per_month"),
+                "this_month_usage": raw.get("this_month_usage"),
+                "extra_credits": raw.get("extra_credits"),
+                "total_searches_left": total_left,
+                "account_rate_limit_per_hour": raw.get("account_rate_limit_per_hour"),
+                "this_hour_searches": raw.get("this_hour_searches"),
+            }
+            return entry, True
+        except Exception as exc:
+            rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
+            return {
+                "slot": idx + 1,
+                "key_hint": _mask_api_key(slot.api_key),
+                "status": slot.status,
+                "cooldown_remaining_sec": rem_cd,
+                "error": _redact_serpapi_secrets(format_http_error("SerpApi", exc), all_keys),
+            }, False
+
+    prev_active = _serpapi_pool.active_index
+    probed = await asyncio.gather(*(_probe_slot(i) for i in range(len(slots))))
+    if 0 <= prev_active < len(slots) and slots[prev_active].status == "active":
+        _serpapi_pool.active_index = prev_active
+    else:
+        for offset in range(len(slots)):
+            cand = (prev_active + offset) % len(slots)
+            if slots[cand].status == "active":
+                _serpapi_pool.active_index = cand
+                break
+
+    entries: list[dict[str, Any]] = []
+    any_succeeded = False
+    for idx, (entry, ok) in enumerate(probed):
+        entry["is_active"] = idx == _serpapi_pool.active_index
+        entries.append(entry)
+        if ok:
+            any_succeeded = True
+
+    return entries, any_succeeded
+
+
+def _sum_numeric_field(entries: list[dict[str, Any]], key: str, *, clamp_zero: bool = False) -> int | None:
+    total = 0
+    found = False
+    for entry in entries:
+        if entry.get("error"):
+            continue
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            found = True
+            num = int(val)
+            total += max(0, num) if clamp_zero else num
+    return total if found else None
+
+
 async def _fetch_serpapi_account() -> dict[str, Any]:
-    api_key = _serpapi_api_key()
-    if not api_key:
+    slots = _serpapi_pool.sync()
+    if not slots:
         return {
             "configured": False,
             "ok": False,
-            "error": "SERPAPI_API_KEY is not configured.",
+            "active_slot": 0,
+            "total_accounts": 0,
+            "accounts": [],
+            "error": "SERPAPI_API_KEY / SERPAPI_API_KEYS is not configured.",
         }
-    try:
-        client = _get_http_client()
-        resp = await client.get("/account.json", params={"api_key": api_key})
-        resp.raise_for_status()
-        raw = resp.json() if resp.content else {}
-        if not isinstance(raw, dict):
-            return {"configured": True, "ok": False, "error": "Unexpected account response."}
-        raw_renewal = raw.get("plan_renewal_date")
-        plan_renewal_date = raw_renewal.strip() if isinstance(raw_renewal, str) and raw_renewal.strip() else None
-        reset_source: str | None = "api" if plan_renewal_date else None
-        if not plan_renewal_date:
-            cfg_day = _serpapi_reset_day()
-            if cfg_day is not None:
-                plan_renewal_date = _next_monthly_reset_date(cfg_day)
-                reset_source = "configured"
-        return {
-            "configured": True,
-            "ok": True,
-            "account_status": raw.get("account_status", ""),
-            "plan_name": raw.get("plan_name", ""),
-            "plan_renewal_date": plan_renewal_date,
-            "reset_source": reset_source,
-            "searches_per_month": raw.get("searches_per_month"),
-            "this_month_usage": raw.get("this_month_usage"),
-            "extra_credits": raw.get("extra_credits"),
-            "total_searches_left": raw.get("total_searches_left"),
-            "account_rate_limit_per_hour": raw.get("account_rate_limit_per_hour"),
-            "this_hour_searches": raw.get("this_hour_searches"),
-            "error": "",
-        }
-    except Exception as exc:
+
+    entries, any_succeeded = await _probe_serpapi_pool_state()
+    if not any_succeeded:
+        first_err = next((str(e.get("error") or "") for e in entries if e.get("error")), "")
         return {
             "configured": True,
             "ok": False,
-            "error": format_http_error("SerpApi", exc),
+            "active_slot": _serpapi_pool.active_index + 1,
+            "total_accounts": len(slots),
+            "accounts": entries,
+            "error": first_err or "Unable to fetch SerpApi account status.",
         }
+
+    primary = next((e for e in entries if e.get("is_active") and not e.get("error")), None)
+    if primary is None:
+        primary = next((e for e in entries if not e.get("error")), {})
+
+    return {
+        "configured": True,
+        "ok": True,
+        "active_slot": _serpapi_pool.active_index + 1,
+        "total_accounts": len(slots),
+        "accounts": entries,
+        "account_status": primary.get("account_status", ""),
+        "plan_name": primary.get("plan_name", ""),
+        "plan_renewal_date": primary.get("plan_renewal_date"),
+        "reset_source": primary.get("reset_source"),
+        "searches_per_month": _sum_numeric_field(entries, "searches_per_month"),
+        "this_month_usage": _sum_numeric_field(entries, "this_month_usage"),
+        "extra_credits": _sum_numeric_field(entries, "extra_credits"),
+        "total_searches_left": _sum_numeric_field(entries, "total_searches_left", clamp_zero=True),
+        "account_rate_limit_per_hour": _sum_numeric_field(entries, "account_rate_limit_per_hour"),
+        "this_hour_searches": _sum_numeric_field(entries, "this_hour_searches"),
+        "error": "",
+    }
 
 
 async def _get_cached_serpapi_account(refresh: bool = False) -> dict[str, Any]:
@@ -2587,17 +2802,27 @@ async def serpapi_raw_search(
 
 @mcp.tool(annotations={"title": "Check SerpApi Account Quota & Cache Stats", **READ_ANNOTATIONS})
 async def serpapi_check_account() -> dict[str, Any]:
-    """Check SerpApi monthly plan quota, remaining searches, hourly rate limit (0 quota cost via /account.json), and local LRU cache hit statistics.
-    Keywords: serpapi account quota usage remaining searches monthly plan rate limit cache stats diagnostics.
+    """Check SerpApi monthly plan quota, multi-key pool failover status, remaining searches, hourly rate limit (0 quota cost via /account.json), and local LRU cache hit statistics.
+    Keywords: serpapi account quota usage remaining searches monthly plan rate limit pool keys failover cache stats diagnostics.
     """
+    global _account_status_cache
     account = await _fetch_serpapi_account()
+    _account_status_cache = (time.monotonic(), account)
     if not account.get("ok"):
-        return {
+        out: dict[str, Any] = {
             "isError": True,
             "error": str(account.get("error") or "Unable to fetch SerpApi account status."),
             "local_cache": _cache.stats(),
         }
+        if account.get("accounts"):
+            out["active_slot"] = account.get("active_slot", 0)
+            out["total_accounts"] = account.get("total_accounts", 0)
+            out["accounts"] = account.get("accounts", [])
+        return out
     return {
+        "active_slot": account.get("active_slot", 1),
+        "total_accounts": account.get("total_accounts", 1),
+        "accounts": account.get("accounts", []),
         "account_status": account.get("account_status", ""),
         "plan_name": account.get("plan_name", ""),
         "plan_renewal_date": account.get("plan_renewal_date"),
