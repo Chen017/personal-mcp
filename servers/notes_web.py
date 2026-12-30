@@ -934,7 +934,9 @@ async def _attach_credit_usage(
         if remaining is not None:
             _firecrawl_pool.set_remaining_quota(slot_idx, remaining)
             if remaining <= low_thresh:
-                _firecrawl_pool.add_notice(f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining.")
+                _firecrawl_pool.add_notice(
+                    f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining."
+                )
 
     is_err = bool(payload.get("isError"))
     if (
