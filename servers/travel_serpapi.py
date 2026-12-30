@@ -791,7 +791,11 @@ async def _probe_serpapi_pool_state() -> tuple[list[dict[str, Any]], bool]:
                 err_msg = str(raw["error"])
                 text_failover = _classify_serpapi_error_text(err_msg)
                 if text_failover is not None:
-                    cd = _serpapi_ratelimit_cooldown() if text_failover == "rate_limited" else _serpapi_exhausted_cooldown()
+                    cd = (
+                        _serpapi_ratelimit_cooldown()
+                        if text_failover == "rate_limited"
+                        else _serpapi_exhausted_cooldown()
+                    )
                     _serpapi_pool.mark_status(idx, text_failover, cooldown_sec=cd, error=err_msg[:160].strip(), now=now)
                 raise ValueError(err_msg)
 
