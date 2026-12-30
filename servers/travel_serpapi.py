@@ -668,7 +668,7 @@ async def _serpapi_search(
 
     async def _do_fetch() -> dict[str, Any]:
         client = _get_http_client()
-        now = time.monotonic()
+        now = time.time()
         candidates = _serpapi_pool.available_indices(now)
         if not candidates:
             raise _SerpApiPoolError(_serpapi_pool.format_unavailable_error(now))
@@ -684,7 +684,7 @@ async def _serpapi_search(
             short_detail = resp.text[:200].strip()
             http_failover = _classify_serpapi_http_status(code, short_detail)
             if http_failover is not None:
-                attempt_now = time.monotonic()
+                attempt_now = time.time()
                 cd = (
                     _parse_retry_after_seconds(resp, _serpapi_ratelimit_cooldown())
                     if http_failover == "rate_limited"
@@ -717,7 +717,7 @@ async def _serpapi_search(
                     return {"_no_results": True, "_message": err_msg}
                 text_failover = _classify_serpapi_error_text(err_msg)
                 if text_failover is not None:
-                    attempt_now = time.monotonic()
+                    attempt_now = time.time()
                     cd = (
                         _serpapi_ratelimit_cooldown()
                         if text_failover == "rate_limited"
@@ -735,6 +735,8 @@ async def _serpapi_search(
                 raise ValueError(err_msg)
 
             _serpapi_pool.note_success(idx)
+            if not _is_upstream_serpapi_cached(payload, req_started_utc):
+                _serpapi_pool.consume_quota(idx, 1)
             return payload
 
         if len(slots) == 1 and last_single_error:
@@ -769,12 +771,12 @@ async def _probe_serpapi_pool_state() -> tuple[list[dict[str, Any]], bool]:
     if not slots:
         return [], False
 
-    _serpapi_pool.refresh_cooldowns(time.monotonic())
+    _serpapi_pool.refresh_cooldowns(time.time())
     all_keys = [s.api_key for s in slots]
 
     async def _probe_slot(idx: int) -> tuple[dict[str, Any], bool]:
         slot = slots[idx]
-        now = time.monotonic()
+        now = time.time()
         try:
             client = _get_http_client()
             resp = await client.get("/account.json", params={"api_key": slot.api_key})
@@ -812,16 +814,7 @@ async def _probe_serpapi_pool_state() -> tuple[list[dict[str, Any]], bool]:
 
             total_left = raw.get("total_searches_left")
             if isinstance(total_left, (int, float)) and not isinstance(total_left, bool):
-                if total_left > 0 and slot.status in {"exhausted", "invalid"}:
-                    _serpapi_pool.note_success(idx)
-                elif total_left <= 0 and slot.status == "active":
-                    _serpapi_pool.mark_status(
-                        idx,
-                        "exhausted",
-                        cooldown_sec=_serpapi_exhausted_cooldown(),
-                        error="total_searches_left=0",
-                        now=now,
-                    )
+                _serpapi_pool.set_remaining_quota(idx, total_left, now=now)
 
             raw_renewal = raw.get("plan_renewal_date")
             plan_renewal_date = raw_renewal.strip() if isinstance(raw_renewal, str) and raw_renewal.strip() else None
@@ -870,6 +863,7 @@ async def _probe_serpapi_pool_state() -> tuple[list[dict[str, Any]], bool]:
             if slots[cand].status == "active":
                 _serpapi_pool.active_index = cand
                 break
+    _serpapi_pool.save_state()
 
     entries: list[dict[str, Any]] = []
     any_succeeded = False

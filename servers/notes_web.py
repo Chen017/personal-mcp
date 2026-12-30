@@ -753,7 +753,7 @@ async def _fc_request_with_slot(
                 return {"isError": True, "error": format_http_error("Firecrawl v2", exc)}, None
         return {"isError": True, "error": last_err or "Firecrawl job not found on any configured API key."}, None
 
-    now = time.monotonic()
+    now = time.time()
     candidates = _firecrawl_pool.available_indices(now)
     if not candidates:
         return {"isError": True, "error": _firecrawl_pool.format_unavailable_error(now)}, None
@@ -769,7 +769,7 @@ async def _fc_request_with_slot(
             code = resp.status_code
             if code in {401, 402, 429}:
                 short_detail = resp.text[:160].strip()
-                attempt_now = time.monotonic()
+                attempt_now = time.time()
                 if code == 402:
                     _firecrawl_pool.mark_status(
                         idx,
@@ -931,10 +931,23 @@ async def _attach_credit_usage(
         and _firecrawl_include_remaining_credits()
     ):
         remaining = await _fetch_slot_remaining_credits(slot_idx)
-        if remaining is not None and remaining <= low_thresh:
-            _firecrawl_pool.add_notice(f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining.")
+        if remaining is not None:
+            _firecrawl_pool.set_remaining_quota(slot_idx, remaining)
+            if remaining <= low_thresh:
+                _firecrawl_pool.add_notice(f"Low Firecrawl balance on slot {slot_idx + 1}: {remaining} credits remaining.")
 
     is_err = bool(payload.get("isError"))
+    if (
+        remaining is None
+        and not cached
+        and not is_err
+        and slot_idx is not None
+        and scope == "this_call"
+        and isinstance(credits_used, (int, float))
+        and not isinstance(credits_used, bool)
+        and credits_used > 0
+    ):
+        _firecrawl_pool.consume_quota(slot_idx, credits_used)
     telemetry_credits = (
         float(credits_used)
         if (
@@ -3381,12 +3394,12 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
     if not slots:
         return [], [], 0, False
 
-    _firecrawl_pool.refresh_cooldowns(time.monotonic())
+    _firecrawl_pool.refresh_cooldowns(time.time())
 
     async def _probe_slot(idx: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
         slot = slots[idx]
         client, err = _get_firecrawl_client(idx)
-        now = time.monotonic()
+        now = time.time()
         if err or client is None:
             return {
                 "slot": idx + 1,
@@ -3429,17 +3442,8 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
             remaining = data.get("remainingCredits")
             if remaining is None:
                 remaining = data.get("remaining_credits")
-            if isinstance(remaining, (int, float)):
-                if remaining > 0 and slot.status in {"exhausted", "invalid"}:
-                    _firecrawl_pool.note_success(idx)
-                elif remaining <= 0 and slot.status == "active":
-                    _firecrawl_pool.mark_status(
-                        idx,
-                        "exhausted",
-                        cooldown_sec=_firecrawl_exhausted_cooldown(),
-                        error="remainingCredits=0",
-                        now=now,
-                    )
+            if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
+                _firecrawl_pool.set_remaining_quota(idx, remaining, now=now)
             rem_cd = max(0, int(slot.cooldown_until - now)) if slot.cooldown_until > now else 0
             entry: dict[str, Any] = {
                 "slot": idx + 1,
@@ -3480,6 +3484,7 @@ async def _probe_firecrawl_pool_state() -> tuple[list[dict[str, Any]], list[dict
             if slots[cand].status == "active":
                 _firecrawl_pool.active_index = cand
                 break
+    _firecrawl_pool.save_state()
 
     entries: list[dict[str, Any]] = []
     raw_responses: list[dict[str, Any] | None] = []

@@ -336,3 +336,100 @@ async def test_dashboard_exposes_serpapi_multi_key_slots(monkeypatch: pytest.Mon
             assert len(serp["accounts"]) == 2
     finally:
         dashboard.set_test_probe_transports()
+
+
+@pytest.mark.asyncio
+async def test_serpapi_pool_persistence_24h_cooldown_and_proactive_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from common.serpapi_pool import _serpapi_exhausted_cooldown
+
+    monkeypatch.delenv("SERPAPI_EXHAUSTED_COOLDOWN_SECONDS", raising=False)
+    assert _serpapi_exhausted_cooldown() == 86400
+
+    state_file = tmp_path / "serpapi_pool_state.json"
+    monkeypatch.delenv("SERPAPI_API_KEY", raising=False)
+    monkeypatch.setenv("SERPAPI_API_KEYS", "serp-alpha-secret-1111,serp-beta-secret-2222")
+    monkeypatch.setenv("SERPAPI_POOL_STATE_PATH", str(state_file))
+
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        qs = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
+        token = qs.get("api_key", "")
+        calls.append((token, request.url.path))
+        if request.url.path == "/account.json":
+            left = 2 if token == "serp-alpha-secret-1111" else 100
+            return httpx.Response(
+                200,
+                json={
+                    "account_status": "Active",
+                    "plan_name": "Free Plan",
+                    "searches_per_month": 250,
+                    "this_month_usage": 250 - left,
+                    "total_searches_left": left,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"organic_results": [{"title": f"ok from {token}", "link": "https://example.com"}]},
+        )
+
+    travel_serpapi.set_test_transport(httpx.MockTransport(handler))
+    try:
+        async with Client(travel_serpapi.mcp) as client:
+            # 1) Account check syncs remaining_quota (slot 1 = 2, slot 2 = 100)
+            acct = _parse_tool_payload(
+                await client.call_tool("call_tool", {"name": "serpapi_check_account", "arguments": {}})
+            )
+            assert acct["active_slot"] == 1
+            assert state_file.exists()
+            raw_disk = state_file.read_text(encoding="utf-8")
+            assert "serp-alpha-secret-1111" not in raw_disk
+            assert "serp-beta-secret-2222" not in raw_disk
+
+            # 2) Two uncached searches exhaust slot 1 proactively (2 -> 1 -> 0) and advance active_index to slot 2
+            calls.clear()
+            r1 = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "serpapi_raw_search", "arguments": {"engine": "google_scholar", "params": {"q": "p1"}}},
+                )
+            )
+            assert "ok from serp-alpha-secret-1111" in json.dumps(r1)
+            assert travel_serpapi._serpapi_pool.active_index == 0
+
+            r2 = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "serpapi_raw_search", "arguments": {"engine": "google_scholar", "params": {"q": "p2"}}},
+                )
+            )
+            assert "ok from serp-alpha-secret-1111" in json.dumps(r2)
+            assert travel_serpapi._serpapi_pool.active_index == 1
+
+            # 3) Third search goes directly to slot 2 with ZERO wasted HTTP call to slot 1
+            calls.clear()
+            r3 = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "serpapi_raw_search", "arguments": {"engine": "google_scholar", "params": {"q": "p3"}}},
+                )
+            )
+            assert "ok from serp-beta-secret-2222" in json.dumps(r3)
+            assert calls == [("serp-beta-secret-2222", "/search.json")]
+
+            # 4) Simulate process restart: reset in-memory pool, next call must still resume directly on slot 2
+            travel_serpapi.reset_serpapi_key_pool()
+            calls.clear()
+            r4 = _parse_tool_payload(
+                await client.call_tool(
+                    "call_tool",
+                    {"name": "serpapi_raw_search", "arguments": {"engine": "google_scholar", "params": {"q": "p4"}}},
+                )
+            )
+            assert "ok from serp-beta-secret-2222" in json.dumps(r4)
+            assert calls == [("serp-beta-secret-2222", "/search.json")]
+    finally:
+        travel_serpapi.set_test_transport(None)

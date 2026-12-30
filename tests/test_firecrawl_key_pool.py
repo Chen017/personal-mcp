@@ -249,3 +249,82 @@ async def test_firecrawl_credit_usage_aggregates_and_recovers(monkeypatch: pytes
             assert "fc-legacy-3333" not in serialized
     finally:
         notes_web.set_test_transports(notes=None, firecrawl=None)
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_pool_persistence_24h_cooldown_and_proactive_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from common.firecrawl_pool import _firecrawl_exhausted_cooldown
+
+    monkeypatch.delenv("FIRECRAWL_EXHAUSTED_COOLDOWN_SECONDS", raising=False)
+    assert _firecrawl_exhausted_cooldown() == 86400
+
+    state_file = tmp_path / "firecrawl_pool_state.json"
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEYS", "fc-alpha-secret-1111,fc-beta-secret-2222")
+    monkeypatch.setenv("FIRECRAWL_POOL_STATE_PATH", str(state_file))
+
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        calls.append((token, request.url.path))
+        if request.url.path == "/v2/team/credit-usage":
+            rem = 2 if token == "fc-alpha-secret-1111" else 500
+            return httpx.Response(200, json={"success": True, "data": {"remainingCredits": rem, "planCredits": 500}})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "creditsUsed": 1,
+                "data": {"markdown": f"ok from {token}", "metadata": {"title": "OK"}},
+            },
+        )
+
+    notes_web.set_test_transports(firecrawl=httpx.MockTransport(handler))
+    try:
+        async with Client(notes_web.mcp) as client:
+            # 1) Sync remaining credits (slot 1 = 2, slot 2 = 500)
+            acct = _parse_tool_payload(
+                await client.call_tool("call_tool", {"name": "web_check_credit_usage", "arguments": {}})
+            )
+            assert acct["active_slot"] == 1
+            assert state_file.exists()
+            raw_disk = state_file.read_text(encoding="utf-8")
+            assert "fc-alpha-secret-1111" not in raw_disk
+            assert "fc-beta-secret-2222" not in raw_disk
+
+            # 2) Two scrapes consume 1 credit each (2 -> 1 -> 0) and proactively switch to slot 2
+            calls.clear()
+            r1 = _parse_tool_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/p1", "refresh": True})
+            )
+            assert "ok from fc-alpha-secret-1111" in r1["markdown"]
+            assert notes_web._firecrawl_pool.active_index == 0
+
+            r2 = _parse_tool_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/p2", "refresh": True})
+            )
+            assert "ok from fc-alpha-secret-1111" in r2["markdown"]
+            assert notes_web._firecrawl_pool.active_index == 1
+
+            # 3) Third scrape goes directly to slot 2 with zero wasted call to slot 1
+            calls.clear()
+            r3 = _parse_tool_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/p3", "refresh": True})
+            )
+            assert "ok from fc-beta-secret-2222" in r3["markdown"]
+            assert calls == [("fc-beta-secret-2222", "/v2/scrape")]
+
+            # 4) Simulate process restart: reset in-memory pool, next call resumes directly on slot 2
+            notes_web.reset_firecrawl_key_pool()
+            calls.clear()
+            r4 = _parse_tool_payload(
+                await client.call_tool("web_scrape", {"url": "https://example.com/p4", "refresh": True})
+            )
+            assert "ok from fc-beta-secret-2222" in r4["markdown"]
+            assert calls == [("fc-beta-secret-2222", "/v2/scrape")]
+    finally:
+        notes_web.set_test_transports(notes=None, firecrawl=None)
