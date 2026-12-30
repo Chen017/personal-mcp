@@ -326,6 +326,9 @@ async def test_dashboard_exposes_serpapi_multi_key_slots(monkeypatch: pytest.Mon
             assert r_home.status_code == 200
             assert 'id="serpKeyCount"' in r_home.text
             assert 'id="serpSlotsList"' in r_home.text
+            assert "summarizePoolResets" in r_home.text
+            assert "buildPoolBadgeMeta" in r_home.text
+            assert "toggleQuotaSlots" in r_home.text
 
             r_ov = await client.get("/api/overview?include_probes=1")
             assert r_ov.status_code == 200

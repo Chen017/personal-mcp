@@ -798,6 +798,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       gap: 6px 8px; font-size: 12px;
     }
     .fc-slot-item .quota-sub { margin-top: 0; }
+    .quota-toggle-btn {
+      display: inline-flex; align-items: center; gap: 4px;
+      border: 0; cursor: pointer; font-family: inherit;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+    .quota-toggle-btn:hover { opacity: 0.85; }
+    .quota-toggle-btn:active { transform: scale(0.97); }
+    .quota-caret { font-size: 10px; line-height: 1; opacity: 0.75; }
 
     .domain-bar { width: 100%; height: 10px; border-radius: 999px; overflow: hidden; display: flex; gap: 2px; background: var(--border); }
     .domain-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -1139,7 +1148,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="quota-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="quota-title"><span class="legend-dot" style="background:var(--chart-4);"></span>SerpApi Monthly Searches</span>
-              <span id="serpKeyCount" class="muted num" style="display:none;"></span>
+              <button type="button" id="serpKeyCount" class="quota-toggle-btn badge-neutral num" style="display:none;" aria-expanded="false" aria-controls="serpSlotsList"></button>
             </div>
             <span class="num" style="font-weight:600;" id="serpQuotaText">-- / --</span>
           </div>
@@ -1215,6 +1224,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       touchPinned: false,
       logs: [],
       expandedIds: new Set(),
+      quotaExpanded: { fc: false, serp: false },
       latestId: 0,
       nextBeforeId: null,
       hasMore: false,
@@ -1368,6 +1378,67 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const label = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
       if (diffSec <= 0) return `Resets ${label} (soon)`;
       return `Resets ${label} (in ${fmtDurationShort(diffSec)})`;
+    }
+
+    function parseResetTimeMs(value) {
+      if (value === null || value === undefined || value === '') return null;
+      const raw = String(value).trim();
+      const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+      if (dateOnly) {
+        return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3])).getTime();
+      }
+      const d = new Date(raw);
+      return Number.isNaN(d.getTime()) ? null : d.getTime();
+    }
+
+    function summarizePoolResets(accounts, fieldName) {
+      const items = [];
+      for (const acc of accounts || []) {
+        const raw = acc && acc[fieldName];
+        const ts = parseResetTimeMs(raw);
+        const hint = fmtResetHint(raw, 'cycle');
+        if (ts !== null && hint) {
+          const statusLbl = acc.is_active ? 'Active' : acc.status === 'active' ? 'Standby' : String(acc.status || 'unknown');
+          items.push({ slot: acc.slot, ts, hint, statusLbl, resetSource: acc.reset_source || null });
+        }
+      }
+      items.sort((a, b) => a.ts - b.ts);
+      if (!items.length) return { earliestHint: null, earliestSource: null, tooltip: '' };
+      const first = items[0];
+      const earliestHint = (accounts || []).length > 1
+        ? first.hint.replace(/^Resets\s+/, 'Next reset ')
+        : first.hint;
+      const tooltip = items.map(it => `Slot #${it.slot}: ${it.hint} (${it.statusLbl})`).join('\n');
+      return { earliestHint, earliestSource: first.resetSource, tooltip };
+    }
+
+    function buildPoolBadgeMeta(accounts) {
+      const list = Array.isArray(accounts) ? accounts : [];
+      const total = list.length;
+      const healthy = list.filter(a => a && a.status === 'active').length;
+      const unhealthy = total - healthy;
+      if (unhealthy > 0) {
+        const cls = healthy === 0 ? 'badge-err' : 'badge-warn';
+        const badSummary = list
+          .filter(a => a && a.status !== 'active')
+          .map(a => `Slot #${a.slot} (${a.status})`)
+          .join(', ');
+        return { cls, label: `${healthy}/${total} active`, title: `Unhealthy keys: ${badSummary}. Click to toggle details.`, hasIssue: true };
+      }
+      return { cls: 'badge-neutral', label: fmtUnit(total, 'key', 'keys'), title: 'Click to toggle per-key details', hasIssue: false };
+    }
+
+    function toggleQuotaSlots(kind) {
+      state.quotaExpanded[kind] = !state.quotaExpanded[kind];
+      const expanded = state.quotaExpanded[kind];
+      const listEl = document.getElementById(kind === 'fc' ? 'fcSlotsList' : 'serpSlotsList');
+      const btnEl = document.getElementById(kind === 'fc' ? 'fcKeyCount' : 'serpKeyCount');
+      if (listEl) listEl.style.display = expanded ? 'flex' : 'none';
+      if (btnEl) {
+        btnEl.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        const caret = btnEl.querySelector('.quota-caret');
+        if (caret) caret.textContent = expanded ? '▴' : '▾';
+      }
     }
 
     function animateValue(el, toNum, formatter) {
@@ -1635,12 +1706,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const serpMetaEl = document.getElementById('serpQuotaMeta');
       const serpKeyCountEl = document.getElementById('serpKeyCount');
       const serpSlotsEl = document.getElementById('serpSlotsList');
+      const serpBadge = buildPoolBadgeMeta(serpAccounts);
+      const serpShowToggle = serpAccounts.length > 1 || serpBadge.hasIssue;
       if (serpKeyCountEl) {
-        if (serpAccounts.length > 1) {
-          serpKeyCountEl.textContent = fmtUnit(serpAccounts.length, 'key', 'keys');
-          serpKeyCountEl.style.display = 'inline';
+        if (serpShowToggle) {
+          const expanded = Boolean(state.quotaExpanded.serp);
+          serpKeyCountEl.className = `quota-toggle-btn ${serpBadge.cls} num`;
+          serpKeyCountEl.innerHTML = `${esc(serpBadge.label)} <span class="quota-caret">${expanded ? '▴' : '▾'}</span>`;
+          serpKeyCountEl.title = serpBadge.title;
+          serpKeyCountEl.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+          serpKeyCountEl.onclick = () => toggleQuotaSlots('serp');
+          serpKeyCountEl.style.display = 'inline-flex';
         } else {
           serpKeyCountEl.style.display = 'none';
+          serpKeyCountEl.onclick = null;
         }
       }
       if (travelAcc.configured === false) {
@@ -1650,24 +1729,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } else if (serpLeft !== null && serpLim !== null) {
         document.getElementById('serpQuotaText').textContent = `${serpLeft.toLocaleString()} / ${serpLim.toLocaleString()} searches`;
         document.getElementById('serpQuotaBar').style.width = `${Math.max(0, Math.min(100, Math.round((serpLeft / serpLim) * 100)))}%`;
-        const renewalHint = fmtResetHint(travelAcc.plan_renewal_date, 'cycle');
-        const resetTxt = renewalHint
-          ? `${renewalHint}${travelAcc.reset_source === 'configured' ? ' · Manual' : ''}`
+        const serpResetInfo = summarizePoolResets(serpAccounts, 'plan_renewal_date');
+        const fallbackRenewal = fmtResetHint(travelAcc.plan_renewal_date, 'cycle');
+        const baseReset = serpResetInfo.earliestHint || fallbackRenewal;
+        const isManual = (serpResetInfo.earliestSource || travelAcc.reset_source) === 'configured';
+        const resetTxt = baseReset
+          ? `${baseReset}${isManual ? ' · Manual' : ''}`
           : 'Billing cycle reset';
         const planParts = [];
         if (travelAcc.plan_name) planParts.push(travelAcc.plan_name);
         if (typeof travelAcc.account_rate_limit_per_hour === 'number') {
           planParts.push(`${travelAcc.account_rate_limit_per_hour.toLocaleString()}/hr`);
         }
-        serpMetaEl.innerHTML = `<span>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
+        const resetTitleAttr = serpResetInfo.tooltip ? ` title="${esc(serpResetInfo.tooltip)}"` : '';
+        serpMetaEl.innerHTML = `<span${resetTitleAttr}>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
       } else {
         document.getElementById('serpQuotaText').textContent = '--';
         document.getElementById('serpQuotaBar').style.width = '0%';
         serpMetaEl.innerHTML = '<span>Resets --</span>';
       }
       if (serpSlotsEl) {
-        if (serpAccounts.length > 1) {
-          serpSlotsEl.style.display = 'flex';
+        if (serpShowToggle) {
+          serpSlotsEl.style.display = state.quotaExpanded.serp ? 'flex' : 'none';
           serpSlotsEl.innerHTML = serpAccounts.map(acc => {
             const left = typeof acc.total_searches_left === 'number' ? acc.total_searches_left : null;
             const lim = typeof acc.searches_per_month === 'number' && acc.searches_per_month > 0 ? acc.searches_per_month : null;
@@ -1775,19 +1858,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           totalRem = Math.max(0, fc.total_remaining_credits);
         }
         const effPlan = hasAnyPlan ? totalPlan : 0;
+        const hasBonusCredits = hasAnyRem && effPlan > 0 && totalRem > effPlan;
+        const barDenom = hasBonusCredits ? totalRem : effPlan;
         const totalPct = hasAnyRem
-          ? (effPlan > 0 ? Math.max(0, Math.min(100, Math.round((totalRem / effPlan) * 100))) : (totalRem > 0 ? 100 : 0))
+          ? (barDenom > 0 ? Math.max(0, Math.min(100, Math.round((totalRem / barDenom) * 100))) : (totalRem > 0 ? 100 : 0))
           : 0;
         const totalQuotaTxt = hasAnyRem
-          ? (effPlan > 0 ? `${totalRem.toLocaleString()} / ${effPlan.toLocaleString()} credits` : fmtUnit(totalRem, 'credit', 'credits'))
+          ? (effPlan > 0 && !hasBonusCredits
+              ? `${totalRem.toLocaleString()} / ${effPlan.toLocaleString()} credits`
+              : fmtUnit(totalRem, 'credit', 'credits'))
           : '--';
+        const fcBadge = buildPoolBadgeMeta(accounts);
+        const fcShowToggle = accounts.length > 1 || fcBadge.hasIssue;
+        const fcExpanded = Boolean(state.quotaExpanded.fc);
+        const fcResetInfo = summarizePoolResets(accounts, 'billing_period_end');
+        const fcResetTxt = fcResetInfo.earliestHint || 'One-time balance';
+        const fcResetTitleAttr = fcResetInfo.tooltip ? ` title="${esc(fcResetInfo.tooltip)}"` : '';
+        const fcRightMeta = hasBonusCredits ? `${effPlan.toLocaleString()}/mo plan` : '';
         const rowsHtml = accounts.map(acc => {
           const rem = typeof acc.remaining_credits === 'number' ? acc.remaining_credits : null;
           const hasPlan = typeof acc.plan_credits === 'number' && acc.plan_credits > 0;
           const badgeCls = acc.is_active ? 'badge-ok' : acc.status === 'active' ? 'badge-info' : 'badge-err';
           const statusLbl = acc.is_active ? 'Active' : acc.status === 'active' ? 'Standby' : esc(acc.status);
           const quotaTxt = rem !== null
-            ? (hasPlan ? `${rem.toLocaleString()} / ${acc.plan_credits.toLocaleString()} credits` : fmtUnit(rem, 'credit', 'credits'))
+            ? (hasPlan && rem <= acc.plan_credits
+                ? `${rem.toLocaleString()} / ${acc.plan_credits.toLocaleString()} credits`
+                : (hasPlan ? `${rem.toLocaleString()} credits (${acc.plan_credits.toLocaleString()}/mo)` : fmtUnit(rem, 'credit', 'credits')))
             : esc(acc.error || '--');
           const resetHint = fmtResetHint(acc.billing_period_end, 'cycle') || 'One-time balance';
           const cdSec = typeof acc.cooldown_remaining_sec === 'number' ? acc.cooldown_remaining_sec : 0;
@@ -1809,19 +1905,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </div>
           `;
         }).join('');
+        const fcToggleHtml = fcShowToggle
+          ? `<button type="button" id="fcKeyCount" class="quota-toggle-btn ${fcBadge.cls} num" title="${esc(fcBadge.title)}" aria-expanded="${fcExpanded ? 'true' : 'false'}" aria-controls="fcSlotsList">${esc(fcBadge.label)} <span class="quota-caret">${fcExpanded ? '▴' : '▾'}</span></button>`
+          : '';
         slotsEl.innerHTML = `
           <div class="quota-card">
             <div class="quota-head">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span class="quota-title"><span class="legend-dot" style="background:var(--chart-2);"></span>Firecrawl Credits</span>
-                ${accounts.length > 1 ? `<span class="muted num">${fmtUnit(accounts.length, 'key', 'keys')}</span>` : ''}
+                ${fcToggleHtml}
               </div>
               <span class="num" style="font-weight:600;">${totalQuotaTxt}</span>
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:${totalPct}%;background:var(--chart-2);"></div></div>
-            <div class="fc-slot-list">${rowsHtml}</div>
+            <div class="quota-sub num">
+              <span${fcResetTitleAttr}>${esc(fcResetTxt)}</span>
+              ${fcRightMeta ? `<span>${esc(fcRightMeta)}</span>` : ''}
+            </div>
+            ${fcShowToggle ? `<div id="fcSlotsList" class="fc-slot-list" style="display:${fcExpanded ? 'flex' : 'none'};">${rowsHtml}</div>` : ''}
           </div>
         `;
+        const fcToggleBtn = document.getElementById('fcKeyCount');
+        if (fcToggleBtn) fcToggleBtn.onclick = () => toggleQuotaSlots('fc');
       }
     }
 
