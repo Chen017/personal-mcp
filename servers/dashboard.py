@@ -800,9 +800,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .fc-slot-item .quota-sub { margin-top: 0; }
     .quota-toggle-btn {
       display: inline-flex; align-items: center; gap: 4px;
-      border: 0; cursor: pointer; font-family: inherit;
+      border: 0; background: transparent; color: inherit; cursor: pointer; font-family: inherit;
       padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
-      transition: opacity 0.16s ease, transform 0.16s ease;
+      transition: background-color 0.16s ease, opacity 0.16s ease, transform 0.16s ease;
+    }
+    .quota-toggle-btn.badge-neutral {
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--fg) 6%, transparent);
+      color: var(--muted);
     }
     .quota-toggle-btn:hover { opacity: 0.85; }
     .quota-toggle-btn:active { transform: scale(0.97); }
@@ -1738,8 +1743,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           : 'Billing cycle reset';
         const planParts = [];
         if (travelAcc.plan_name) planParts.push(travelAcc.plan_name);
-        if (typeof travelAcc.account_rate_limit_per_hour === 'number') {
-          planParts.push(`${travelAcc.account_rate_limit_per_hour.toLocaleString()}/hr`);
+        if (serpLim !== null) {
+          planParts.push(`${serpLim.toLocaleString()}/mo`);
         }
         const resetTitleAttr = serpResetInfo.tooltip ? ` title="${esc(serpResetInfo.tooltip)}"` : '';
         serpMetaEl.innerHTML = `<span${resetTitleAttr}>${esc(resetTxt)}</span>${planParts.length ? `<span>${esc(planParts.join(' · '))}</span>` : ''}`;
